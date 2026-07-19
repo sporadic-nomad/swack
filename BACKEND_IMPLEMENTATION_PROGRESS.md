@@ -29,7 +29,7 @@ implementation contract remains [BACKEND_IMPLEMENTATION_PLAN.md](./BACKEND_IMPLE
 | [009](./backend-implementation-tasks/009.md) | complete | Codex | Commit `0cb49b0`; `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo test --manifest-path src-tauri/Cargo.toml`, `cargo check --manifest-path src-tauri/Cargo.toml`, `npm run check`, and `npm run build` passed. |
 | [010](./backend-implementation-tasks/010.md) | complete | Codex | Commit `e7b0bf4`; `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo test --manifest-path src-tauri/Cargo.toml`, `cargo check --manifest-path src-tauri/Cargo.toml`, `npm run check`, and `npm run build` passed. |
 | [011](./backend-implementation-tasks/011.md) | complete | Codex | Commit `65b7f06`; Rust, frontend, and production-build validation passed. |
-| [012](./backend-implementation-tasks/012.md) | in_progress | Codex | Implementing durable transcript and agent-session read commands. |
+| [012](./backend-implementation-tasks/012.md) | complete | Codex | Commit `421d600`; full Rust, frontend, production, and desktop build validation passed. |
 | [013](./backend-implementation-tasks/013.md) | not_started | — | — |
 | [014](./backend-implementation-tasks/014.md) | not_started | — | — |
 | [015](./backend-implementation-tasks/015.md) | not_started | — | — |
