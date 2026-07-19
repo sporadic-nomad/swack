@@ -22,7 +22,7 @@ fn initialize_logging() {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     initialize_logging();
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let initialized_database =
@@ -30,8 +30,12 @@ pub fn run() {
                     .expect("failed to initialize Swack's local database");
             let startup_recovery = initialized_database.startup_recovery;
             let app_state = tauri::async_runtime::block_on(app_state::AppState::initialize());
-            let runtime_manager = runtime::RuntimeManager::new();
             let codex_adapter = codex_adapter::CodexAdapter::new(app_state.clone());
+            let runtime_manager = runtime::RuntimeManager::new(
+                initialized_database.pool.clone(),
+                std::sync::Arc::new(codex_adapter.clone()),
+                std::sync::Arc::new(app.handle().clone()),
+            );
 
             app.manage(initialized_database.pool);
             app.manage(app_state);
@@ -57,6 +61,21 @@ pub fn run() {
             commands::post_channel_message,
             commands::retry_agent_job
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building Swack application");
+
+    app.run(|app_handle, event| {
+        if matches!(
+            event,
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+        ) {
+            // Shutdown is idempotent because Tauri can emit both events. It
+            // cancels/reaps each registered adapter child before the process
+            // exits, while durable recovery remains responsible for its
+            // unfinished starting/running rows.
+            tauri::async_runtime::block_on(
+                app_handle.state::<runtime::RuntimeManager>().shutdown(),
+            );
+        }
+    });
 }

@@ -173,6 +173,18 @@ pub struct AgentSessionTransition {
     pub updated_at: Timestamp,
 }
 
+/// The durable records reserved for one runtime worker before it can invoke an adapter.
+///
+/// A claim has already committed the `queued` to `starting` transition for
+/// both records. The runtime publishes those committed values, then performs
+/// the separate `starting` to `running` transition immediately before loading
+/// a prepared turn and invoking the adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimedAgentJob {
+    pub job: AgentJob,
+    pub session: AgentSession,
+}
+
 /// Durable records changed by one startup interruption recovery action.
 ///
 /// The database initializer performs every recovery action in one transaction,
@@ -849,6 +861,26 @@ pub async fn get_oldest_queued_agent_job(
     row.as_ref().map(decode_agent_job).transpose()
 }
 
+async fn get_oldest_queued_agent_job_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    agent_session_id: AgentSessionId,
+) -> AppResult<Option<AgentJob>> {
+    let row = sqlx::query(
+        "SELECT id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+                started_at, finished_at, created_at \
+         FROM agent_jobs \
+         WHERE agent_session_id = ? AND status = 'queued' \
+         ORDER BY created_at ASC, id ASC \
+         LIMIT 1",
+    )
+    .bind(agent_session_id.to_string())
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(AppError::from)?;
+
+    row.as_ref().map(decode_agent_job).transpose()
+}
+
 /// Lists queued jobs for one session in durable FIFO order.
 pub async fn list_queued_agent_jobs(
     pool: &SqlitePool,
@@ -867,6 +899,157 @@ pub async fn list_queued_agent_jobs(
     .map_err(AppError::from)?;
 
     rows.iter().map(decode_agent_job).collect()
+}
+
+/// Atomically reserves the oldest dispatchable queued job for one session.
+///
+/// The transaction acquires SQLite's writer slot before it selects a job, then
+/// changes the selected job and its session from `queued`/`idle` to `starting`
+/// together. That durable executing state, reinforced by the partial unique
+/// index, is the authoritative per-session ownership lock; runtime memory is
+/// only a wake coalescer. Sessions in any other state deliberately leave their
+/// queued work untouched (for example, jobs waiting behind a failed turn).
+pub async fn claim_oldest_queued_agent_job(
+    pool: &SqlitePool,
+    agent_session_id: AgentSessionId,
+    claimed_at: Timestamp,
+) -> AppResult<Option<ClaimedAgentJob>> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+    let Some(job) =
+        get_oldest_queued_agent_job_in_transaction(&mut transaction, agent_session_id).await?
+    else {
+        transaction.commit().await.map_err(AppError::from)?;
+        return Ok(None);
+    };
+
+    let session =
+        get_agent_session_by_id_in_transaction(&mut transaction, agent_session_id).await?;
+    if !matches!(
+        session.status,
+        AgentSessionStatus::Idle | AgentSessionStatus::Queued
+    ) {
+        transaction.commit().await.map_err(AppError::from)?;
+        return Ok(None);
+    }
+
+    let job_changed = transition_agent_job(
+        &mut transaction,
+        job.id,
+        &AgentJobTransition {
+            expected_status: AgentJobStatus::Queued,
+            next_status: AgentJobStatus::Starting,
+            attempt_count: job.attempt_count,
+            failure: None,
+            started_at: Some(claimed_at.clone()),
+            finished_at: None,
+        },
+    )
+    .await?;
+    if !job_changed {
+        transaction.commit().await.map_err(AppError::from)?;
+        return Ok(None);
+    }
+
+    let session_changed = transition_agent_session(
+        &mut transaction,
+        session.id,
+        &AgentSessionTransition {
+            expected_status: session.status,
+            next_status: AgentSessionStatus::Starting,
+            provider_session_id: session.provider_session_id.clone(),
+            last_completed_turn_seq: session.last_completed_turn_seq,
+            updated_at: claimed_at.clone(),
+        },
+    )
+    .await?;
+    if !session_changed {
+        return Err(AppError::conflict());
+    }
+
+    let claimed_job = AgentJob {
+        status: AgentJobStatus::Starting,
+        started_at: Some(claimed_at.clone()),
+        ..job
+    };
+    let claimed_session = AgentSession {
+        status: AgentSessionStatus::Starting,
+        updated_at: claimed_at,
+        ..session
+    };
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(Some(ClaimedAgentJob {
+        job: claimed_job,
+        session: claimed_session,
+    }))
+}
+
+/// Commits the second half of a runtime claim immediately before adapter work.
+///
+/// A worker may invoke an adapter only after both the job and its session have
+/// committed their `running` status. The guarded transition makes a stale
+/// worker harmless if recovery or a future lifecycle owner changed either row.
+pub async fn mark_claimed_agent_job_running(
+    pool: &SqlitePool,
+    claim: ClaimedAgentJob,
+    running_at: Timestamp,
+) -> AppResult<Option<ClaimedAgentJob>> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+    let job_changed = transition_agent_job(
+        &mut transaction,
+        claim.job.id,
+        &AgentJobTransition {
+            expected_status: AgentJobStatus::Starting,
+            next_status: AgentJobStatus::Running,
+            attempt_count: claim.job.attempt_count,
+            failure: None,
+            started_at: claim.job.started_at.clone(),
+            finished_at: None,
+        },
+    )
+    .await?;
+    if !job_changed {
+        transaction.commit().await.map_err(AppError::from)?;
+        return Ok(None);
+    }
+
+    let session_changed = transition_agent_session(
+        &mut transaction,
+        claim.session.id,
+        &AgentSessionTransition {
+            expected_status: AgentSessionStatus::Starting,
+            next_status: AgentSessionStatus::Running,
+            provider_session_id: claim.session.provider_session_id.clone(),
+            last_completed_turn_seq: claim.session.last_completed_turn_seq,
+            updated_at: running_at.clone(),
+        },
+    )
+    .await?;
+    if !session_changed {
+        return Err(AppError::conflict());
+    }
+
+    let running_job = AgentJob {
+        status: AgentJobStatus::Running,
+        ..claim.job
+    };
+    let running_session = AgentSession {
+        status: AgentSessionStatus::Running,
+        updated_at: running_at,
+        ..claim.session
+    };
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(Some(ClaimedAgentJob {
+        job: running_job,
+        session: running_session,
+    }))
 }
 
 /// Reads completed chat messages after a session's durable delivery cursor.

@@ -10,12 +10,13 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
+    sync::Arc,
 };
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::{Child, Command},
-    sync::mpsc,
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
+    sync::{mpsc, Mutex},
 };
 
 use crate::{
@@ -94,6 +95,68 @@ impl AgentEventSink {
     }
 }
 
+/// A live provider process that can be stopped by the runtime which owns its turn.
+///
+/// The adapter creates this only after a fixed command has successfully spawned.
+/// The runtime retains it in memory solely to make application shutdown cancel
+/// and reap an active child; it never exposes a command, PID, or output.
+pub trait ActiveAgentProcess: Send + Sync {
+    fn terminate_and_reap<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+/// Registers an adapter-owned process with the runtime that owns its worker.
+///
+/// A supervisor instance is scoped to one worker generation. A registration
+/// that arrives after that worker was replaced or shut down is rejected, so a
+/// stale adapter cannot attach a child to a newer session worker.
+pub trait TurnProcessSupervisor: Send + Sync {
+    fn register_active_process(
+        &self,
+        process: Arc<dyn ActiveAgentProcess>,
+    ) -> ActiveProcessRegistration;
+}
+
+/// RAII removal for one active-process registration.
+///
+/// The runtime validates both the worker and process generation when this is
+/// dropped. Consequently an old adapter completion cannot remove a newer
+/// worker's process entry.
+pub struct ActiveProcessRegistration {
+    registered: bool,
+    unregister: Option<Box<dyn FnOnce() + Send + 'static>>,
+}
+
+impl ActiveProcessRegistration {
+    /// Creates a rejected registration for a worker that is no longer current.
+    pub fn rejected() -> Self {
+        Self {
+            registered: false,
+            unregister: None,
+        }
+    }
+
+    /// Creates a live registration whose closure removes exactly its own entry.
+    pub fn registered(unregister: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            registered: true,
+            unregister: Some(Box::new(unregister)),
+        }
+    }
+
+    /// Whether the runtime accepted ownership of the child process.
+    pub const fn is_registered(&self) -> bool {
+        self.registered
+    }
+}
+
+impl Drop for ActiveProcessRegistration {
+    fn drop(&mut self) {
+        if let Some(unregister) = self.unregister.take() {
+            unregister();
+        }
+    }
+}
+
 /// The safe, finite errors an adapter may return to the runtime.
 ///
 /// No variant retains an operating-system error, executable path, provider
@@ -156,6 +219,7 @@ pub trait CodingAgentAdapter: Send + Sync {
         session: &'a AgentSession,
         turn: PreparedTurn,
         sink: AgentEventSink,
+        process_supervisor: Arc<dyn TurnProcessSupervisor>,
     ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>>;
 }
 
@@ -212,21 +276,24 @@ impl CodingAgentAdapter for CodexAdapter {
         session: &'a AgentSession,
         turn: PreparedTurn,
         sink: AgentEventSink,
+        process_supervisor: Arc<dyn TurnProcessSupervisor>,
     ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
         Box::pin(async move {
             let prompt = render_prepared_turn_prompt(&turn);
             let is_resumed_session = session.provider_session_id.is_some();
-            let mut child = self.spawn_turn(session, &turn).await?;
+            let child = Arc::new(ManagedCodexChild::new(
+                self.spawn_turn(session, &turn).await?,
+            ));
+            let registration = process_supervisor.register_active_process(child.clone());
+            if !registration.is_registered() {
+                child.terminate_and_reap().await;
+                return Err(AgentError::ProcessFailed);
+            }
             // Begin draining both output pipes before writing stdin. Codex can
             // report startup diagnostics before it has consumed the prompt;
             // delaying either drain could fill a pipe and deadlock the write.
-            let Some(stdout) = child.stdout.take() else {
-                terminate_child(&mut child).await;
-                return Err(AgentError::ProcessFailed);
-            };
-            let Some(stderr) = child.stderr.take() else {
-                drop(stdout);
-                terminate_child(&mut child).await;
+            let Some((stdout, stderr)) = child.take_output_pipes().await else {
+                child.terminate_and_reap().await;
                 return Err(AgentError::ProcessFailed);
             };
             // Completion is deliberately retained by the stdout normalizer
@@ -239,9 +306,9 @@ impl CodingAgentAdapter for CodexAdapter {
             ));
             let stderr_task = tokio::spawn(consume_codex_stderr(stderr, is_resumed_session));
 
-            let Some(mut stdin) = child.stdin.take() else {
+            let Some(mut stdin) = child.take_stdin().await else {
                 let stderr_diagnostic =
-                    abort_child_and_join_readers(&mut child, stdout_task, stderr_task).await;
+                    abort_child_and_join_readers(&child, stdout_task, stderr_task).await;
                 stderr_diagnostic.log_failure_summary();
                 return Err(
                     stderr_diagnostic.prefer_session_unavailable(AgentError::PromptWriteFailed)
@@ -251,7 +318,7 @@ impl CodingAgentAdapter for CodexAdapter {
             if let Err(error) = write_and_close_prompt(&mut stdin, &prompt).await {
                 drop(stdin);
                 let stderr_diagnostic =
-                    abort_child_and_join_readers(&mut child, stdout_task, stderr_task).await;
+                    abort_child_and_join_readers(&child, stdout_task, stderr_task).await;
                 stderr_diagnostic.log_failure_summary();
                 return Err(stderr_diagnostic.prefer_session_unavailable(error));
             }
@@ -260,8 +327,7 @@ impl CodingAgentAdapter for CodexAdapter {
             let normalized_output = match await_reader_task(stdout_task).await {
                 Ok(normalized_output) => normalized_output,
                 Err(error) => {
-                    let stderr_diagnostic =
-                        abort_child_and_join_stderr(&mut child, stderr_task).await;
+                    let stderr_diagnostic = abort_child_and_join_stderr(&child, stderr_task).await;
                     stderr_diagnostic.log_failure_summary();
                     return Err(stderr_diagnostic.prefer_session_unavailable(error));
                 }
@@ -270,46 +336,91 @@ impl CodingAgentAdapter for CodexAdapter {
             let stderr_diagnostic = match await_reader_task(stderr_task).await {
                 Ok(stderr_diagnostic) => stderr_diagnostic,
                 Err(error) => {
-                    terminate_child(&mut child).await;
+                    child.terminate_and_reap().await;
                     return Err(error);
                 }
             };
-            let exit_status = match child.wait().await {
-                Ok(exit_status) => exit_status,
+            let process_succeeded = match child.wait_for_exit().await {
+                Ok(process_succeeded) => process_succeeded,
                 Err(_) => {
-                    terminate_child(&mut child).await;
+                    child.terminate_and_reap().await;
                     return Err(AgentError::ProcessFailed);
                 }
             };
             finalize_turn_after_process_exit(
                 normalized_output,
                 stderr_diagnostic,
-                exit_status.success(),
+                process_succeeded,
                 &sink,
             )
         })
     }
 }
 
-/// Terminates and reaps a child after an adapter error.
+/// A child whose ownership is shared safely between the adapter and runtime.
 ///
-/// `kill_on_drop` covers future cancellation; explicit error paths use this
-/// helper so that both output drains see EOF before their tasks are joined.
-async fn terminate_child(child: &mut Child) {
-    if child.try_wait().ok().flatten().is_none() {
-        let _ = child.kill().await;
+/// Pipe handles are detached under a short lock, while the process remains in
+/// this object until it has been reaped. That lets runtime shutdown take the
+/// same lock to kill and reap the exact active child instead of merely aborting
+/// the worker task and hoping a detached process exits.
+struct ManagedCodexChild {
+    child: Mutex<Child>,
+}
+
+impl ManagedCodexChild {
+    fn new(child: Child) -> Self {
+        Self {
+            child: Mutex::new(child),
+        }
     }
-    let _ = child.wait().await;
+
+    async fn take_output_pipes(&self) -> Option<(ChildStdout, ChildStderr)> {
+        let mut child = self.child.lock().await;
+        if child.stdout.is_none() || child.stderr.is_none() {
+            return None;
+        }
+        Some((child.stdout.take()?, child.stderr.take()?))
+    }
+
+    async fn take_stdin(&self) -> Option<ChildStdin> {
+        self.child.lock().await.stdin.take()
+    }
+
+    async fn wait_for_exit(&self) -> Result<bool, ()> {
+        self.child
+            .lock()
+            .await
+            .wait()
+            .await
+            .map(|status| status.success())
+            .map_err(|_| ())
+    }
+
+    async fn terminate_and_reap(&self) {
+        let mut child = self.child.lock().await;
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill().await;
+        }
+        let _ = child.wait().await;
+    }
+}
+
+impl ActiveAgentProcess for ManagedCodexChild {
+    fn terminate_and_reap<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.terminate_and_reap().await;
+        })
+    }
 }
 
 /// Stops a child before joining both output readers, preventing either pipe
 /// from holding the process open after a prompt-write failure.
 async fn abort_child_and_join_readers(
-    child: &mut Child,
+    child: &ManagedCodexChild,
     stdout_task: tokio::task::JoinHandle<Result<NormalizedTurnOutput, AgentError>>,
     stderr_task: tokio::task::JoinHandle<Result<StderrDiagnostic, AgentError>>,
 ) -> StderrDiagnostic {
-    terminate_child(child).await;
+    child.terminate_and_reap().await;
     let _ = await_reader_task(stdout_task).await;
     await_reader_task(stderr_task).await.unwrap_or_default()
 }
@@ -317,10 +428,10 @@ async fn abort_child_and_join_readers(
 /// Stops a child before joining its remaining stderr reader after stdout has
 /// already failed and stopped consuming input.
 async fn abort_child_and_join_stderr(
-    child: &mut Child,
+    child: &ManagedCodexChild,
     stderr_task: tokio::task::JoinHandle<Result<StderrDiagnostic, AgentError>>,
 ) -> StderrDiagnostic {
-    terminate_child(child).await;
+    child.terminate_and_reap().await;
     await_reader_task(stderr_task).await.unwrap_or_default()
 }
 

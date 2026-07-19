@@ -53,6 +53,13 @@ session establishment, text deltas, and tool lifecycle status. The runtime
 will decide which records are transient and which compact records become
 durable state; raw provider stdout and stderr do not cross this boundary.
 
+Before it takes the process pipes, the adapter registers the spawned child
+with the current runtime worker through a narrow, generation-bound supervisor
+interface. The runtime can then cancel and reap that exact child during
+application shutdown. If the worker is already stale or shutting down, the
+adapter kills and reaps the child immediately and returns a finite process
+failure; it never attaches the child to a newer worker.
+
 # Bounded JSONL output
 
 The adapter starts separate stdout and stderr drains before writing and closing

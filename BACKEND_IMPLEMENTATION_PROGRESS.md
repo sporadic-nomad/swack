@@ -36,7 +36,7 @@ implementation contract remains [BACKEND_IMPLEMENTATION_PLAN.md](./BACKEND_IMPLE
 | [016](./backend-implementation-tasks/016.md) | complete | Codex | Commit `b1fd9d2`; full Rust and frontend validation passed. |
 | [017](./backend-implementation-tasks/017.md) | complete | Codex | Commit `1436681`; full Rust and frontend validation passed. |
 | [018](./backend-implementation-tasks/018.md) | complete | Codex | Commit `82d9fb1`; full Rust and frontend validation passed. |
-| [019](./backend-implementation-tasks/019.md) | not_started | — | — |
+| [019](./backend-implementation-tasks/019.md) | in_progress | Codex | Runtime worker implementation in progress. |
 | [020](./backend-implementation-tasks/020.md) | not_started | — | — |
 | [021](./backend-implementation-tasks/021.md) | not_started | — | — |
 | [022](./backend-implementation-tasks/022.md) | not_started | — | — |

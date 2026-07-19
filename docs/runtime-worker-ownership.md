@@ -1,0 +1,64 @@
+---
+type: Decision
+title: Per-session runtime worker ownership
+description: Swack uses one in-memory worker per agent session while SQLite remains the durable FIFO queue and execution authority.
+tags: [backend, runtime, jobs, concurrency]
+timestamp: 2026-07-19T00:00:00Z
+---
+
+# Decision
+
+`RuntimeManager` owns only process-local worker task handles, active child
+process handles, and a coalesced wake generation for each agent session. It
+never stores jobs, messages, or provider state as a second queue. Restart
+recovery therefore reconstructs truth entirely from SQLite and marks
+unfinished `starting` or `running` work interrupted before a new runtime
+exists.
+
+## Claiming a turn
+
+After a channel service transaction commits a queued job, its post-commit
+notifier asks the runtime to wake that job's session. Duplicate wakes share
+the existing worker. The worker uses one SQLite immediate transaction to claim
+the oldest queued job, then commits the durable `starting` state for both the
+job and its session. It next commits their `running` state and emits the
+corresponding post-commit job and session notifications before invoking the
+adapter.
+
+SQLite's partial unique index on executing jobs is the final protection that
+only one job per session can be `starting` or `running`, even if an unexpected
+runtime race occurs. Separate session workers have no global semaphore and may
+run concurrently.
+
+## Idle exit and wakes
+
+An idle worker checks its wake generation while holding the same map lock used
+by notification. A concurrent wake either increments the generation before
+the worker removes its slot, causing another durable queue check, or observes
+the removed slot and starts a fresh worker. No wake is silently lost in the
+worker-exit race.
+
+Each spawned worker also receives a distinct in-memory generation. Task
+attachment, idle removal, and adapter child-process registration require that
+generation to still match the session slot. A delayed old worker can therefore
+never attach to, remove, or unregister a newer worker's state.
+
+## Active child supervision and shutdown
+
+After the adapter spawns its fixed Codex command, it must register a
+runtime-owned, cancellable child handle for that worker generation. The
+registration is RAII-scoped to the adapter turn and is rejected when shutdown
+or a worker replacement has already occurred. Application shutdown first
+stops new wakes, then cancels worker tasks and kills/reaps all registered
+children. This cleanup intentionally does not write a terminal job outcome;
+durable startup recovery remains the authority for interrupted work until the
+terminal lifecycle task exists.
+
+## Related concepts
+
+- [SQLite repository layer](./repository-layer.md) - Durable FIFO job reads,
+  guarded lifecycle updates, and the executing-job partial index.
+- [Typed Tauri commands and live-event delivery](./tauri-command-events.md) -
+  Service notifications occur only after queued jobs commit.
+- [Codex adapter process boundary](./codex-adapter-process-boundary.md) - The
+  narrow, fakeable provider invocation boundary used by a running worker.

@@ -27,3 +27,6 @@ decisions that should remain discoverable across implementation work.
 * [Codex adapter process boundary](./codex-adapter-process-boundary.md) -
   Verified executable ownership, fixed V1 process arguments, and stdin-only
   prompt delivery.
+* [Per-session runtime worker ownership](./runtime-worker-ownership.md) -
+  In-memory worker wake coalescing with SQLite-backed FIFO job claims and
+  independent session concurrency.
