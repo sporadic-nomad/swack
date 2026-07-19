@@ -986,11 +986,12 @@
 
   .conversation { display: flex; min-width: 0; min-height: 0; flex-direction: column; }
   .channel-header { z-index: 1; display: flex; min-height: 75px; align-items: center; justify-content: space-between; padding: 0 26px 0 29px; border-bottom: 1px solid #ebe9ee; background: rgba(255,255,255,.94); }
-  .channel-title h1 { display: flex; gap: 7px; align-items: center; margin: 0 0 3px; color: #25232d; font-size: 17px; font-weight: 760; letter-spacing: -.025em; }
+  .channel-title { min-width: 0; flex: 1 1 auto; }
+  .channel-title h1 { display: flex; gap: 7px; align-items: center; margin: 0 0 3px; overflow: hidden; color: #25232d; font-size: 17px; font-weight: 760; letter-spacing: -.025em; text-overflow: ellipsis; white-space: nowrap; }
   .channel-title h1 span { color: #6a6770; font-size: 21px; font-weight: 400; }
-  .channel-title p { margin: 0; color: #77737e; font-size: 12px; }
-  .header-actions { display: flex; align-items: center; gap: 10px; color: #77737d; }
-  .setup-control, .availability-control, .availability-ready { border-radius: 5px; padding: 5px 7px; color: #936133; background: #fff4e6; font-size: 11px; font-weight: 700; }
+  .channel-title p { overflow: hidden; margin: 0; color: #77737e; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+  .header-actions { display: flex; flex: none; align-items: center; gap: 10px; color: #77737d; }
+  .setup-control, .availability-control, .availability-ready { border-radius: 5px; padding: 5px 7px; color: #936133; background: #fff4e6; font-size: 11px; font-weight: 700; white-space: nowrap; }
   .setup-control { color: #5b4267; background: #f1eaf4; }
   .setup-control:hover { background: #e7dbea; }
   .availability-control:hover { background: #ffe7cb; }
