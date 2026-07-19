@@ -27,6 +27,32 @@ Migration versions are ordered and never reused after release. A migrated
 database records each embedded migration once; rerunning initialization is
 idempotent.
 
+# Schema validation boundaries
+
+The core identity and channel migration validates UUID text as lowercase
+hyphenated `8-4-4-4-12` hexadecimal values. The canonical database timestamp
+representation is the format emitted by SQLx 0.8's typed
+`chrono::DateTime<Utc>` SQLite bind: `YYYY-MM-DDTHH:MM:SS+00:00`, with an
+optional nonzero `3`, `6`, or `9`-digit fractional part before `+00:00`.
+SQLite checks Gregorian calendar validity, including leap years, rather than
+relying on its permissive date conversion; it also permits Chrono's `:60`
+leap-second representation.
+
+V1 persists years `0000` through `9999` inclusive. The domain `Timestamp`
+wrapper enforces that range when timestamps enter command or repository APIs,
+because Chrono itself also permits extended signed years outside this schema
+range. Frontend DTO Serde remains Chrono's UTC representation, which uses `Z`
+instead of the database's `+00:00` suffix; repositories bind the contained
+`DateTime<Utc>` directly so SQLx owns the storage formatting.
+
+The `channels.working_directory` constraint is only a platform-neutral
+syntactic storage guard. It accepts normalized-looking POSIX absolute paths
+and the verbatim drive and UNC path forms that `std::fs::canonicalize` emits on
+Windows, while rejecting relative paths and obvious `.` and `..` segments. SQL
+cannot establish that the path exists, is a directory, has been canonicalized
+by the filesystem, or does not traverse symlinks. The channel-creation service
+must perform those filesystem checks before storing a channel.
+
 # Related documents
 
 - [Backend test database helper](./backend-test-database.md) - Temporary

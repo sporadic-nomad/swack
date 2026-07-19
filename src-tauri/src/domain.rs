@@ -2,13 +2,81 @@
 
 use std::{collections::HashSet, fmt, str::FromStr};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use serde::{de, Deserialize, Serialize};
 use sqlx::error::{DatabaseError, ErrorKind};
 use uuid::Uuid;
 
-/// A UTC timestamp used by persisted backend records and frontend DTOs.
-pub type Timestamp = DateTime<Utc>;
+/// The first year supported by the V1 SQLite timestamp representation.
+pub const MIN_PERSISTED_TIMESTAMP_YEAR: i32 = 0;
+/// The last year supported by the V1 SQLite timestamp representation.
+pub const MAX_PERSISTED_TIMESTAMP_YEAR: i32 = 9_999;
+
+/// A UTC timestamp that can be persisted by the V1 SQLite schema.
+///
+/// Chrono supports years outside the V1 range. This type deliberately rejects
+/// them so command and repository APIs cannot accept timestamps the schema
+/// cannot store. Frontend Serde remains Chrono's UTC RFC 3339 form ending in
+/// `Z`; SQLx binds the contained [`DateTime<Utc>`] as the separate database
+/// representation ending in `+00:00`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Timestamp(DateTime<Utc>);
+
+impl Timestamp {
+    /// Captures the current time after validating it against the V1 persistence range.
+    pub fn now() -> AppResult<Self> {
+        Self::try_from(Utc::now())
+    }
+
+    /// Returns the Chrono timestamp to bind with SQLx at the repository boundary.
+    pub fn as_datetime(&self) -> &DateTime<Utc> {
+        &self.0
+    }
+
+    /// Consumes this wrapper and returns its Chrono timestamp for a typed SQLx bind.
+    pub fn into_datetime(self) -> DateTime<Utc> {
+        self.0
+    }
+}
+
+impl TryFrom<DateTime<Utc>> for Timestamp {
+    type Error = AppError;
+
+    fn try_from(value: DateTime<Utc>) -> Result<Self, Self::Error> {
+        if (MIN_PERSISTED_TIMESTAMP_YEAR..=MAX_PERSISTED_TIMESTAMP_YEAR).contains(&value.year()) {
+            Ok(Self(value))
+        } else {
+            Err(AppError::validation_with_message(
+                "The timestamp is outside the supported persistence range.",
+            ))
+        }
+    }
+}
+
+impl From<Timestamp> for DateTime<Utc> {
+    fn from(value: Timestamp) -> Self {
+        value.into_datetime()
+    }
+}
+
+impl Serialize for Timestamp {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Timestamp {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        DateTime::<Utc>::deserialize(deserializer)
+            .and_then(|timestamp| Self::try_from(timestamp).map_err(de::Error::custom))
+    }
+}
 
 /// The default number of canonical events returned in one page.
 pub const DEFAULT_EVENT_PAGE_SIZE: u32 = 50;
@@ -889,7 +957,43 @@ fn validate_trigger_sequence(sequence: u64) -> AppResult<()> {
 mod tests {
     use std::{error::Error, fmt};
 
+    use chrono::TimeZone;
+
     use super::*;
+
+    #[test]
+    fn timestamps_enforce_the_v1_persistence_range_without_changing_frontend_serde() {
+        let supported_timestamp =
+            Timestamp::try_from(Utc.with_ymd_and_hms(2026, 7, 19, 0, 0, 0).single().unwrap())
+                .expect("a four-digit UTC year should be persistable");
+        assert_eq!(
+            serde_json::to_string(&supported_timestamp).unwrap(),
+            "\"2026-07-19T00:00:00Z\""
+        );
+
+        for boundary_year in [MIN_PERSISTED_TIMESTAMP_YEAR, MAX_PERSISTED_TIMESTAMP_YEAR] {
+            Timestamp::try_from(
+                Utc.with_ymd_and_hms(boundary_year, 1, 1, 0, 0, 0)
+                    .single()
+                    .unwrap(),
+            )
+            .expect("both V1 persistence-range boundaries should be accepted");
+        }
+
+        for extended_timestamp in [
+            Utc.with_ymd_and_hms(-1, 1, 1, 0, 0, 0).single().unwrap(),
+            Utc.with_ymd_and_hms(10_000, 1, 1, 0, 0, 0)
+                .single()
+                .unwrap(),
+        ] {
+            assert_eq!(
+                Timestamp::try_from(extended_timestamp).unwrap_err(),
+                AppError::validation_with_message(
+                    "The timestamp is outside the supported persistence range."
+                )
+            );
+        }
+    }
 
     #[test]
     fn v1_enum_wire_values_are_stable() {
@@ -1031,7 +1135,7 @@ mod tests {
                 text: "Please review this change".to_owned(),
                 target_agent_user_ids: vec![AgentUserId::new()],
             }),
-            created_at: Utc::now(),
+            created_at: Timestamp::now().unwrap(),
         };
 
         channel_event.validate().unwrap();
@@ -1057,7 +1161,7 @@ mod tests {
                 text: "Please review this change".to_owned(),
                 target_agent_user_ids: vec![AgentUserId::new()],
             }),
-            created_at: Utc::now(),
+            created_at: Timestamp::now().unwrap(),
         };
 
         assert_eq!(
