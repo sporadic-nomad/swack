@@ -39,7 +39,7 @@ implementation contract remains [BACKEND_IMPLEMENTATION_PLAN.md](./BACKEND_IMPLE
 | [019](./backend-implementation-tasks/019.md) | complete | Codex | Commit `3076c47`; full Rust and frontend validation passed. |
 | [020](./backend-implementation-tasks/020.md) | complete | Codex | Commit `6b7d03b`; full Rust and frontend validation passed. |
 | [021](./backend-implementation-tasks/021.md) | complete | Codex | Commit `4bc044b`; full Rust and frontend validation passed. |
-| [022](./backend-implementation-tasks/022.md) | in_progress | Codex | Typed frontend client and durable channel-state implementation underway. |
+| [022](./backend-implementation-tasks/022.md) | complete | Codex | Commit `9353fd5`; full Rust, frontend, desktop, and browser validation passed. |
 | [023](./backend-implementation-tasks/023.md) | not_started | — | — |
 | [024](./backend-implementation-tasks/024.md) | not_started | — | — |
 
