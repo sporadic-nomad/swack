@@ -31,6 +31,36 @@ frontend request string. The future channel service owns filesystem existence,
 directory, and canonicalization checks before it constructs that repository
 input.
 
+# Transcript, session, and job contract
+
+Canonical event appends receive a typed `NewChannelEvent` without a sequence.
+The repository validates and serializes its closed payload type, then uses one
+SQLite `INSERT ... SELECT ... RETURNING` statement inside the caller-owned
+transaction to allocate and insert the next per-channel sequence. A convenience
+wrapper opens that transaction when an append is the only write. This prevents
+an allocation/read race between concurrent channel writers.
+
+Transcript reads use `seq` keysets only. `before` pages are newest-first and
+strictly precede their cursor; `after` pages are oldest-first and strictly
+follow it. They request one extra record to report a continuation and never
+use offset pagination. Repository context reads select only typed `message`
+events after a session's delivery cursor, in ascending sequence order;
+lifecycle and tool events cannot become Codex context.
+
+The repository exposes stable FIFO reads for a session's queued jobs, session
+lookup by its invited `(channel, agent user)` pair or durable session ID, job
+lookup by durable job ID, and a read-only startup recovery selection for
+`starting` and `running` jobs. It does not requeue or otherwise alter jobs
+during that selection.
+
+Lifecycle updates are explicit guarded operations. A job or session transition
+sets the complete requested durable state only when its expected prior status
+matches and returns whether it did. Job failures use the typed
+`SanitizedFailure` JSON value; provider-session IDs and timestamps are bound as
+typed values. Delivery-cursor advancement is a separate guarded update: the
+target must be a later, existing `message` event in that session's channel, so
+callers cannot advance a cursor to a tool or lifecycle event.
+
 # Related documents
 
 - [Embedded SQLite migrations](./database-migrations.md) - The schema and

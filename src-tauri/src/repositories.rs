@@ -3,13 +3,15 @@
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use sqlx::{sqlite::SqliteRow, Row, SqlitePool};
+use sqlx::{sqlite::SqliteRow, Row, Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use crate::domain::{
-    AgentSession, AgentSessionId, AgentSessionStatus, AgentUser, AgentUserId, AgentUserSummary,
-    AppError, AppResult, Channel, ChannelId, ChannelMember, ChannelMemberSummary, ChannelSummary,
-    Provider, Timestamp,
+    AgentJob, AgentJobId, AgentJobStatus, AgentSession, AgentSessionId, AgentSessionStatus,
+    AgentUser, AgentUserId, AgentUserSummary, AppError, AppResult, Channel, ChannelEvent,
+    ChannelEventId, ChannelEventPage, ChannelEventPayload, ChannelId, ChannelMember,
+    ChannelMemberSummary, ChannelSummary, EventAuthorType, EventPageDirection, EventPageRequest,
+    Provider, SanitizedFailure, Timestamp,
 };
 
 /// A channel directory already canonicalized and approved by the channel service.
@@ -76,6 +78,112 @@ pub struct NewAgentInvitation {
 pub struct CreatedAgentInvitation {
     pub member: ChannelMember,
     pub session: AgentSession,
+}
+
+/// A canonical event whose sequence is allocated by the repository transaction.
+///
+/// The caller provides only already-trusted application values. The repository
+/// validates the closed event payload again before it serializes it for SQLite
+/// and allocates the per-channel sequence in the same statement that inserts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewChannelEvent {
+    pub id: ChannelEventId,
+    pub channel_id: ChannelId,
+    pub author_type: EventAuthorType,
+    pub author_agent_user_id: Option<AgentUserId>,
+    pub payload: ChannelEventPayload,
+    pub created_at: Timestamp,
+}
+
+impl NewChannelEvent {
+    fn validate(&self) -> AppResult<()> {
+        ChannelEvent {
+            id: self.id,
+            channel_id: self.channel_id,
+            // Sequence ownership is intentionally reserved for the repository.
+            seq: 1,
+            author_type: self.author_type,
+            author_agent_user_id: self.author_agent_user_id,
+            payload: self.payload.clone(),
+            created_at: self.created_at.clone(),
+        }
+        .validate()
+    }
+}
+
+/// Values for one newly queued durable agent job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewQueuedAgentJob {
+    pub id: AgentJobId,
+    pub agent_session_id: AgentSessionId,
+    pub trigger_event_seq: u64,
+    pub created_at: Timestamp,
+}
+
+impl NewQueuedAgentJob {
+    fn validate(&self) -> AppResult<()> {
+        if self.trigger_event_seq == 0 {
+            return Err(AppError::validation_with_message(
+                "The trigger event sequence is invalid.",
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+/// An explicit, guarded replacement for an agent job's lifecycle state.
+///
+/// The caller supplies the complete durable lifecycle values it intends to
+/// write. This avoids hidden timestamp, failure, or retry-count policy in the
+/// SQL layer while still ensuring that the expected previous state matched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentJobTransition {
+    pub expected_status: AgentJobStatus,
+    pub next_status: AgentJobStatus,
+    pub attempt_count: u32,
+    pub failure: Option<SanitizedFailure>,
+    pub started_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
+}
+
+impl AgentJobTransition {
+    fn validate(&self) -> AppResult<()> {
+        if let Some(failure) = &self.failure {
+            failure.validate()?;
+        }
+
+        Ok(())
+    }
+}
+
+/// An explicit, guarded replacement for the mutable non-cursor session state.
+///
+/// Delivery cursors use [`advance_agent_session_delivery_cursor`] instead so a
+/// caller cannot accidentally advance one to a lifecycle event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSessionTransition {
+    pub expected_status: AgentSessionStatus,
+    pub next_status: AgentSessionStatus,
+    pub provider_session_id: Option<String>,
+    pub last_completed_turn_seq: Option<u64>,
+    pub updated_at: Timestamp,
+}
+
+impl AgentSessionTransition {
+    fn validate(&self) -> AppResult<()> {
+        if self
+            .provider_session_id
+            .as_deref()
+            .is_some_and(|provider_session_id| provider_session_id.trim().is_empty())
+        {
+            return Err(AppError::validation_with_message(
+                "The provider session ID is invalid.",
+            ));
+        }
+
+        Ok(())
+    }
 }
 
 /// Inserts one immutable global Codex agent user.
@@ -263,6 +371,422 @@ pub async fn invite_agent_to_channel(
     Ok(CreatedAgentInvitation { member, session })
 }
 
+/// Appends one validated canonical event while allocating its channel sequence.
+///
+/// The `INSERT ... SELECT` allocation is intentionally one SQLite statement:
+/// writers for a channel cannot observe a sequence and later insert it in a
+/// separate race-prone operation. Callers that need other writes to commit with
+/// the event pass their outer transaction here.
+pub async fn append_channel_event(
+    transaction: &mut Transaction<'_, Sqlite>,
+    event: &NewChannelEvent,
+) -> AppResult<ChannelEvent> {
+    event.validate()?;
+    let body_json = serde_json::to_string(&event.payload).map_err(|_| AppError::internal())?;
+    let sequence: i64 = sqlx::query_scalar(
+        "INSERT INTO channel_events ( \
+             id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at \
+         ) \
+         SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, ? \
+         FROM channel_events \
+         WHERE channel_id = ? \
+         RETURNING seq",
+    )
+    .bind(event.id.to_string())
+    .bind(event.channel_id.to_string())
+    .bind(event_author_type_to_sql(event.author_type))
+    .bind(event.author_agent_user_id.map(|id| id.to_string()))
+    .bind(body_json)
+    .bind(event.created_at.as_datetime())
+    .bind(event.channel_id.to_string())
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(AppError::from)?;
+
+    Ok(ChannelEvent {
+        id: event.id,
+        channel_id: event.channel_id,
+        seq: decode_sequence(sequence)?,
+        author_type: event.author_type,
+        author_agent_user_id: event.author_agent_user_id,
+        payload: event.payload.clone(),
+        created_at: event.created_at.clone(),
+    })
+}
+
+/// Opens, appends, and commits a single-event transaction.
+///
+/// This small convenience is useful for isolated repository callers and tests.
+/// Multi-write workflows should begin their own transaction and call
+/// [`append_channel_event`] directly.
+pub async fn append_channel_event_atomically(
+    pool: &SqlitePool,
+    event: &NewChannelEvent,
+) -> AppResult<ChannelEvent> {
+    let mut transaction = pool.begin().await.map_err(AppError::from)?;
+    let event = append_channel_event(&mut transaction, event).await?;
+    transaction.commit().await.map_err(AppError::from)?;
+    Ok(event)
+}
+
+/// Reads one canonical channel-event page using only the durable sequence key.
+///
+/// `before` pages are latest-first and `after` pages are oldest-first. Both use
+/// a strict sequence predicate and request one extra row to determine whether a
+/// continuation exists; canonical transcript pagination never uses `OFFSET`.
+pub async fn list_channel_event_page(
+    pool: &SqlitePool,
+    channel_id: ChannelId,
+    page_request: &EventPageRequest,
+) -> AppResult<ChannelEventPage> {
+    let limit = i64::from(page_request.page_size()?);
+    ensure_channel_exists(pool, channel_id).await?;
+
+    let rows = match page_request.direction {
+        EventPageDirection::Before => sqlx::query(
+            "SELECT id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at \
+                 FROM channel_events \
+                 WHERE channel_id = ? AND (? IS NULL OR seq < ?) \
+                 ORDER BY seq DESC \
+                 LIMIT ?",
+        )
+        .bind(channel_id.to_string())
+        .bind(page_request.cursor.map(u64_to_i64).transpose()?)
+        .bind(page_request.cursor.map(u64_to_i64).transpose()?)
+        .bind(limit + 1)
+        .fetch_all(pool)
+        .await
+        .map_err(AppError::from)?,
+        EventPageDirection::After => sqlx::query(
+            "SELECT id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at \
+                 FROM channel_events \
+                 WHERE channel_id = ? AND (? IS NULL OR seq > ?) \
+                 ORDER BY seq ASC \
+                 LIMIT ?",
+        )
+        .bind(channel_id.to_string())
+        .bind(page_request.cursor.map(u64_to_i64).transpose()?)
+        .bind(page_request.cursor.map(u64_to_i64).transpose()?)
+        .bind(limit + 1)
+        .fetch_all(pool)
+        .await
+        .map_err(AppError::from)?,
+    };
+
+    let has_more = rows.len() > limit as usize;
+    let events = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(|row| decode_channel_event(&row))
+        .collect::<AppResult<Vec<_>>>()?;
+    let next_cursor = has_more
+        .then(|| events.last().map(|event| event.seq))
+        .flatten();
+
+    Ok(ChannelEventPage {
+        events,
+        next_cursor,
+        has_more,
+    })
+}
+
+/// Finds the durable session for an invited agent user in one channel.
+pub async fn get_agent_session(
+    pool: &SqlitePool,
+    channel_id: ChannelId,
+    agent_user_id: AgentUserId,
+) -> AppResult<AgentSession> {
+    let row = sqlx::query(
+        "SELECT id, channel_id, agent_user_id, provider_session_id, status, \
+                last_delivered_seq, last_completed_turn_seq, created_at, updated_at \
+         FROM agent_sessions \
+         WHERE channel_id = ? AND agent_user_id = ?",
+    )
+    .bind(channel_id.to_string())
+    .bind(agent_user_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)?
+    .ok_or_else(AppError::not_found)?;
+
+    decode_agent_session(&row)
+}
+
+/// Finds one durable session by its globally unique session identifier.
+///
+/// Runtime workers use this after selecting a job, while command-facing code
+/// uses [`get_agent_session`] to keep channel and invitation identity explicit.
+pub async fn get_agent_session_by_id(
+    pool: &SqlitePool,
+    agent_session_id: AgentSessionId,
+) -> AppResult<AgentSession> {
+    let row = sqlx::query(
+        "SELECT id, channel_id, agent_user_id, provider_session_id, status, \
+                last_delivered_seq, last_completed_turn_seq, created_at, updated_at \
+         FROM agent_sessions \
+         WHERE id = ?",
+    )
+    .bind(agent_session_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)?
+    .ok_or_else(AppError::not_found)?;
+
+    decode_agent_session(&row)
+}
+
+/// Finds one durable agent job by its globally unique job identifier.
+pub async fn get_agent_job(pool: &SqlitePool, agent_job_id: AgentJobId) -> AppResult<AgentJob> {
+    let row = sqlx::query(
+        "SELECT id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+                started_at, finished_at, created_at \
+         FROM agent_jobs \
+         WHERE id = ?",
+    )
+    .bind(agent_job_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)?
+    .ok_or_else(AppError::not_found)?;
+
+    decode_agent_job(&row)
+}
+
+/// Returns the first queued job for one session in durable FIFO order.
+pub async fn get_oldest_queued_agent_job(
+    pool: &SqlitePool,
+    agent_session_id: AgentSessionId,
+) -> AppResult<Option<AgentJob>> {
+    let row = sqlx::query(
+        "SELECT id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+                started_at, finished_at, created_at \
+         FROM agent_jobs \
+         WHERE agent_session_id = ? AND status = 'queued' \
+         ORDER BY created_at ASC, id ASC \
+         LIMIT 1",
+    )
+    .bind(agent_session_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)?;
+
+    row.as_ref().map(decode_agent_job).transpose()
+}
+
+/// Lists queued jobs for one session in durable FIFO order.
+pub async fn list_queued_agent_jobs(
+    pool: &SqlitePool,
+    agent_session_id: AgentSessionId,
+) -> AppResult<Vec<AgentJob>> {
+    let rows = sqlx::query(
+        "SELECT id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+                started_at, finished_at, created_at \
+         FROM agent_jobs \
+         WHERE agent_session_id = ? AND status = 'queued' \
+         ORDER BY created_at ASC, id ASC",
+    )
+    .bind(agent_session_id.to_string())
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::from)?;
+
+    rows.iter().map(decode_agent_job).collect()
+}
+
+/// Reads completed chat messages after a session's durable delivery cursor.
+///
+/// Lifecycle, tool, failure, and system payloads are intentionally omitted.
+/// Persisted V1 message events are final chat messages, so this is the only
+/// repository read that can become Codex context.
+pub async fn list_completed_chat_messages_after_delivery_cursor(
+    pool: &SqlitePool,
+    session: &AgentSession,
+) -> AppResult<Vec<ChannelEvent>> {
+    let rows = sqlx::query(
+        "SELECT id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at \
+         FROM channel_events \
+         WHERE channel_id = ? \
+             AND seq > ? \
+             AND json_extract(body_json, '$.type') = 'message' \
+         ORDER BY seq ASC",
+    )
+    .bind(session.channel_id.to_string())
+    .bind(u64_to_i64(session.last_delivered_seq)?)
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::from)?;
+
+    rows.iter()
+        .map(decode_channel_event)
+        .collect::<AppResult<Vec<_>>>()
+}
+
+/// Inserts a queued agent job in a caller-owned transaction.
+pub async fn insert_queued_agent_job(
+    transaction: &mut Transaction<'_, Sqlite>,
+    new_job: &NewQueuedAgentJob,
+) -> AppResult<AgentJob> {
+    new_job.validate()?;
+    let trigger_event_seq = u64_to_i64(new_job.trigger_event_seq)?;
+    sqlx::query(
+        "INSERT INTO agent_jobs ( \
+             id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+             started_at, finished_at, created_at \
+         ) VALUES (?, ?, ?, 'queued', 0, NULL, NULL, NULL, ?)",
+    )
+    .bind(new_job.id.to_string())
+    .bind(new_job.agent_session_id.to_string())
+    .bind(trigger_event_seq)
+    .bind(new_job.created_at.as_datetime())
+    .execute(&mut **transaction)
+    .await
+    .map_err(AppError::from)?;
+
+    Ok(AgentJob {
+        id: new_job.id,
+        agent_session_id: new_job.agent_session_id,
+        trigger_event_seq: new_job.trigger_event_seq,
+        status: AgentJobStatus::Queued,
+        attempt_count: 0,
+        failure: None,
+        started_at: None,
+        finished_at: None,
+        created_at: new_job.created_at.clone(),
+    })
+}
+
+/// Applies one job lifecycle transition only if its expected prior state matches.
+///
+/// The boolean result is `false` when another worker or recovery action already
+/// changed the job state. It is not an error and the query does not leak SQLite
+/// diagnostics to callers.
+pub async fn transition_agent_job(
+    transaction: &mut Transaction<'_, Sqlite>,
+    job_id: AgentJobId,
+    transition: &AgentJobTransition,
+) -> AppResult<bool> {
+    transition.validate()?;
+    let failure_json = transition
+        .failure
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| AppError::internal())?;
+    let result = sqlx::query(
+        "UPDATE agent_jobs \
+         SET status = ?, attempt_count = ?, failure_json = ?, started_at = ?, finished_at = ? \
+         WHERE id = ? AND status = ?",
+    )
+    .bind(agent_job_status_to_sql(transition.next_status))
+    .bind(i64::from(transition.attempt_count))
+    .bind(failure_json)
+    .bind(transition.started_at.as_ref().map(Timestamp::as_datetime))
+    .bind(transition.finished_at.as_ref().map(Timestamp::as_datetime))
+    .bind(job_id.to_string())
+    .bind(agent_job_status_to_sql(transition.expected_status))
+    .execute(&mut **transaction)
+    .await
+    .map_err(AppError::from)?;
+
+    Ok(result.rows_affected() == 1)
+}
+
+/// Applies non-cursor session state only when the expected prior state matches.
+pub async fn transition_agent_session(
+    transaction: &mut Transaction<'_, Sqlite>,
+    agent_session_id: AgentSessionId,
+    transition: &AgentSessionTransition,
+) -> AppResult<bool> {
+    transition.validate()?;
+    let result = sqlx::query(
+        "UPDATE agent_sessions \
+         SET status = ?, provider_session_id = ?, last_completed_turn_seq = ?, updated_at = ? \
+         WHERE id = ? AND status = ?",
+    )
+    .bind(agent_session_status_to_sql(transition.next_status))
+    .bind(&transition.provider_session_id)
+    .bind(
+        transition
+            .last_completed_turn_seq
+            .map(u64_to_i64)
+            .transpose()?,
+    )
+    .bind(transition.updated_at.as_datetime())
+    .bind(agent_session_id.to_string())
+    .bind(agent_session_status_to_sql(transition.expected_status))
+    .execute(&mut **transaction)
+    .await
+    .map_err(AppError::from)?;
+
+    Ok(result.rows_affected() == 1)
+}
+
+/// Advances a session cursor only to a later, existing message in its channel.
+///
+/// The expected cursor guard prevents stale worker writes. The correlated
+/// message check blocks lifecycle events from entering the delivery cursor even
+/// if a caller has an otherwise-valid channel sequence.
+pub async fn advance_agent_session_delivery_cursor(
+    transaction: &mut Transaction<'_, Sqlite>,
+    agent_session_id: AgentSessionId,
+    expected_last_delivered_seq: u64,
+    delivered_through_seq: u64,
+    updated_at: &Timestamp,
+) -> AppResult<bool> {
+    if delivered_through_seq == 0 || delivered_through_seq <= expected_last_delivered_seq {
+        return Err(AppError::validation_with_message(
+            "The delivery cursor is invalid.",
+        ));
+    }
+
+    let expected_last_delivered_seq = u64_to_i64(expected_last_delivered_seq)?;
+    let delivered_through_seq = u64_to_i64(delivered_through_seq)?;
+    if !is_valid_session_context_message(transaction, agent_session_id, delivered_through_seq)
+        .await?
+    {
+        return Ok(false);
+    }
+    let result = sqlx::query(
+        "UPDATE agent_sessions \
+         SET last_delivered_seq = ?, updated_at = ? \
+         WHERE id = ? \
+             AND last_delivered_seq = ? \
+             AND EXISTS ( \
+                 SELECT 1 \
+                 FROM channel_events \
+                 WHERE channel_events.channel_id = agent_sessions.channel_id \
+                     AND channel_events.seq = ? \
+                     AND json_extract(channel_events.body_json, '$.type') = 'message' \
+             )",
+    )
+    .bind(delivered_through_seq)
+    .bind(updated_at.as_datetime())
+    .bind(agent_session_id.to_string())
+    .bind(expected_last_delivered_seq)
+    .bind(delivered_through_seq)
+    .execute(&mut **transaction)
+    .await
+    .map_err(AppError::from)?;
+
+    Ok(result.rows_affected() == 1)
+}
+
+/// Finds prior-process jobs that were executing at shutdown, without mutating any queue.
+pub async fn list_jobs_requiring_startup_recovery(pool: &SqlitePool) -> AppResult<Vec<AgentJob>> {
+    let rows = sqlx::query(
+        "SELECT id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+                started_at, finished_at, created_at \
+         FROM agent_jobs \
+         WHERE status IN ('starting', 'running') \
+         ORDER BY created_at ASC, id ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::from)?;
+
+    rows.iter().map(decode_agent_job).collect()
+}
+
 fn decode_agent_user(row: &SqliteRow) -> AppResult<AgentUser> {
     Ok(AgentUser {
         id: decode_agent_user_id(row, "id")?,
@@ -312,6 +836,57 @@ fn decode_member_summary(row: &SqliteRow) -> AppResult<Option<ChannelMemberSumma
     }))
 }
 
+fn decode_channel_event(row: &SqliteRow) -> AppResult<ChannelEvent> {
+    let payload_json = decode_string(row, "body_json")?;
+    let payload: ChannelEventPayload =
+        serde_json::from_str(&payload_json).map_err(|_| AppError::internal())?;
+    let event = ChannelEvent {
+        id: decode_channel_event_id(row, "id")?,
+        channel_id: decode_channel_id(row, "channel_id")?,
+        seq: decode_sequence(decode_i64(row, "seq")?)?,
+        author_type: decode_event_author_type(row, "author_type")?,
+        author_agent_user_id: decode_optional_agent_user_id(row, "author_agent_user_id")?,
+        payload,
+        created_at: decode_timestamp(row, "created_at")?,
+    };
+    event.validate().map_err(|_| AppError::internal())?;
+    Ok(event)
+}
+
+fn decode_agent_session(row: &SqliteRow) -> AppResult<AgentSession> {
+    Ok(AgentSession {
+        id: decode_agent_session_id(row, "id")?,
+        channel_id: decode_channel_id(row, "channel_id")?,
+        agent_user_id: decode_agent_user_id(row, "agent_user_id")?,
+        provider_session_id: row.try_get("provider_session_id").map_err(AppError::from)?,
+        status: decode_agent_session_status(row, "status")?,
+        last_delivered_seq: decode_delivery_cursor(decode_i64(row, "last_delivered_seq")?)?,
+        last_completed_turn_seq: decode_optional_sequence(row, "last_completed_turn_seq")?,
+        created_at: decode_timestamp(row, "created_at")?,
+        updated_at: decode_timestamp(row, "updated_at")?,
+    })
+}
+
+fn decode_agent_job(row: &SqliteRow) -> AppResult<AgentJob> {
+    let failure_json: Option<String> = row.try_get("failure_json").map_err(AppError::from)?;
+    let failure = failure_json
+        .as_deref()
+        .map(|failure_json| serde_json::from_str(failure_json).map_err(|_| AppError::internal()))
+        .transpose()?;
+
+    Ok(AgentJob {
+        id: decode_agent_job_id(row, "id")?,
+        agent_session_id: decode_agent_session_id(row, "agent_session_id")?,
+        trigger_event_seq: decode_sequence(decode_i64(row, "trigger_event_seq")?)?,
+        status: decode_agent_job_status(row, "status")?,
+        attempt_count: decode_attempt_count(row, "attempt_count")?,
+        failure,
+        started_at: decode_optional_timestamp(row, "started_at")?,
+        finished_at: decode_optional_timestamp(row, "finished_at")?,
+        created_at: decode_timestamp(row, "created_at")?,
+    })
+}
+
 fn decode_channel_id(row: &SqliteRow, column: &str) -> AppResult<ChannelId> {
     decode_uuid(row, column).map(ChannelId::from_uuid)
 }
@@ -324,6 +899,22 @@ fn decode_agent_session_id(row: &SqliteRow, column: &str) -> AppResult<AgentSess
     decode_uuid(row, column).map(AgentSessionId::from_uuid)
 }
 
+fn decode_channel_event_id(row: &SqliteRow, column: &str) -> AppResult<ChannelEventId> {
+    decode_uuid(row, column).map(ChannelEventId::from_uuid)
+}
+
+fn decode_agent_job_id(row: &SqliteRow, column: &str) -> AppResult<AgentJobId> {
+    decode_uuid(row, column).map(AgentJobId::from_uuid)
+}
+
+fn decode_optional_agent_user_id(row: &SqliteRow, column: &str) -> AppResult<Option<AgentUserId>> {
+    row.try_get::<Option<String>, _>(column)
+        .map_err(AppError::from)?
+        .map(|id| Uuid::parse_str(&id).map(AgentUserId::from_uuid))
+        .transpose()
+        .map_err(|_| AppError::internal())
+}
+
 fn decode_uuid(row: &SqliteRow, column: &str) -> AppResult<Uuid> {
     Uuid::parse_str(&decode_string(row, column)?).map_err(|_| AppError::internal())
 }
@@ -332,9 +923,44 @@ fn decode_string(row: &SqliteRow, column: &str) -> AppResult<String> {
     row.try_get(column).map_err(AppError::from)
 }
 
+fn decode_i64(row: &SqliteRow, column: &str) -> AppResult<i64> {
+    row.try_get(column).map_err(AppError::from)
+}
+
+fn decode_sequence(value: i64) -> AppResult<u64> {
+    u64::try_from(value)
+        .ok()
+        .filter(|sequence| *sequence > 0)
+        .ok_or_else(AppError::internal)
+}
+
+fn decode_delivery_cursor(value: i64) -> AppResult<u64> {
+    u64::try_from(value).map_err(|_| AppError::internal())
+}
+
+fn decode_optional_sequence(row: &SqliteRow, column: &str) -> AppResult<Option<u64>> {
+    row.try_get::<Option<i64>, _>(column)
+        .map_err(AppError::from)?
+        .map(decode_sequence)
+        .transpose()
+}
+
+fn decode_attempt_count(row: &SqliteRow, column: &str) -> AppResult<u32> {
+    row.try_get::<i64, _>(column)
+        .map_err(AppError::from)
+        .and_then(|count| u32::try_from(count).map_err(|_| AppError::internal()))
+}
+
 fn decode_timestamp(row: &SqliteRow, column: &str) -> AppResult<Timestamp> {
     let timestamp: DateTime<Utc> = row.try_get(column).map_err(AppError::from)?;
     Timestamp::try_from(timestamp).map_err(|_| AppError::internal())
+}
+
+fn decode_optional_timestamp(row: &SqliteRow, column: &str) -> AppResult<Option<Timestamp>> {
+    row.try_get::<Option<DateTime<Utc>>, _>(column)
+        .map_err(AppError::from)?
+        .map(|timestamp| Timestamp::try_from(timestamp).map_err(|_| AppError::internal()))
+        .transpose()
 }
 
 fn decode_provider(row: &SqliteRow, column: &str) -> AppResult<Provider> {
@@ -356,6 +982,70 @@ fn decode_agent_session_status(row: &SqliteRow, column: &str) -> AppResult<Agent
     }
 }
 
+fn decode_event_author_type(row: &SqliteRow, column: &str) -> AppResult<EventAuthorType> {
+    match decode_string(row, column)?.as_str() {
+        "local_user" => Ok(EventAuthorType::LocalUser),
+        "agent_user" => Ok(EventAuthorType::AgentUser),
+        "system" => Ok(EventAuthorType::System),
+        _ => Err(AppError::internal()),
+    }
+}
+
+fn decode_agent_job_status(row: &SqliteRow, column: &str) -> AppResult<AgentJobStatus> {
+    match decode_string(row, column)?.as_str() {
+        "queued" => Ok(AgentJobStatus::Queued),
+        "starting" => Ok(AgentJobStatus::Starting),
+        "running" => Ok(AgentJobStatus::Running),
+        "completed" => Ok(AgentJobStatus::Completed),
+        "interrupted" => Ok(AgentJobStatus::Interrupted),
+        "failed" => Ok(AgentJobStatus::Failed),
+        _ => Err(AppError::internal()),
+    }
+}
+
+async fn ensure_channel_exists(pool: &SqlitePool, channel_id: ChannelId) -> AppResult<()> {
+    let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE id = ?)")
+        .bind(channel_id.to_string())
+        .fetch_one(pool)
+        .await
+        .map_err(AppError::from)?;
+    if exists == 1 {
+        Ok(())
+    } else {
+        Err(AppError::not_found())
+    }
+}
+
+async fn is_valid_session_context_message(
+    transaction: &mut Transaction<'_, Sqlite>,
+    agent_session_id: AgentSessionId,
+    sequence: i64,
+) -> AppResult<bool> {
+    let body_json: Option<String> = sqlx::query_scalar(
+        "SELECT channel_events.body_json \
+         FROM agent_sessions \
+         INNER JOIN channel_events ON channel_events.channel_id = agent_sessions.channel_id \
+         WHERE agent_sessions.id = ? AND channel_events.seq = ?",
+    )
+    .bind(agent_session_id.to_string())
+    .bind(sequence)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(AppError::from)?;
+    let Some(body_json) = body_json else {
+        return Ok(false);
+    };
+
+    let payload: ChannelEventPayload =
+        serde_json::from_str(&body_json).map_err(|_| AppError::internal())?;
+    payload.validate().map_err(|_| AppError::internal())?;
+    Ok(payload.is_chat_message())
+}
+
+fn u64_to_i64(value: u64) -> AppResult<i64> {
+    i64::try_from(value).map_err(|_| AppError::validation_with_message("The sequence is invalid."))
+}
+
 const fn provider_to_sql(provider: Provider) -> &'static str {
     match provider {
         Provider::Codex => "codex",
@@ -373,6 +1063,25 @@ const fn agent_session_status_to_sql(status: AgentSessionStatus) -> &'static str
     }
 }
 
+const fn event_author_type_to_sql(author_type: EventAuthorType) -> &'static str {
+    match author_type {
+        EventAuthorType::LocalUser => "local_user",
+        EventAuthorType::AgentUser => "agent_user",
+        EventAuthorType::System => "system",
+    }
+}
+
+const fn agent_job_status_to_sql(status: AgentJobStatus) -> &'static str {
+    match status {
+        AgentJobStatus::Queued => "queued",
+        AgentJobStatus::Starting => "starting",
+        AgentJobStatus::Running => "running",
+        AgentJobStatus::Completed => "completed",
+        AgentJobStatus::Interrupted => "interrupted",
+        AgentJobStatus::Failed => "failed",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -382,6 +1091,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::domain::{AgentFailureCode, MessageEventPayload, TurnStartedEventPayload};
 
     #[tokio::test]
     async fn agent_users_insert_and_list_with_uuid_tie_breaking() {
@@ -613,6 +1323,322 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn concurrent_style_event_appends_allocate_unique_channel_sequences() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let channel = new_channel("Channel", "/workspace/channel", 1);
+        insert_channel(&pool, &channel)
+            .await
+            .expect("channel insertion should succeed");
+
+        let first_event = local_message_event(channel.id, "First", 2);
+        let second_event = local_message_event(channel.id, "Second", 3);
+        let (first, second) = tokio::join!(
+            append_channel_event_atomically(&pool, &first_event),
+            append_channel_event_atomically(&pool, &second_event),
+        );
+        let mut sequences = vec![
+            first.expect("first concurrent append should succeed").seq,
+            second.expect("second concurrent append should succeed").seq,
+        ];
+        sequences.sort_unstable();
+
+        assert_eq!(sequences, vec![1, 2]);
+        let page = list_channel_event_page(
+            &pool,
+            channel.id,
+            &EventPageRequest {
+                cursor: None,
+                direction: EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .expect("appended events should list");
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            vec![1, 2],
+            "one-statement allocation keeps the per-channel sequence unique"
+        );
+    }
+
+    #[tokio::test]
+    async fn keyset_event_pages_have_stable_order_without_skips_or_duplicates() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let channel = new_channel("Channel", "/workspace/channel", 1);
+        insert_channel(&pool, &channel)
+            .await
+            .expect("channel insertion should succeed");
+        for second in 2..=6 {
+            append_channel_event_atomically(
+                &pool,
+                &local_message_event(channel.id, &format!("Message {second}"), second),
+            )
+            .await
+            .expect("event insertion should succeed");
+        }
+
+        let before_sequences =
+            collect_all_page_sequences(&pool, channel.id, EventPageDirection::Before, 2).await;
+        let after_sequences =
+            collect_all_page_sequences(&pool, channel.id, EventPageDirection::After, 2).await;
+
+        assert_eq!(before_sequences, vec![5, 4, 3, 2, 1]);
+        assert_eq!(after_sequences, vec![1, 2, 3, 4, 5]);
+        assert_eq!(
+            after_sequences
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            after_sequences.len(),
+            "each strict keyset continuation yields a sequence at most once"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_completed_chat_message_can_advance_a_delivery_cursor() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, agent, session) = create_invited_session(&pool).await;
+        let message =
+            append_channel_event_atomically(&pool, &local_message_event(channel.id, "Context", 4))
+                .await
+                .expect("message append should succeed");
+        let lifecycle_event = append_channel_event_atomically(
+            &pool,
+            &NewChannelEvent {
+                id: ChannelEventId::new(),
+                channel_id: channel.id,
+                author_type: EventAuthorType::System,
+                author_agent_user_id: None,
+                payload: ChannelEventPayload::TurnStarted(TurnStartedEventPayload {
+                    agent_session_id: session.id,
+                    agent_job_id: AgentJobId::new(),
+                    trigger_event_seq: message.seq,
+                }),
+                created_at: timestamp(5),
+            },
+        )
+        .await
+        .expect("lifecycle append should succeed");
+
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        assert!(
+            !advance_agent_session_delivery_cursor(
+                &mut transaction,
+                session.id,
+                0,
+                lifecycle_event.seq,
+                &timestamp(6),
+            )
+            .await
+            .expect("guarded lifecycle update should run"),
+            "a lifecycle event must never be accepted as context"
+        );
+        transaction
+            .commit()
+            .await
+            .expect("rejected update transaction should commit");
+
+        let unchanged = get_agent_session(&pool, channel.id, agent.id)
+            .await
+            .expect("session should remain readable");
+        assert_eq!(unchanged.last_delivered_seq, 0);
+
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        assert!(
+            advance_agent_session_delivery_cursor(
+                &mut transaction,
+                session.id,
+                0,
+                message.seq,
+                &timestamp(7),
+            )
+            .await
+            .expect("message cursor update should run"),
+            "an existing message in the session channel is valid context"
+        );
+        transaction
+            .commit()
+            .await
+            .expect("message cursor transaction should commit");
+
+        let advanced = get_agent_session(&pool, channel.id, agent.id)
+            .await
+            .expect("session should remain readable");
+        assert_eq!(advanced.last_delivered_seq, message.seq);
+        assert_eq!(
+            list_completed_chat_messages_after_delivery_cursor(&pool, &advanced)
+                .await
+                .expect("context messages should list"),
+            Vec::<ChannelEvent>::new(),
+            "the delivered message is not repeated after the cursor advances"
+        );
+    }
+
+    #[tokio::test]
+    async fn guarded_lifecycle_transitions_and_recovery_selection_preserve_queued_jobs() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, first_agent, first_session) = create_invited_session(&pool).await;
+        let second_agent = agent_user("Second agent", 2);
+        insert_agent_user(&pool, &second_agent)
+            .await
+            .expect("second agent insertion should succeed");
+        let second_session = invite_agent_to_channel(
+            &pool,
+            &NewAgentInvitation {
+                channel_id: channel.id,
+                agent_user_id: second_agent.id,
+                agent_session_id: AgentSessionId::new(),
+                joined_at: timestamp(3),
+            },
+        )
+        .await
+        .expect("second invitation should succeed")
+        .session;
+
+        let first_job = insert_queued_job(&pool, first_session.id, 1, 4).await;
+        let second_job = insert_queued_job(&pool, second_session.id, 2, 5).await;
+        let queued_job = insert_queued_job(&pool, first_session.id, 3, 6).await;
+
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        assert!(
+            !transition_agent_job(
+                &mut transaction,
+                first_job.id,
+                &AgentJobTransition {
+                    expected_status: AgentJobStatus::Starting,
+                    next_status: AgentJobStatus::Running,
+                    attempt_count: first_job.attempt_count,
+                    failure: None,
+                    started_at: Some(timestamp(7)),
+                    finished_at: None,
+                },
+            )
+            .await
+            .expect("mismatched job transition should run"),
+            "the expected prior state is part of the update guard"
+        );
+        assert!(transition_agent_job(
+            &mut transaction,
+            first_job.id,
+            &AgentJobTransition {
+                expected_status: AgentJobStatus::Queued,
+                next_status: AgentJobStatus::Starting,
+                attempt_count: first_job.attempt_count,
+                failure: None,
+                started_at: Some(timestamp(7)),
+                finished_at: None,
+            },
+        )
+        .await
+        .expect("queued to starting transition should run"));
+        assert!(transition_agent_job(
+            &mut transaction,
+            second_job.id,
+            &AgentJobTransition {
+                expected_status: AgentJobStatus::Queued,
+                next_status: AgentJobStatus::Running,
+                attempt_count: second_job.attempt_count,
+                failure: None,
+                started_at: Some(timestamp(8)),
+                finished_at: None,
+            },
+        )
+        .await
+        .expect("queued to running transition should run"));
+        assert!(transition_agent_session(
+            &mut transaction,
+            first_session.id,
+            &AgentSessionTransition {
+                expected_status: AgentSessionStatus::Idle,
+                next_status: AgentSessionStatus::Starting,
+                provider_session_id: Some("provider-session-1".to_owned()),
+                last_completed_turn_seq: None,
+                updated_at: timestamp(8),
+            },
+        )
+        .await
+        .expect("session transition should run"));
+        transaction
+            .commit()
+            .await
+            .expect("lifecycle transaction should commit");
+
+        let recovery_jobs = list_jobs_requiring_startup_recovery(&pool)
+            .await
+            .expect("recovery selection should succeed");
+        assert_eq!(
+            recovery_jobs.iter().map(|job| job.id).collect::<Vec<_>>(),
+            vec![first_job.id, second_job.id],
+            "only starting and running jobs are selected in FIFO order"
+        );
+        assert_eq!(
+            get_oldest_queued_agent_job(&pool, first_session.id)
+                .await
+                .expect("queued job lookup should succeed")
+                .map(|job| job.id),
+            Some(queued_job.id),
+            "recovery selection does not alter queued jobs"
+        );
+        assert_eq!(
+            list_queued_agent_jobs(&pool, first_session.id)
+                .await
+                .expect("queued jobs should list")
+                .iter()
+                .map(|job| job.id)
+                .collect::<Vec<_>>(),
+            vec![queued_job.id]
+        );
+        assert_eq!(
+            get_agent_session(&pool, channel.id, first_agent.id)
+                .await
+                .expect("session should list")
+                .status,
+            AgentSessionStatus::Starting
+        );
+
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        assert!(transition_agent_job(
+            &mut transaction,
+            queued_job.id,
+            &AgentJobTransition {
+                expected_status: AgentJobStatus::Queued,
+                next_status: AgentJobStatus::Failed,
+                attempt_count: queued_job.attempt_count,
+                failure: Some(SanitizedFailure::new(AgentFailureCode::ProcessFailed)),
+                started_at: None,
+                finished_at: Some(timestamp(9)),
+            },
+        )
+        .await
+        .expect("failed transition should run"));
+        transaction
+            .commit()
+            .await
+            .expect("failure transition should commit");
+        let failed_job = get_agent_job(&pool, queued_job.id)
+            .await
+            .expect("failed job should remain readable");
+        assert_eq!(failed_job.status, AgentJobStatus::Failed);
+        assert_eq!(
+            failed_job.failure,
+            Some(SanitizedFailure::new(AgentFailureCode::ProcessFailed)),
+            "repository stores only the typed sanitized failure payload"
+        );
+        assert_eq!(failed_job.finished_at, Some(timestamp(9)));
+        assert_eq!(
+            get_agent_session_by_id(&pool, first_session.id)
+                .await
+                .expect("session ID lookup should succeed")
+                .id,
+            first_session.id
+        );
+    }
+
     async fn open_repository_test_database() -> (TempDir, SqlitePool) {
         let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
         let database_path = temporary_directory.path().join("repository-test.sqlite3");
@@ -657,6 +1683,98 @@ mod tests {
             agent_user_id,
             agent_session_id: AgentSessionId::new(),
             joined_at: timestamp(timestamp_second),
+        }
+    }
+
+    async fn create_invited_session(pool: &SqlitePool) -> (NewChannel, AgentUser, AgentSession) {
+        let channel = new_channel("Channel", "/workspace/channel", 1);
+        let agent = agent_user("Agent", 1);
+        insert_channel(pool, &channel)
+            .await
+            .expect("channel insertion should succeed");
+        insert_agent_user(pool, &agent)
+            .await
+            .expect("agent insertion should succeed");
+        let session = invite_agent_to_channel(pool, &invitation(channel.id, agent.id, 2))
+            .await
+            .expect("invitation should succeed")
+            .session;
+
+        (channel, agent, session)
+    }
+
+    fn local_message_event(
+        channel_id: ChannelId,
+        text: &str,
+        timestamp_second: u32,
+    ) -> NewChannelEvent {
+        NewChannelEvent {
+            id: ChannelEventId::new(),
+            channel_id,
+            author_type: EventAuthorType::LocalUser,
+            author_agent_user_id: None,
+            payload: ChannelEventPayload::Message(MessageEventPayload {
+                text: text.to_owned(),
+                target_agent_user_ids: Vec::new(),
+            }),
+            created_at: timestamp(timestamp_second),
+        }
+    }
+
+    async fn insert_queued_job(
+        pool: &SqlitePool,
+        agent_session_id: AgentSessionId,
+        trigger_event_seq: u64,
+        timestamp_second: u32,
+    ) -> AgentJob {
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        let job = insert_queued_agent_job(
+            &mut transaction,
+            &NewQueuedAgentJob {
+                id: AgentJobId::new(),
+                agent_session_id,
+                trigger_event_seq,
+                created_at: timestamp(timestamp_second),
+            },
+        )
+        .await
+        .expect("queued job insertion should succeed");
+        transaction
+            .commit()
+            .await
+            .expect("queued job transaction should commit");
+        job
+    }
+
+    async fn collect_all_page_sequences(
+        pool: &SqlitePool,
+        channel_id: ChannelId,
+        direction: EventPageDirection,
+        limit: u32,
+    ) -> Vec<u64> {
+        let mut cursor = None;
+        let mut sequences = Vec::new();
+        loop {
+            let page = list_channel_event_page(
+                pool,
+                channel_id,
+                &EventPageRequest {
+                    cursor,
+                    direction,
+                    limit: Some(limit),
+                },
+            )
+            .await
+            .expect("keyset page should list");
+            sequences.extend(page.events.into_iter().map(|event| event.seq));
+            if !page.has_more {
+                return sequences;
+            }
+            cursor = page.next_cursor;
+            assert!(
+                cursor.is_some(),
+                "a continuation must carry its last sequence"
+            );
         }
     }
 
