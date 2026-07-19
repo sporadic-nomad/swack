@@ -616,51 +616,53 @@
 
     <div class="sidebar-divider"></div>
 
-    <section class="channels-section">
-      <div class="section-heading">
-        <button class="section-title" aria-expanded="true">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
-          Channels
-        </button>
-      </div>
-      <div class="channel-list">
-        {#if isLoadingWorkspace}
-          <p class="sidebar-empty">Loading channels…</p>
-        {:else if channels.length === 0}
-          <p class="sidebar-empty">No durable channels yet.</p>
-        {:else}
-          {#each channels as channel (channel.channel.id)}
-            <button
-              class:active={selectedChannelId === channel.channel.id}
-              class="channel"
-              onclick={() => void selectChannel(channel.channel.id)}
-            >
-              <span class="hash">#</span>{channel.channel.name}
-              {#if channel.members.length > 0}<span class="unread">{channel.members.length}</span>{/if}
-            </button>
-          {/each}
-        {/if}
-      </div>
-    </section>
-
-    <section class="direct-section">
-      <div class="section-heading">
-        <button class="section-title" aria-expanded="true">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
-          Agent users
-        </button>
-      </div>
-      <div class="dm current">
-        <span class="avatar tiny" style="--avatar: #3d76ef">YO</span>You <span class="presence online"></span>
-      </div>
-      {#each agentUsers as agentUser (agentUser.id)}
-        <div class="dm">
-          <span class="avatar tiny" style={`--avatar: ${colorFor(agentUser.id)}`}>{initials(agentUser.display_name)}</span>{agentUser.display_name}
-          <span class:online={activeMembers.some(({ agent_user }) => agent_user.id === agentUser.id)} class="presence"></span>
+    <div class="sidebar-content">
+      <section class="channels-section">
+        <div class="section-heading">
+          <button class="section-title" aria-expanded="true">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+            Channels
+          </button>
         </div>
-      {/each}
-      <p class="prototype-note">Direct messages and calls are not available in this V1 prototype.</p>
-    </section>
+        <div class="channel-list">
+          {#if isLoadingWorkspace}
+            <p class="sidebar-empty">Loading channels…</p>
+          {:else if channels.length === 0}
+            <p class="sidebar-empty">No durable channels yet.</p>
+          {:else}
+            {#each channels as channel (channel.channel.id)}
+              <button
+                class:active={selectedChannelId === channel.channel.id}
+                class="channel"
+                onclick={() => void selectChannel(channel.channel.id)}
+              >
+                <span class="hash">#</span>{channel.channel.name}
+                {#if channel.members.length > 0}<span class="unread">{channel.members.length}</span>{/if}
+              </button>
+            {/each}
+          {/if}
+        </div>
+      </section>
+
+      <section class="direct-section">
+        <div class="section-heading">
+          <button class="section-title" aria-expanded="true">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+            Agent users
+          </button>
+        </div>
+        <div class="dm current">
+          <span class="avatar tiny" style="--avatar: #3d76ef">YO</span>You <span class="presence online"></span>
+        </div>
+        {#each agentUsers as agentUser (agentUser.id)}
+          <div class="dm">
+            <span class="avatar tiny" style={`--avatar: ${colorFor(agentUser.id)}`}>{initials(agentUser.display_name)}</span>{agentUser.display_name}
+            <span class:online={activeMembers.some(({ agent_user }) => agent_user.id === agentUser.id)} class="presence"></span>
+          </div>
+        {/each}
+        <p class="prototype-note">Direct messages and calls are not available in this V1 prototype.</p>
+      </section>
+    </div>
 
     <div class="profile-row">
       <button class="profile-button">
@@ -934,9 +936,9 @@
   button { border: 0; cursor: pointer; }
   svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
 
-  .app-shell { width: 100vw; min-height: 100vh; display: grid; grid-template-columns: 252px minmax(440px, 1fr) 268px; overflow: hidden; background: #fff; }
+  .app-shell { width: 100vw; height: 100vh; height: 100dvh; min-height: 0; display: grid; grid-template-columns: 252px minmax(440px, 1fr) 268px; overflow: hidden; background: #fff; }
 
-  .sidebar { position: relative; min-height: 100vh; display: flex; flex-direction: column; color: #f7f3fb; background: #3d1f4d; padding: 17px 12px 12px; }
+  .sidebar { position: relative; min-height: 0; display: flex; flex-direction: column; overflow: hidden; color: #f7f3fb; background: #3d1f4d; padding: 17px 12px 12px; }
   .workspace-heading { display: flex; align-items: center; justify-content: space-between; padding: 0 4px 17px 6px; }
   .workspace-button, .new-message { color: white; background: transparent; }
   .workspace-button { display: flex; align-items: center; gap: 9px; font-size: 17px; font-weight: 730; letter-spacing: -.02em; }
@@ -953,6 +955,7 @@
   .nav-icon.mention { font-size: 16px; font-weight: 800; }
   .badge, .unread { display: grid; place-items: center; min-width: 18px; height: 18px; margin-left: auto; padding: 0 5px; border-radius: 9px; background: #ef6a71; color: white; font-size: 10px; font-weight: 760; }
   .sidebar-divider { height: 1px; margin: 0 -12px 16px; background: rgba(255,255,255,.12); }
+  .sidebar-content { flex: 1; min-height: 0; overflow-y: auto; }
   .channels-section, .direct-section { padding: 0 0 12px; }
   .section-heading { display: flex; align-items: center; justify-content: space-between; padding: 0 5px 5px; }
   .section-title { display: flex; align-items: center; gap: 4px; color: #dfd3e3; background: none; font-size: 12px; font-weight: 700; }
@@ -981,7 +984,7 @@
   .profile-copy small { color: #c5b3cb; font-size: 11px; }
   .profile-button svg { width: 14px; height: 14px; margin-left: auto; color: #d5c7db; }
 
-  .conversation { display: flex; min-width: 0; min-height: 100vh; flex-direction: column; }
+  .conversation { display: flex; min-width: 0; min-height: 0; flex-direction: column; }
   .channel-header { z-index: 1; display: flex; min-height: 75px; align-items: center; justify-content: space-between; padding: 0 26px 0 29px; border-bottom: 1px solid #ebe9ee; background: rgba(255,255,255,.94); }
   .channel-title h1 { display: flex; gap: 7px; align-items: center; margin: 0 0 3px; color: #25232d; font-size: 17px; font-weight: 760; letter-spacing: -.025em; }
   .channel-title h1 span { color: #6a6770; font-size: 21px; font-weight: 400; }
