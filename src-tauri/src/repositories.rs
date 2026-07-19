@@ -237,6 +237,25 @@ pub async fn list_agent_users(pool: &SqlitePool) -> AppResult<Vec<AgentUser>> {
     rows.iter().map(decode_agent_user).collect()
 }
 
+/// Reads one immutable global agent-user configuration by its durable identity.
+///
+/// Runtime-only context assembly uses this rather than a frontend list result,
+/// so the provider receives the stored display name, model, and instructions.
+pub async fn get_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId) -> AppResult<AgentUser> {
+    let row = sqlx::query(
+        "SELECT id, display_name, provider, model, instructions, created_at \
+         FROM agent_users \
+         WHERE id = ?",
+    )
+    .bind(agent_user_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)?
+    .ok_or_else(AppError::not_found)?;
+
+    decode_agent_user(&row)
+}
+
 /// Inserts one channel whose directory was already canonicalized by the service layer.
 pub async fn insert_channel(pool: &SqlitePool, new_channel: &NewChannel) -> AppResult<Channel> {
     sqlx::query(
@@ -259,6 +278,24 @@ pub async fn insert_channel(pool: &SqlitePool, new_channel: &NewChannel) -> AppR
         created_at: new_channel.created_at.clone(),
         updated_at: new_channel.updated_at.clone(),
     })
+}
+
+/// Reads one durable channel by its canonical identity.
+pub async fn get_channel(pool: &SqlitePool, channel_id: ChannelId) -> AppResult<Channel> {
+    let row = sqlx::query(
+        "SELECT id AS channel_id, name AS channel_name, \
+                working_directory AS channel_working_directory, \
+                created_at AS channel_created_at, updated_at AS channel_updated_at \
+         FROM channels \
+         WHERE id = ?",
+    )
+    .bind(channel_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)?
+    .ok_or_else(AppError::not_found)?;
+
+    decode_channel(&row)
 }
 
 /// Lists every channel and its complete invited-agent summary in stable order.

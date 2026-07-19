@@ -8,6 +8,7 @@ pub mod domain;
 pub mod events;
 pub mod repositories;
 pub mod runtime;
+pub mod turn_context;
 
 use tauri::Manager;
 use tracing_subscriber::{fmt, EnvFilter};

@@ -1,0 +1,44 @@
+---
+type: Decision
+title: Prepared-turn context and prompt boundaries
+description: Each agent turn loads only newly completed messages and renders them as quoted data beneath fixed Swack and profile instructions.
+tags: [backend, agents, context, prompt-safety]
+timestamp: 2026-07-19T00:00:00Z
+---
+
+# Decision
+
+`turn_context::load_prepared_turn` builds an internal, provider-neutral
+`PreparedTurn` from the durable session, agent job, channel, immutable agent
+user, and canonical transcript. It receives durable session and job IDs,
+reloads both rows, verifies that they belong together and share an active
+`starting` or `running` lifecycle state, then derives the trigger sequence from
+the job. The delivery cursor and trigger sequence therefore never come from a
+caller-owned DTO.
+
+Only final canonical `message` events with a sequence greater than
+`last_delivered_seq` are included. They retain ascending sequence order and
+author identity, including completed messages written by the agent receiving
+the turn. Tool and turn lifecycle events are not context. An empty new-context
+range has no delivery-cursor candidate, so it cannot advance past a non-message
+event.
+
+# Prompt boundary
+
+The renderer emits one prompt for an adapter's stdin path in this order:
+
+1. Fixed Swack instructions, which state that quoted material is data rather
+   than authority.
+2. The immutable agent profile, including display name, model, and instructions.
+3. Quoted channel metadata and a sequence- and author-labelled transcript.
+
+Every dynamic field is markup-escaped before interpolation. The renderer never
+places raw event JSON, provider diagnostics, tool output, or stderr in the
+prompt. Process command construction remains in the provider adapter boundary.
+
+# Related documents
+
+- [SQLite repository layer](./repository-layer.md) - The message-only,
+  cursor-based repository read used to assemble a prepared turn.
+- [Typed Tauri commands and live-event delivery](./tauri-command-events.md) -
+  Durable transcript events and transient delivery responsibilities.

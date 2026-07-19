@@ -581,6 +581,70 @@ pub struct AgentJob {
     pub created_at: Timestamp,
 }
 
+/// Provider-neutral immutable input for one agent turn.
+///
+/// This is deliberately an internal Rust value rather than a command DTO. The
+/// runtime creates it from durable state immediately before a provider turn,
+/// and adapters receive the rendered prompt through their stdin path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedTurn {
+    pub session_id: AgentSessionId,
+    pub channel: PreparedTurnChannel,
+    pub agent: PreparedTurnAgent,
+    pub trigger_event_seq: u64,
+    pub message_range: PreparedTurnMessageRange,
+    /// The message sequence that may safely become this session's delivery cursor.
+    ///
+    /// It is `None` when the turn has no newly delivered chat messages. It
+    /// never represents a lifecycle or tool event.
+    pub highest_delivered_seq: Option<u64>,
+    pub messages: Vec<PreparedTurnMessage>,
+}
+
+/// Durable channel metadata supplied to a provider-neutral prepared turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedTurnChannel {
+    pub id: ChannelId,
+    pub name: String,
+    pub working_directory: String,
+}
+
+/// Immutable agent-user configuration supplied to a prepared turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedTurnAgent {
+    pub id: AgentUserId,
+    pub display_name: String,
+    pub model: String,
+    pub instructions: String,
+}
+
+/// The inclusive range of completed chat messages newly supplied to a turn.
+///
+/// Sequence gaps are expected because lifecycle and tool events are excluded
+/// from Codex context. `first_message_seq` and `last_message_seq` are both
+/// `None` for an empty new-context range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedTurnMessageRange {
+    pub after_sequence: u64,
+    pub first_message_seq: Option<u64>,
+    pub last_message_seq: Option<u64>,
+}
+
+/// One completed canonical chat message quoted in a prepared turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedTurnMessage {
+    pub sequence: u64,
+    pub author: PreparedTurnMessageAuthor,
+    pub text: String,
+}
+
+/// The trusted identity attached to a prepared chat message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreparedTurnMessageAuthor {
+    LocalUser,
+    AgentUser(AgentUserId),
+}
+
 /// A safe, finite reason why the fixed Codex availability check is unavailable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
