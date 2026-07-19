@@ -1,11 +1,14 @@
 //! Thin, typed Tauri command handlers that delegate backend work to managed state.
 
+use sqlx::SqlitePool;
 use tauri::State;
 
 use crate::{
+    agent_user_service::AgentUserService,
     app_state::AppState,
     domain::{
-        AppError, GetCodexAvailabilityRequest, GetCodexAvailabilityResponse,
+        AppError, CreateAgentUserRequest, CreateAgentUserResponse, GetCodexAvailabilityRequest,
+        GetCodexAvailabilityResponse, ListAgentUsersRequest, ListAgentUsersResponse,
         RecheckCodexAvailabilityRequest, RecheckCodexAvailabilityResponse,
     },
 };
@@ -35,11 +38,37 @@ pub async fn recheck_codex_availability(
     app_state.recheck_codex_availability(request).await
 }
 
+/// Creates one reusable, immutable Codex agent user.
+#[tauri::command]
+pub async fn create_agent_user(
+    request: CreateAgentUserRequest,
+    app_state: State<'_, AppState>,
+    database: State<'_, SqlitePool>,
+) -> CommandResult<CreateAgentUserResponse> {
+    AgentUserService::new(database.inner())
+        .create_agent_user(app_state.inner(), request)
+        .await
+}
+
+/// Lists reusable agent users in the durable invitation-selector order.
+#[tauri::command]
+pub async fn list_agent_users(
+    request: ListAgentUsersRequest,
+    database: State<'_, SqlitePool>,
+) -> CommandResult<ListAgentUsersResponse> {
+    AgentUserService::new(database.inner())
+        .list_agent_users(request)
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use crate::domain::{AppError, GetCodexAvailabilityRequest, RecheckCodexAvailabilityRequest};
+    use crate::domain::{
+        AppError, CreateAgentUserRequest, GetCodexAvailabilityRequest, ListAgentUsersRequest,
+        RecheckCodexAvailabilityRequest,
+    };
 
     #[test]
     fn availability_requests_accept_only_their_typed_empty_object() {
@@ -74,5 +103,39 @@ mod tests {
                 "message": "Codex is currently unavailable."
             })
         );
+    }
+
+    #[test]
+    fn agent_user_request_dtos_reject_client_owned_fields() {
+        let valid_request = json!({
+            "display_name": "Review agent",
+            "model": "gpt-5-codex",
+            "instructions": "Review the requested changes."
+        });
+        assert!(serde_json::from_value::<CreateAgentUserRequest>(valid_request).is_ok());
+
+        for client_owned_field in [
+            ("provider", json!("claude_code")),
+            ("id", json!("00000000-0000-4000-8000-000000000001")),
+            ("created_at", json!("2026-07-19T00:00:00Z")),
+        ] {
+            let mut request = json!({
+                "display_name": "Review agent",
+                "model": "gpt-5-codex",
+                "instructions": "Review the requested changes."
+            });
+            request[client_owned_field.0] = client_owned_field.1;
+            assert!(
+                serde_json::from_value::<CreateAgentUserRequest>(request).is_err(),
+                "{0} must remain server-owned",
+                client_owned_field.0
+            );
+        }
+
+        assert!(serde_json::from_value::<ListAgentUsersRequest>(json!({})).is_ok());
+        assert!(serde_json::from_value::<ListAgentUsersRequest>(json!({
+            "provider": "codex"
+        }))
+        .is_err());
     }
 }

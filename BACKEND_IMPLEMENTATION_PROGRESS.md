@@ -27,7 +27,7 @@ implementation contract remains [BACKEND_IMPLEMENTATION_PLAN.md](./BACKEND_IMPLE
 | [007](./backend-implementation-tasks/007.md) | complete | Codex | Commit `b529501`; `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo test --manifest-path src-tauri/Cargo.toml`, `cargo check --manifest-path src-tauri/Cargo.toml`, and `npm run check` passed. |
 | [008](./backend-implementation-tasks/008.md) | complete | Codex | Commit `f03b4e9`; `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo test --manifest-path src-tauri/Cargo.toml`, `cargo check --manifest-path src-tauri/Cargo.toml`, `npm run check`, and `npm run build` passed. |
 | [009](./backend-implementation-tasks/009.md) | complete | Codex | Commit `0cb49b0`; `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo test --manifest-path src-tauri/Cargo.toml`, `cargo check --manifest-path src-tauri/Cargo.toml`, `npm run check`, and `npm run build` passed. |
-| [010](./backend-implementation-tasks/010.md) | not_started | — | — |
+| [010](./backend-implementation-tasks/010.md) | in_progress | Codex | Implementing immutable agent-user service and typed commands. |
 | [011](./backend-implementation-tasks/011.md) | not_started | — | — |
 | [012](./backend-implementation-tasks/012.md) | not_started | — | — |
 | [013](./backend-implementation-tasks/013.md) | not_started | — | — |

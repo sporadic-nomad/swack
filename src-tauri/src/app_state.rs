@@ -235,6 +235,23 @@ impl AppState {
             AvailabilityState::Unavailable(_) => Err(AppError::unavailable()),
         }
     }
+
+    /// Creates deterministic availability state for in-crate service tests.
+    #[cfg(test)]
+    pub(crate) fn with_availability_for_testing(availability: CodexAvailability) -> Self {
+        let availability = match availability {
+            CodexAvailability::Available { version } => AvailabilityState::Available(
+                ResolvedCodex::new(PathBuf::from("/test/codex"), version),
+            ),
+            CodexAvailability::Unavailable { reason } => AvailabilityState::Unavailable(reason),
+        };
+
+        Self {
+            checker: Arc::new(ProcessCodexAvailabilityChecker::from_launch_environment()),
+            availability: RwLock::new(availability),
+            recheck_lock: Mutex::new(()),
+        }
+    }
 }
 
 fn codex_executable_names() -> &'static [&'static str] {

@@ -650,6 +650,7 @@ pub struct ChannelEventPage {
 
 /// Request to create one immutable V1 agent user. The provider is always Codex.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateAgentUserRequest {
     pub display_name: String,
     pub model: String,
@@ -664,6 +665,7 @@ pub struct CreateAgentUserResponse {
 
 /// Typed empty input for listing global agent users.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListAgentUsersRequest {}
 
 /// Response containing globally reusable agent users in service-defined stable order.

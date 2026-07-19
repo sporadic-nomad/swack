@@ -37,6 +37,23 @@ The initial commands use empty, unknown-field-rejecting request objects:
   check; it does not accept an executable path or arguments and does not alter
   durable records.
 
+## Immutable agent-user commands
+
+The V1 agent-user command surface has exactly two operations:
+
+- `create_agent_user` accepts only `display_name`, `model`, and
+  `instructions`. It removes surrounding Unicode whitespace, preserves all
+  interior text, validates that each value remains nonblank, then assigns the
+  UUID, UTC creation timestamp, and fixed `codex` provider in Rust. It requires
+  current Codex availability before the repository write.
+- `list_agent_users` accepts an empty request and returns persisted agent users
+  in creation-time order with UUID tie-breaking. It remains available while
+  Codex is unavailable because it is read-only.
+
+Both requests reject unknown fields, so the frontend cannot inject provider,
+identity, or timestamp values. V1 intentionally exposes no agent-user edit or
+delete command.
+
 # Live events
 
 `src-tauri/src/events.rs` is the single Rust source of truth for these names

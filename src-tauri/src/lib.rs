@@ -1,3 +1,4 @@
+pub mod agent_user_service;
 pub mod app_state;
 pub mod channel_service;
 pub mod codex_adapter;
@@ -38,7 +39,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_codex_availability,
-            commands::recheck_codex_availability
+            commands::recheck_codex_availability,
+            commands::create_agent_user,
+            commands::list_agent_users
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
