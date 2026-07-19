@@ -1,0 +1,16 @@
+---
+okf_version: "0.1"
+---
+
+# Swack Knowledge Wiki
+
+This directory contains the durable, agent-readable knowledge base for the
+Swack application. It describes the product, its domain language, and the
+decisions that should remain discoverable across implementation work.
+
+## Foundations
+
+* [Definitions](./definitions.md) - Shared terms and domain concepts used by
+  the Swack application and its planned multi-agent backend.
+* [Backend test database helper](./backend-test-database.md) - Location and
+  isolation rules for SQLite helpers used by Rust backend tests.

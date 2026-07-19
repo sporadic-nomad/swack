@@ -1,0 +1,54 @@
+# Backend Implementation Progress
+
+This tracker records the implementation status of the task files in
+[`backend-implementation-tasks`](./backend-implementation-tasks/). Keep the
+status, owner, and evidence current as work is completed. The original
+implementation contract remains [BACKEND_IMPLEMENTATION_PLAN.md](./BACKEND_IMPLEMENTATION_PLAN.md).
+
+## Status key
+
+| Status | Meaning |
+| --- | --- |
+| `not_started` | No implementation work has begun. |
+| `in_progress` | Work is actively underway. |
+| `blocked` | Work cannot continue; explain why in the notes. |
+| `complete` | Acceptance criteria have been met and evidence is recorded. |
+
+## Task register
+
+| Task | Status | Owner | Completion evidence / notes |
+| --- | --- | --- | --- |
+| [001](./backend-implementation-tasks/001.md) | in_progress | Codex | Backend foundation implementation underway. |
+| [002](./backend-implementation-tasks/002.md) | not_started | — | — |
+| [003](./backend-implementation-tasks/003.md) | not_started | — | — |
+| [004](./backend-implementation-tasks/004.md) | not_started | — | — |
+| [005](./backend-implementation-tasks/005.md) | not_started | — | — |
+| [006](./backend-implementation-tasks/006.md) | not_started | — | — |
+| [007](./backend-implementation-tasks/007.md) | not_started | — | — |
+| [008](./backend-implementation-tasks/008.md) | not_started | — | — |
+| [009](./backend-implementation-tasks/009.md) | not_started | — | — |
+| [010](./backend-implementation-tasks/010.md) | not_started | — | — |
+| [011](./backend-implementation-tasks/011.md) | not_started | — | — |
+| [012](./backend-implementation-tasks/012.md) | not_started | — | — |
+| [013](./backend-implementation-tasks/013.md) | not_started | — | — |
+| [014](./backend-implementation-tasks/014.md) | not_started | — | — |
+| [015](./backend-implementation-tasks/015.md) | not_started | — | — |
+| [016](./backend-implementation-tasks/016.md) | not_started | — | — |
+| [017](./backend-implementation-tasks/017.md) | not_started | — | — |
+| [018](./backend-implementation-tasks/018.md) | not_started | — | — |
+| [019](./backend-implementation-tasks/019.md) | not_started | — | — |
+| [020](./backend-implementation-tasks/020.md) | not_started | — | — |
+| [021](./backend-implementation-tasks/021.md) | not_started | — | — |
+| [022](./backend-implementation-tasks/022.md) | not_started | — | — |
+| [023](./backend-implementation-tasks/023.md) | not_started | — | — |
+| [024](./backend-implementation-tasks/024.md) | not_started | — | — |
+
+## Update procedure
+
+1. Change a task to `in_progress` before changing production code.
+2. When complete, link the relevant commit, test command, or manual result in
+   the evidence column and set the status to `complete`.
+3. Record a concrete missing dependency or decision for `blocked` tasks; do not
+   use `blocked` for ordinary unfinished work.
+4. If a task is split further, add the new numbered file, insert it in this
+   register, and update any dependency references before beginning it.
