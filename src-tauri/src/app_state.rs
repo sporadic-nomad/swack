@@ -119,15 +119,42 @@ impl CodexAvailabilityChecker for ProcessCodexAvailabilityChecker {
     }
 }
 
+/// An opaque executable handle created only by a successful AppState check.
+///
+/// The canonical path remains private to this module. Provider adapters can
+/// create a Tokio command from this handle, but no command handler or service
+/// can supply a replacement executable path.
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedCodexExecutable {
+    canonical_path: PathBuf,
+}
+
+impl VerifiedCodexExecutable {
+    fn from_resolved(resolved_codex: &ResolvedCodex) -> Self {
+        Self {
+            canonical_path: resolved_codex.canonical_path.clone(),
+        }
+    }
+
+    /// Creates a command for the already-verified local executable.
+    ///
+    /// Arguments are deliberately not accepted here. The Codex adapter owns
+    /// the fixed V1 argument arrays.
+    pub(crate) fn new_command(&self) -> Command {
+        Command::new(&self.canonical_path)
+    }
+}
+
 /// Shared state for launch-scoped provider availability.
 ///
 /// Durable data is intentionally absent from this type: an unavailable Codex
 /// executable affects only future mutable or dispatching work, never transcript
 /// and list reads from SQLite.
+#[derive(Clone)]
 pub struct AppState {
     checker: Arc<dyn CodexAvailabilityChecker>,
-    availability: RwLock<AvailabilityState>,
-    recheck_lock: Mutex<()>,
+    availability: Arc<RwLock<AvailabilityState>>,
+    recheck_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Clone, Debug)]
@@ -175,8 +202,8 @@ impl AppState {
 
         Self {
             checker,
-            availability: RwLock::new(initial_state),
-            recheck_lock: Mutex::new(()),
+            availability: Arc::new(RwLock::new(initial_state)),
+            recheck_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -236,6 +263,20 @@ impl AppState {
         }
     }
 
+    /// Returns the launch-scoped executable handle for an internal provider adapter.
+    ///
+    /// This clones a handle only while the latest availability check is
+    /// available. It intentionally exposes neither a path string nor a
+    /// frontend-callable way to construct a handle.
+    pub(crate) async fn verified_codex_executable(&self) -> Option<VerifiedCodexExecutable> {
+        match &*self.availability.read().await {
+            AvailabilityState::Available(resolved_codex) => {
+                Some(VerifiedCodexExecutable::from_resolved(resolved_codex))
+            }
+            AvailabilityState::Unavailable(_) => None,
+        }
+    }
+
     /// Creates deterministic availability state for in-crate service tests.
     #[cfg(test)]
     pub(crate) fn with_availability_for_testing(availability: CodexAvailability) -> Self {
@@ -248,8 +289,8 @@ impl AppState {
 
         Self {
             checker: Arc::new(ProcessCodexAvailabilityChecker::from_launch_environment()),
-            availability: RwLock::new(availability),
-            recheck_lock: Mutex::new(()),
+            availability: Arc::new(RwLock::new(availability)),
+            recheck_lock: Arc::new(Mutex::new(())),
         }
     }
 }

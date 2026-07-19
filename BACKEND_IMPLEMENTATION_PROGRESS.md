@@ -34,7 +34,7 @@ implementation contract remains [BACKEND_IMPLEMENTATION_PLAN.md](./BACKEND_IMPLE
 | [014](./backend-implementation-tasks/014.md) | complete | Codex | Commit `c47ba18`; full Rust and frontend validation passed. |
 | [015](./backend-implementation-tasks/015.md) | complete | Codex | Commit `3046c18`; full Rust and frontend validation passed. |
 | [016](./backend-implementation-tasks/016.md) | complete | Codex | Commit `b1fd9d2`; full Rust and frontend validation passed. |
-| [017](./backend-implementation-tasks/017.md) | not_started | — | — |
+| [017](./backend-implementation-tasks/017.md) | in_progress | Codex | Implementing the fixed Codex adapter boundary and command specification. |
 | [018](./backend-implementation-tasks/018.md) | not_started | — | — |
 | [019](./backend-implementation-tasks/019.md) | not_started | — | — |
 | [020](./backend-implementation-tasks/020.md) | not_started | — | — |

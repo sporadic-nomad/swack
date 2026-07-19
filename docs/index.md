@@ -24,3 +24,6 @@ decisions that should remain discoverable across implementation work.
   Stable command results plus post-commit durable and transient event rules.
 * [Prepared-turn context and prompt boundaries](./prepared-turn-context.md) -
   Provider-neutral context assembly and fixed prompt authority boundaries.
+* [Codex adapter process boundary](./codex-adapter-process-boundary.md) -
+  Verified executable ownership, fixed V1 process arguments, and stdin-only
+  prompt delivery.

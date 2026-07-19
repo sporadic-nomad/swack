@@ -31,7 +31,7 @@ pub fn run() {
             let startup_recovery = initialized_database.startup_recovery;
             let app_state = tauri::async_runtime::block_on(app_state::AppState::initialize());
             let runtime_manager = runtime::RuntimeManager::new();
-            let codex_adapter = codex_adapter::CodexAdapter::new();
+            let codex_adapter = codex_adapter::CodexAdapter::new(app_state.clone());
 
             app.manage(initialized_database.pool);
             app.manage(app_state);
