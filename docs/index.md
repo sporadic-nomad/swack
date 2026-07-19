@@ -14,3 +14,5 @@ decisions that should remain discoverable across implementation work.
   the Swack application and its planned multi-agent backend.
 * [Backend test database helper](./backend-test-database.md) - Location and
   isolation rules for SQLite helpers used by Rust backend tests.
+* [Embedded SQLite migrations](./database-migrations.md) - Ordering and
+  embedding rules for the durable SQLite migration sequence.

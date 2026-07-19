@@ -8,6 +8,7 @@ pub mod events;
 pub mod repositories;
 pub mod runtime;
 
+use tauri::Manager;
 use tracing_subscriber::{fmt, EnvFilter};
 
 // The existing tutorial command remains until a typed backend command is ready.
@@ -27,6 +28,13 @@ pub fn run() {
     initialize_logging();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let database =
+                tauri::async_runtime::block_on(database::open_app_database(app.handle()))
+                    .expect("failed to initialize Swack's local database");
+            app.manage(database);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![greet])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

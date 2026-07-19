@@ -787,6 +787,14 @@ impl AppError {
         }
     }
 
+    /// Returns a safe, actionable error when local durable storage cannot start.
+    pub const fn database_initialization() -> Self {
+        Self {
+            code: AppErrorCode::Internal,
+            message: "Swack could not initialize its local database. Check that application storage is available and try again.",
+        }
+    }
+
     /// Maps expected SQLite constraint classes to stable application errors.
     pub fn from_database_error(error: &(dyn DatabaseError + 'static)) -> Self {
         if error.is_unique_violation() {
