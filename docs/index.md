@@ -20,3 +20,5 @@ decisions that should remain discoverable across implementation work.
   durable agent, channel, and invitation repository contract.
 * [Launch-scoped Codex availability](./codex-availability.md) - Fixed Codex
   discovery, rechecks, and read-only behavior when the CLI is unavailable.
+* [Typed Tauri commands and live-event delivery](./tauri-command-events.md) -
+  Stable command results plus post-commit durable and transient event rules.

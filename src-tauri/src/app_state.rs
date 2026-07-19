@@ -17,7 +17,11 @@ use tokio::{
     time::timeout,
 };
 
-use crate::domain::{AppError, AppResult, CodexAvailability, CodexUnavailableReason};
+use crate::domain::{
+    AppError, AppResult, CodexAvailability, CodexUnavailableReason, GetCodexAvailabilityRequest,
+    GetCodexAvailabilityResponse, RecheckCodexAvailabilityRequest,
+    RecheckCodexAvailabilityResponse,
+};
 
 const CODEX_EXECUTABLE_NAME: &str = "codex";
 const CODEX_VERSION_ARGUMENT: &str = "--version";
@@ -181,6 +185,19 @@ impl AppState {
         self.availability.read().await.snapshot()
     }
 
+    /// Serves the typed frontend request for the current availability snapshot.
+    ///
+    /// This does not rerun the checker. The empty request type intentionally
+    /// leaves no surface for a frontend-provided executable path or arguments.
+    pub async fn get_codex_availability(
+        &self,
+        _request: GetCodexAvailabilityRequest,
+    ) -> AppResult<GetCodexAvailabilityResponse> {
+        Ok(GetCodexAvailabilityResponse {
+            availability: self.snapshot().await,
+        })
+    }
+
     /// Reruns the same fixed launch-PATH discovery and version check.
     ///
     /// Rechecks are serialized so an older slow result cannot overwrite a newer
@@ -196,6 +213,19 @@ impl AppState {
 
         *self.availability.write().await = next_state;
         snapshot
+    }
+
+    /// Reruns the fixed availability check for a typed frontend request.
+    ///
+    /// Like [`Self::recheck`], this updates only launch-scoped, in-memory
+    /// state. It never accepts a process path or changes durable records.
+    pub async fn recheck_codex_availability(
+        &self,
+        _request: RecheckCodexAvailabilityRequest,
+    ) -> AppResult<RecheckCodexAvailabilityResponse> {
+        Ok(RecheckCodexAvailabilityResponse {
+            availability: self.recheck().await,
+        })
     }
 
     /// Rejects mutable or dispatching work while retaining all read operations.
@@ -421,7 +451,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn successful_injected_recheck_changes_only_launch_scoped_availability() {
+    async fn typed_availability_service_returns_snapshot_and_rechecks_a_fake_checker() {
         let resolved_codex = ResolvedCodex::new(
             PathBuf::from("/verified/codex"),
             "codex-cli 1.2.3".to_owned(),
@@ -433,9 +463,14 @@ mod tests {
         let app_state = AppState::with_checker(checker).await;
 
         assert_eq!(
-            app_state.snapshot().await,
-            CodexAvailability::Unavailable {
-                reason: CodexUnavailableReason::NotFound
+            app_state
+                .get_codex_availability(GetCodexAvailabilityRequest {})
+                .await
+                .unwrap(),
+            GetCodexAvailabilityResponse {
+                availability: CodexAvailability::Unavailable {
+                    reason: CodexUnavailableReason::NotFound
+                }
             }
         );
         assert_eq!(
@@ -444,9 +479,14 @@ mod tests {
         );
 
         assert_eq!(
-            app_state.recheck().await,
-            CodexAvailability::Available {
-                version: "codex-cli 1.2.3".to_owned()
+            app_state
+                .recheck_codex_availability(RecheckCodexAvailabilityRequest {})
+                .await
+                .unwrap(),
+            RecheckCodexAvailabilityResponse {
+                availability: CodexAvailability::Available {
+                    version: "codex-cli 1.2.3".to_owned()
+                }
             }
         );
         assert!(app_state.gate_mutating_operation().await.is_ok());

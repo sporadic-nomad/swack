@@ -11,12 +11,6 @@ pub mod runtime;
 use tauri::Manager;
 use tracing_subscriber::{fmt, EnvFilter};
 
-// The existing tutorial command remains until a typed backend command is ready.
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
-
 fn initialize_logging() {
     let _ = fmt()
         .with_env_filter(EnvFilter::from_default_env())
@@ -42,7 +36,10 @@ pub fn run() {
             app.manage(codex_adapter);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![greet])
+        .invoke_handler(tauri::generate_handler![
+            commands::get_codex_availability,
+            commands::recheck_codex_availability
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

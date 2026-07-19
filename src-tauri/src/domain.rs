@@ -766,6 +766,7 @@ pub struct RetryAgentJobResponse {
 
 /// Typed empty input for reading the current Codex availability state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GetCodexAvailabilityRequest {}
 
 /// Response containing the current launch-scoped Codex availability state.
@@ -776,6 +777,7 @@ pub struct GetCodexAvailabilityResponse {
 
 /// Typed empty input for rerunning the fixed Codex availability check.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecheckCodexAvailabilityRequest {}
 
 /// Response containing the availability state after the recheck.
