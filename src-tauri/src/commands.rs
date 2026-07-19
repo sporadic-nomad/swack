@@ -9,10 +9,11 @@ use crate::{
     channel_service::ChannelService,
     domain::{
         AppError, CreateAgentUserRequest, CreateAgentUserResponse, CreateChannelRequest,
-        CreateChannelResponse, GetCodexAvailabilityRequest, GetCodexAvailabilityResponse,
-        InviteAgentToChannelRequest, InviteAgentToChannelResponse, ListAgentUsersRequest,
-        ListAgentUsersResponse, ListChannelsRequest, ListChannelsResponse,
-        RecheckCodexAvailabilityRequest, RecheckCodexAvailabilityResponse,
+        CreateChannelResponse, GetAgentSessionRequest, GetAgentSessionResponse,
+        GetCodexAvailabilityRequest, GetCodexAvailabilityResponse, InviteAgentToChannelRequest,
+        InviteAgentToChannelResponse, ListAgentUsersRequest, ListAgentUsersResponse,
+        ListChannelEventsRequest, ListChannelEventsResponse, ListChannelsRequest,
+        ListChannelsResponse, RecheckCodexAvailabilityRequest, RecheckCodexAvailabilityResponse,
     },
     events::{emit_agent_session_updated_after_commit, AgentSessionUpdatedEvent},
 };
@@ -88,6 +89,28 @@ pub async fn list_channels(
         .await
 }
 
+/// Lists one channel's canonical persisted transcript by its sequence keyset.
+#[tauri::command]
+pub async fn list_channel_events(
+    request: ListChannelEventsRequest,
+    database: State<'_, SqlitePool>,
+) -> CommandResult<ListChannelEventsResponse> {
+    ChannelService::new(database.inner())
+        .list_channel_events(request)
+        .await
+}
+
+/// Returns the durable session for one explicitly identified channel invitation.
+#[tauri::command]
+pub async fn get_agent_session(
+    request: GetAgentSessionRequest,
+    database: State<'_, SqlitePool>,
+) -> CommandResult<GetAgentSessionResponse> {
+    ChannelService::new(database.inner())
+        .get_agent_session(request)
+        .await
+}
+
 /// Invites one reusable agent user and emits its committed idle session state.
 #[tauri::command]
 pub async fn invite_agent_to_channel(
@@ -115,9 +138,9 @@ mod tests {
     use serde_json::json;
 
     use crate::domain::{
-        AppError, CreateAgentUserRequest, CreateChannelRequest, GetCodexAvailabilityRequest,
-        InviteAgentToChannelRequest, ListAgentUsersRequest, ListChannelsRequest,
-        RecheckCodexAvailabilityRequest,
+        AppError, CreateAgentUserRequest, CreateChannelRequest, GetAgentSessionRequest,
+        GetCodexAvailabilityRequest, InviteAgentToChannelRequest, ListAgentUsersRequest,
+        ListChannelEventsRequest, ListChannelsRequest, RecheckCodexAvailabilityRequest,
     };
 
     #[test]
@@ -235,6 +258,45 @@ mod tests {
         assert!(serde_json::from_value::<ListChannelsRequest>(json!({})).is_ok());
         assert!(serde_json::from_value::<ListChannelsRequest>(json!({
             "limit": 10
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn transcript_and_session_reads_require_their_typed_scoped_requests() {
+        let channel_id = "00000000-0000-4000-8000-000000000001";
+        let agent_user_id = "00000000-0000-4000-8000-000000000002";
+
+        assert!(serde_json::from_value::<ListChannelEventsRequest>(json!({
+            "channel_id": channel_id,
+            "page": {
+                "cursor": 4,
+                "direction": "after",
+                "limit": 20
+            }
+        }))
+        .is_ok());
+        assert!(serde_json::from_value::<ListChannelEventsRequest>(json!({
+            "channel_id": channel_id,
+            "page": { "offset": 20 }
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<ListChannelEventsRequest>(json!({
+            "channel_id": channel_id,
+            "page": {},
+            "session_id": "00000000-0000-4000-8000-000000000003"
+        }))
+        .is_err());
+
+        assert!(serde_json::from_value::<GetAgentSessionRequest>(json!({
+            "channel_id": channel_id,
+            "agent_user_id": agent_user_id
+        }))
+        .is_ok());
+        assert!(serde_json::from_value::<GetAgentSessionRequest>(json!({
+            "channel_id": channel_id,
+            "agent_user_id": agent_user_id,
+            "session_id": "00000000-0000-4000-8000-000000000003"
         }))
         .is_err());
     }

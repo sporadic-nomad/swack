@@ -11,8 +11,9 @@ use crate::{
     app_state::AppState,
     domain::{
         AgentSessionId, AppError, AppResult, ChannelId, CreateChannelRequest,
-        CreateChannelResponse, InviteAgentToChannelRequest, InviteAgentToChannelResponse,
-        ListChannelsRequest, ListChannelsResponse, Timestamp,
+        CreateChannelResponse, GetAgentSessionRequest, GetAgentSessionResponse,
+        InviteAgentToChannelRequest, InviteAgentToChannelResponse, ListChannelEventsRequest,
+        ListChannelEventsResponse, ListChannelsRequest, ListChannelsResponse, Timestamp,
     },
     repositories::{self, CanonicalWorkingDirectory, NewAgentInvitation, NewChannel},
 };
@@ -57,6 +58,45 @@ impl<'a> ChannelService<'a> {
     ) -> AppResult<ListChannelsResponse> {
         Ok(ListChannelsResponse {
             channels: repositories::list_channels(self.pool).await?,
+        })
+    }
+
+    /// Reads a canonical transcript page and the trusted identities needed to render it.
+    ///
+    /// This operation deliberately has no Codex-availability gate: SQLite is
+    /// the source of truth for durable transcript history, including when the
+    /// local Codex executable is unavailable. The repository validates the
+    /// channel, which distinguishes an empty page for an existing channel from
+    /// an unknown channel.
+    pub async fn list_channel_events(
+        &self,
+        request: ListChannelEventsRequest,
+    ) -> AppResult<ListChannelEventsResponse> {
+        let page =
+            repositories::list_channel_event_page(self.pool, request.channel_id, &request.page)
+                .await?;
+        let members =
+            repositories::list_channel_member_summaries(self.pool, request.channel_id).await?;
+
+        Ok(ListChannelEventsResponse { page, members })
+    }
+
+    /// Reads one invited agent's durable session without starting or requiring Codex.
+    ///
+    /// The public request always identifies the session by its channel and
+    /// invited agent-user pair so a UI cannot resolve an agent identity across
+    /// channels accidentally.
+    pub async fn get_agent_session(
+        &self,
+        request: GetAgentSessionRequest,
+    ) -> AppResult<GetAgentSessionResponse> {
+        Ok(GetAgentSessionResponse {
+            session: repositories::get_agent_session(
+                self.pool,
+                request.channel_id,
+                request.agent_user_id,
+            )
+            .await?,
         })
     }
 
@@ -171,8 +211,10 @@ mod tests {
 
     use super::*;
     use crate::domain::{
-        AgentSessionStatus, AgentUser, AgentUserId, AppErrorCode, CodexAvailability,
-        CodexUnavailableReason, Provider,
+        AgentJobId, AgentSessionStatus, AgentUser, AgentUserId, AppErrorCode, ChannelEventPayload,
+        ChannelEventType, CodexAvailability, CodexUnavailableReason, EventAuthorType,
+        EventPageDirection, EventPageRequest, GetAgentSessionRequest, ListChannelEventsRequest,
+        MessageEventPayload, Provider, ToolStartedEventPayload, TurnStartedEventPayload,
     };
 
     #[tokio::test]
@@ -262,7 +304,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_codex_rejects_channel_and_invitation_writes_but_allows_listing() {
+    async fn unavailable_codex_rejects_writes_but_allows_channel_transcript_and_session_reads() {
         let (temporary_directory, pool) = open_test_database().await;
         let workspace = create_workspace(&temporary_directory, "workspace");
         let missing_directory = temporary_directory.path().join("missing");
@@ -320,6 +362,221 @@ mod tests {
             .expect("unavailable mode must retain channel reads");
         assert_eq!(listed.channels.len(), 1);
         assert!(listed.channels[0].members.is_empty());
+
+        let invited = service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: agent_user.id,
+                },
+            )
+            .await
+            .expect("an available invitation should create a readable session");
+        let event = append_test_event(
+            &pool,
+            channel.id,
+            EventAuthorType::LocalUser,
+            None,
+            ChannelEventPayload::Message(MessageEventPayload {
+                text: "Durable context".to_owned(),
+                target_agent_user_ids: Vec::new(),
+            }),
+        )
+        .await;
+
+        // Neither read takes AppState, so an unavailable Codex snapshot cannot
+        // block access to persisted transcript or session data.
+        let transcript = service
+            .list_channel_events(ListChannelEventsRequest {
+                channel_id: channel.id,
+                page: EventPageRequest::default(),
+            })
+            .await
+            .expect("unavailable Codex must not block transcript reads");
+        assert_eq!(transcript.page.events, vec![event]);
+        assert_eq!(transcript.members.len(), 1);
+        assert_eq!(
+            service
+                .get_agent_session(GetAgentSessionRequest {
+                    channel_id: channel.id,
+                    agent_user_id: agent_user.id,
+                })
+                .await
+                .expect("unavailable Codex must not block session reads")
+                .session,
+            invited.session
+        );
+    }
+
+    #[tokio::test]
+    async fn transcript_reads_page_typed_lifecycle_events_and_member_identities() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let empty_workspace = create_workspace(&temporary_directory, "empty-workspace");
+        let service = ChannelService::new(&pool);
+        let channel = service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+        let empty_channel = service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Empty", &empty_workspace),
+            )
+            .await
+            .expect("empty channel should create")
+            .channel;
+        let agent_user = insert_test_agent_user(&pool).await;
+        let invited = service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: agent_user.id,
+                },
+            )
+            .await
+            .expect("agent should be invited");
+
+        let local_message = append_test_event(
+            &pool,
+            channel.id,
+            EventAuthorType::LocalUser,
+            None,
+            ChannelEventPayload::Message(MessageEventPayload {
+                text: "Please investigate this.".to_owned(),
+                target_agent_user_ids: Vec::new(),
+            }),
+        )
+        .await;
+        let turn_started = append_test_event(
+            &pool,
+            channel.id,
+            EventAuthorType::System,
+            None,
+            ChannelEventPayload::TurnStarted(TurnStartedEventPayload {
+                agent_session_id: invited.session.id,
+                agent_job_id: AgentJobId::new(),
+                trigger_event_seq: local_message.seq,
+            }),
+        )
+        .await;
+        let agent_message = append_test_event(
+            &pool,
+            channel.id,
+            EventAuthorType::AgentUser,
+            Some(agent_user.id),
+            ChannelEventPayload::Message(MessageEventPayload {
+                text: "I found the issue.".to_owned(),
+                target_agent_user_ids: Vec::new(),
+            }),
+        )
+        .await;
+        let tool_started = append_test_event(
+            &pool,
+            channel.id,
+            EventAuthorType::System,
+            None,
+            ChannelEventPayload::ToolStarted(ToolStartedEventPayload {
+                agent_session_id: invited.session.id,
+                agent_job_id: AgentJobId::new(),
+                tool_name: "read_file".to_owned(),
+                label: "Inspecting source".to_owned(),
+            }),
+        )
+        .await;
+
+        let first_page = service
+            .list_channel_events(ListChannelEventsRequest {
+                channel_id: channel.id,
+                page: EventPageRequest {
+                    cursor: None,
+                    direction: EventPageDirection::After,
+                    limit: Some(2),
+                },
+            })
+            .await
+            .expect("first transcript page should read");
+        assert_eq!(first_page.page.events, vec![local_message, turn_started]);
+        assert_eq!(first_page.page.next_cursor, Some(2));
+        assert!(first_page.page.has_more);
+        assert_eq!(first_page.members.len(), 1);
+        assert_eq!(first_page.members[0].member, invited.member);
+        assert_eq!(first_page.members[0].agent_user, (&agent_user).into());
+        assert_eq!(first_page.members[0].agent_session_id, invited.session.id);
+
+        let continuation_page = service
+            .list_channel_events(ListChannelEventsRequest {
+                channel_id: channel.id,
+                page: EventPageRequest {
+                    cursor: first_page.page.next_cursor,
+                    direction: EventPageDirection::After,
+                    limit: Some(2),
+                },
+            })
+            .await
+            .expect("continuation transcript page should read");
+        assert_eq!(
+            continuation_page.page.events,
+            vec![agent_message, tool_started]
+        );
+        assert_eq!(continuation_page.page.next_cursor, None);
+        assert!(!continuation_page.page.has_more);
+        assert_eq!(
+            continuation_page
+                .page
+                .events
+                .iter()
+                .map(|event| event.event_type())
+                .collect::<Vec<_>>(),
+            vec![ChannelEventType::Message, ChannelEventType::ToolStarted],
+            "canonical payload tags distinguish final chat messages from lifecycle events"
+        );
+
+        let empty_page = service
+            .list_channel_events(ListChannelEventsRequest {
+                channel_id: empty_channel.id,
+                page: EventPageRequest::default(),
+            })
+            .await
+            .expect("an existing empty channel should return an empty transcript");
+        assert!(empty_page.page.events.is_empty());
+        assert!(empty_page.members.is_empty());
+        assert_eq!(
+            service
+                .list_channel_events(ListChannelEventsRequest {
+                    channel_id: ChannelId::new(),
+                    page: EventPageRequest::default(),
+                })
+                .await
+                .expect_err("an unknown channel must not look like an empty transcript"),
+            AppError::not_found()
+        );
+        assert_eq!(
+            service
+                .get_agent_session(GetAgentSessionRequest {
+                    channel_id: channel.id,
+                    agent_user_id: AgentUserId::new(),
+                })
+                .await
+                .expect_err("a non-invited pair must not resolve to a session"),
+            AppError::not_found()
+        );
+        assert_eq!(
+            service
+                .get_agent_session(GetAgentSessionRequest {
+                    channel_id: ChannelId::new(),
+                    agent_user_id: agent_user.id,
+                })
+                .await
+                .expect_err("an unknown channel must not resolve a session"),
+            AppError::not_found()
+        );
     }
 
     #[tokio::test]
@@ -442,12 +699,24 @@ mod tests {
             )
             .await
             .expect("invitation should persist");
+        let event = append_test_event(
+            &pool,
+            channel.id,
+            EventAuthorType::LocalUser,
+            None,
+            ChannelEventPayload::Message(MessageEventPayload {
+                text: "Persisted transcript event".to_owned(),
+                target_agent_user_ids: Vec::new(),
+            }),
+        )
+        .await;
 
         pool.close().await;
         let reopened_pool = crate::database::open_test_database(&database_path)
             .await
             .expect("database should reopen");
-        let listed = ChannelService::new(&reopened_pool)
+        let reopened_service = ChannelService::new(&reopened_pool);
+        let listed = reopened_service
             .list_channels(ListChannelsRequest {})
             .await
             .expect("channels should remain listable after reopening")
@@ -462,6 +731,29 @@ mod tests {
         assert_eq!(
             listed[0].members[0].session_status,
             AgentSessionStatus::Idle
+        );
+        assert_eq!(
+            reopened_service
+                .list_channel_events(ListChannelEventsRequest {
+                    channel_id: channel.id,
+                    page: EventPageRequest::default(),
+                })
+                .await
+                .expect("transcript should remain readable after reopening")
+                .page
+                .events,
+            vec![event]
+        );
+        assert_eq!(
+            reopened_service
+                .get_agent_session(GetAgentSessionRequest {
+                    channel_id: channel.id,
+                    agent_user_id: agent_user.id,
+                })
+                .await
+                .expect("session should remain readable after reopening")
+                .session,
+            invited.session
         );
         reopened_pool.close().await;
     }
@@ -505,6 +797,28 @@ mod tests {
             .await
             .expect("test agent user should persist");
         agent_user
+    }
+
+    async fn append_test_event(
+        pool: &SqlitePool,
+        channel_id: ChannelId,
+        author_type: EventAuthorType,
+        author_agent_user_id: Option<AgentUserId>,
+        payload: ChannelEventPayload,
+    ) -> crate::domain::ChannelEvent {
+        repositories::append_channel_event_atomically(
+            pool,
+            &repositories::NewChannelEvent {
+                id: crate::domain::ChannelEventId::new(),
+                channel_id,
+                author_type,
+                author_agent_user_id,
+                payload,
+                created_at: Timestamp::now().expect("current timestamp should be persistable"),
+            },
+        )
+        .await
+        .expect("test event should persist")
     }
 
     fn available_app_state() -> AppState {

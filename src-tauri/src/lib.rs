@@ -44,6 +44,8 @@ pub fn run() {
             commands::list_agent_users,
             commands::create_channel,
             commands::list_channels,
+            commands::list_channel_events,
+            commands::get_agent_session,
             commands::invite_agent_to_channel
         ])
         .run(tauri::generate_context!())

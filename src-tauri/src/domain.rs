@@ -613,6 +613,7 @@ pub enum EventPageDirection {
 
 /// A keyset pagination request. Offset paging is deliberately not represented.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventPageRequest {
     pub cursor: Option<u64>,
     #[serde(default)]
@@ -716,6 +717,7 @@ pub struct InviteAgentToChannelResponse {
 
 /// Request to list canonical events by their durable sequence rather than an offset.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListChannelEventsRequest {
     pub channel_id: ChannelId,
     pub page: EventPageRequest,
@@ -745,6 +747,7 @@ pub struct PostChannelMessageResponse {
 
 /// Request for a session identified by its channel and invited agent user.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GetAgentSessionRequest {
     pub channel_id: ChannelId,
     pub agent_user_id: AgentUserId,
@@ -1087,6 +1090,52 @@ mod tests {
                 "state": "unavailable",
                 "reason": "version_check_timed_out"
             })
+        );
+    }
+
+    #[test]
+    fn event_page_requests_use_the_documented_default_and_maximum_sizes() {
+        assert_eq!(
+            EventPageRequest::default().page_size().unwrap(),
+            DEFAULT_EVENT_PAGE_SIZE
+        );
+        assert_eq!(
+            EventPageRequest {
+                cursor: Some(1),
+                direction: EventPageDirection::After,
+                limit: Some(MAX_EVENT_PAGE_SIZE),
+            }
+            .page_size()
+            .unwrap(),
+            MAX_EVENT_PAGE_SIZE
+        );
+
+        for invalid_request in [
+            EventPageRequest {
+                cursor: None,
+                direction: EventPageDirection::Before,
+                limit: Some(0),
+            },
+            EventPageRequest {
+                cursor: None,
+                direction: EventPageDirection::Before,
+                limit: Some(MAX_EVENT_PAGE_SIZE + 1),
+            },
+        ] {
+            assert_eq!(
+                invalid_request.page_size().unwrap_err(),
+                AppError::validation_with_message("The event page size is invalid.")
+            );
+        }
+        assert_eq!(
+            EventPageRequest {
+                cursor: Some(0),
+                direction: EventPageDirection::Before,
+                limit: None,
+            }
+            .page_size()
+            .unwrap_err(),
+            AppError::validation_with_message("The event sequence cursor is invalid.")
         );
     }
 

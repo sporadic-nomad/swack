@@ -76,6 +76,31 @@ desktop user's configured full access, so choosing a channel directory does not
 confine what the agent can read or change. V1 intentionally has no channel
 rename, deletion, or agent-removal command.
 
+## Transcript and session read commands
+
+`list_channel_events` accepts a channel ID and a keyset page request. It
+returns canonical persisted events plus invited-member summaries containing the
+trusted agent identity and session summary needed to render author information.
+It never returns transient `agent-output` deltas or reconstructs identities
+from event payloads. The page's `cursor` is an event sequence, not an offset:
+
+- The default `before` direction returns newest-first events strictly before a
+  supplied cursor; with no cursor it starts at the latest event.
+- The `after` direction returns oldest-first events strictly after a supplied
+  cursor.
+- A page defaults to 50 events and accepts at most 100. A response reports
+  `has_more` and supplies the last returned sequence as `next_cursor` when a
+  continuation exists.
+
+The command validates the channel even when it has no events, so an empty
+persisted transcript returns an empty page while an unknown channel returns the
+stable `not_found` error. It remains available while Codex is unavailable.
+
+`get_agent_session` accepts the explicit `(channel_id, agent_user_id)` pair for
+one invitation and returns its durable session state. This pairing prevents a
+global agent identity from being resolved in the wrong channel. It too is a
+read-only SQLite command and remains available when Codex is unavailable.
+
 # Live events
 
 `src-tauri/src/events.rs` is the single Rust source of truth for these names

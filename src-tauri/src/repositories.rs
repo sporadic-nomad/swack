@@ -490,6 +490,47 @@ pub async fn list_channel_event_page(
     })
 }
 
+/// Lists the trusted identity and session summary for every invited channel member.
+///
+/// This validates the channel before reading memberships so a valid, empty
+/// channel is distinguishable from an unknown channel. The ordering matches
+/// channel summaries: invitation time followed by agent-user UUID.
+pub async fn list_channel_member_summaries(
+    pool: &SqlitePool,
+    channel_id: ChannelId,
+) -> AppResult<Vec<ChannelMemberSummary>> {
+    ensure_channel_exists(pool, channel_id).await?;
+
+    let rows = sqlx::query(
+        "SELECT \
+             channel_agent_members.channel_id AS member_channel_id, \
+             channel_agent_members.agent_user_id AS member_agent_user_id, \
+             channel_agent_members.joined_at AS member_joined_at, \
+             agent_users.id AS agent_user_id, \
+             agent_users.display_name AS agent_user_display_name, \
+             agent_users.provider AS agent_user_provider, \
+             agent_users.model AS agent_user_model, \
+             agent_sessions.id AS agent_session_id, \
+             agent_sessions.status AS agent_session_status \
+         FROM channel_agent_members \
+         INNER JOIN agent_users \
+             ON agent_users.id = channel_agent_members.agent_user_id \
+         INNER JOIN agent_sessions \
+             ON agent_sessions.channel_id = channel_agent_members.channel_id \
+             AND agent_sessions.agent_user_id = channel_agent_members.agent_user_id \
+         WHERE channel_agent_members.channel_id = ? \
+         ORDER BY channel_agent_members.joined_at ASC, channel_agent_members.agent_user_id ASC",
+    )
+    .bind(channel_id.to_string())
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::from)?;
+
+    rows.iter()
+        .map(|row| decode_member_summary(row)?.ok_or_else(AppError::internal))
+        .collect()
+}
+
 /// Finds the durable session for an invited agent user in one channel.
 pub async fn get_agent_session(
     pool: &SqlitePool,

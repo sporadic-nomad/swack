@@ -47,6 +47,12 @@ use offset pagination. Repository context reads select only typed `message`
 events after a session's delivery cursor, in ascending sequence order;
 lifecycle and tool events cannot become Codex context.
 
+Channel transcript reads first validate the channel, so a valid channel with no
+events is distinguishable from an unknown channel. They also load the invited
+member summaries for that channel in stable invitation order, providing the UI
+with trusted agent identities and session summaries instead of relying on
+event payloads to reconstruct authors.
+
 The repository exposes stable FIFO reads for a session's queued jobs, session
 lookup by its invited `(channel, agent user)` pair or durable session ID, job
 lookup by durable job ID, and a read-only startup recovery selection for
