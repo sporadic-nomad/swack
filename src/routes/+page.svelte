@@ -608,7 +608,7 @@
   <meta name="description" content="A calm place for your team to talk." />
 </svelte:head>
 
-<main class="app-shell">
+<main class:members-open={showMembers} class="app-shell">
   <aside class="sidebar" aria-label="Workspace navigation">
     <div class="workspace-heading">
       <button class="workspace-button" aria-label="Open workspace menu">
@@ -735,9 +735,7 @@
         </div>
       {/if}
       <div class="welcome-block">
-        <div class="channel-symbol">#</div>
-        <h2>{selectedChannel ? `Welcome to #${activeChannelName}!` : "Welcome to Swack"}</h2>
-        <p>{selectedChannel ? "This transcript is loaded from Swack's durable local history." : "Create a channel and invite an agent to begin a durable conversation."}</p>
+        <h2>{selectedChannel ? `Welcome to #${activeChannelName}` : "Welcome to Swack"}</h2>
       </div>
       <div class="day-divider"><span>DURABLE TRANSCRIPT</span></div>
 
@@ -957,7 +955,8 @@
   button { border: 0; cursor: pointer; }
   svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
 
-  .app-shell { width: 100vw; height: 100vh; height: 100dvh; min-height: 0; display: grid; grid-template-columns: 252px minmax(440px, 1fr) 268px; overflow: hidden; background: #fff; }
+  .app-shell { width: 100vw; height: 100vh; height: 100dvh; min-height: 0; display: grid; grid-template-columns: 252px minmax(440px, 1fr); overflow: hidden; background: #fff; }
+  .app-shell.members-open { grid-template-columns: 252px minmax(440px, 1fr) 268px; }
 
   .sidebar { position: relative; min-height: 0; display: flex; flex-direction: column; overflow: hidden; color: #f7f3fb; background: #3d1f4d; padding: 17px 12px 12px; }
   .workspace-heading { display: flex; align-items: center; justify-content: space-between; padding: 0 4px 17px 6px; }
@@ -1053,10 +1052,8 @@
   .form-submit { justify-self: start; border-radius: 5px; padding: 6px 9px; color: #fff; background: #4a895c; font-size: 11px; font-weight: 700; }
   .form-submit:hover:not(:disabled) { background: #39764c; }
   .form-submit:disabled { cursor: default; opacity: .55; }
-  .welcome-block { padding: 0 0 27px; }
-  .channel-symbol { display: grid; place-items: center; width: 47px; height: 47px; margin-bottom: 12px; border-radius: 11px; background: #f2eef5; color: #5d5363; font-size: 31px; font-weight: 340; }
-  .welcome-block h2 { margin: 0 0 5px; color: #272530; font-size: 22px; letter-spacing: -.035em; }
-  .welcome-block p { margin: 0; color: #77737f; font-size: 13px; }
+  .welcome-block { padding: 0 0 18px; }
+  .welcome-block h2 { margin: 0; color: #272530; font-size: 18px; letter-spacing: -.025em; }
   .day-divider { display: flex; align-items: center; gap: 12px; margin: 0 -46px 19px; color: #85818a; font-size: 11px; font-weight: 650; }
   .day-divider::before, .day-divider::after { flex: 1; height: 1px; content: ""; background: #eeecf0; }
   .message-list { display: grid; gap: 18px; }
@@ -1116,6 +1113,6 @@
   .retry-job:hover { background: #e2d1ea; }
   .retrying-job { color: #77717d; font-size: 10px; }
 
-  @media (max-width: 1000px) { .app-shell { grid-template-columns: 225px minmax(0, 1fr); }.members-panel { position: absolute; z-index: 4; right: 0; top: 0; width: 268px; box-shadow: -8px 0 28px rgba(33,20,42,.12); }.messages-area { padding-right: 34px; padding-left: 34px; }.day-divider { margin-right: -34px; margin-left: -34px; } }
-  @media (max-width: 680px) { .app-shell { grid-template-columns: 64px minmax(0, 1fr); }.sidebar { padding: 15px 8px; }.workspace-heading { justify-content: center; padding: 0 0 17px; }.workspace-button > span:not(.workspace-mark), .workspace-button svg, .new-message, .nav-item { display: none; }.primary-nav { display: block; }.sidebar-divider { margin: 0 -8px 16px; }.section-heading { justify-content: center; padding: 0 0 6px; }.section-title { font-size: 0; }.section-title svg { width: 15px; height: 15px; }.add-button { display: none; }.channel, .dm { justify-content: center; padding: 5px; font-size: 0; }.channel .hash { font-size: 20px; }.unread, .presence { display: none; }.direct-section { padding-top: 4px; }.prototype-note { display: none; }.profile-row { padding-top: 9px; }.profile-button { justify-content: center; padding: 6px 0; }.profile-copy, .profile-button svg { display: none; }.channel-header { min-height: 68px; padding: 0 17px; }.channel-title p, .header-rule, .icon-button:nth-of-type(n+2) { display: none; }.channel-title h1 { font-size: 15px; }.messages-area { padding: 30px 19px 15px; }.day-divider { margin: 0 -19px 19px; }.welcome-block h2 { font-size: 19px; }.workspace-setup-dialog { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); padding: 14px; }.setup-grid { grid-template-columns: 1fr; }.setup-form.invite-form { grid-column: auto; }.composer-wrap { padding: 8px 14px 12px; }.format-tools button:nth-of-type(n+3), .toolbar-line { display: none; }.member-stack .mini-avatar:not(:first-child) { display: none; }.members-panel { position: fixed; width: calc(100vw - 64px); } }
+  @media (max-width: 1000px) { .app-shell, .app-shell.members-open { grid-template-columns: 225px minmax(0, 1fr); }.members-panel { position: absolute; z-index: 4; right: 0; top: 0; width: 268px; box-shadow: -8px 0 28px rgba(33,20,42,.12); }.messages-area { padding-right: 34px; padding-left: 34px; }.day-divider { margin-right: -34px; margin-left: -34px; } }
+  @media (max-width: 680px) { .app-shell, .app-shell.members-open { grid-template-columns: 64px minmax(0, 1fr); }.sidebar { padding: 15px 8px; }.workspace-heading { justify-content: center; padding: 0 0 17px; }.workspace-button > span:not(.workspace-mark), .workspace-button svg, .new-message, .nav-item { display: none; }.primary-nav { display: block; }.sidebar-divider { margin: 0 -8px 16px; }.section-heading { justify-content: center; padding: 0 0 6px; }.section-title { font-size: 0; }.section-title svg { width: 15px; height: 15px; }.add-button { display: none; }.channel, .dm { justify-content: center; padding: 5px; font-size: 0; }.channel .hash { font-size: 20px; }.unread, .presence { display: none; }.direct-section { padding-top: 4px; }.prototype-note { display: none; }.profile-row { padding-top: 9px; }.profile-button { justify-content: center; padding: 6px 0; }.profile-copy, .profile-button svg { display: none; }.channel-header { min-height: 68px; padding: 0 17px; }.channel-title p, .header-rule, .icon-button:nth-of-type(n+2) { display: none; }.channel-title h1 { font-size: 15px; }.messages-area { padding: 30px 19px 15px; }.day-divider { margin: 0 -19px 19px; }.welcome-block h2 { font-size: 19px; }.workspace-setup-dialog { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); padding: 14px; }.setup-grid { grid-template-columns: 1fr; }.setup-form.invite-form { grid-column: auto; }.composer-wrap { padding: 8px 14px 12px; }.format-tools button:nth-of-type(n+3), .toolbar-line { display: none; }.member-stack .mini-avatar:not(:first-child) { display: none; }.members-panel { position: fixed; width: calc(100vw - 64px); } }
 </style>
