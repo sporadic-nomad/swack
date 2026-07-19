@@ -38,7 +38,7 @@ implementation contract remains [BACKEND_IMPLEMENTATION_PLAN.md](./BACKEND_IMPLE
 | [018](./backend-implementation-tasks/018.md) | complete | Codex | Commit `82d9fb1`; full Rust and frontend validation passed. |
 | [019](./backend-implementation-tasks/019.md) | complete | Codex | Commit `3076c47`; full Rust and frontend validation passed. |
 | [020](./backend-implementation-tasks/020.md) | complete | Codex | Commit `6b7d03b`; full Rust and frontend validation passed. |
-| [021](./backend-implementation-tasks/021.md) | in_progress | Codex | Implementing provider-session resume and transcript rebuild recovery. |
+| [021](./backend-implementation-tasks/021.md) | complete | Codex | Commit `4bc044b`; full Rust and frontend validation passed. |
 | [022](./backend-implementation-tasks/022.md) | not_started | — | — |
 | [023](./backend-implementation-tasks/023.md) | not_started | — | — |
 | [024](./backend-implementation-tasks/024.md) | not_started | — | — |
