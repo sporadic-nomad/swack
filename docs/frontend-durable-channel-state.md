@@ -53,20 +53,22 @@ therefore cannot grow UI state without bound.
 
 # Dispatch and availability
 
-Posting a message always sends an explicit list of selected invited agent IDs.
-The list begins empty whenever a channel is selected, and an invitation never
-adds an agent to it. Checkbox selections are retained only while the same
-active channel is refreshed, and a refresh drops targets that are no longer
-members. An empty list deliberately creates a human-only message according to
-the typed command contract.
+Posting a message always sends an explicit list of invited agent IDs. The
+composer derives that list from `@Display name` mentions in the submitted
+draft: it offers invited-agent suggestions while the user types `@`, resolves
+only complete display-name matches, preserves their first appearance order,
+and sends each matching agent once. The typed request remains authoritative to
+the backend; the service does not parse message text. A message with no
+matching mention deliberately creates a human-only message according to the
+typed command contract.
 
 When Codex is unavailable, history and member browsing remain enabled. The
-composer and target controls are disabled, and the page exposes a recheck
-control that calls only `recheck_codex_availability`. Safe backend command
-errors are rendered without exposing raw Tauri, SQLite, filesystem, or process
-diagnostics. The client accepts command errors and persisted failure messages
-only when their finite code and application-owned fixed message match; any
-other error envelope falls back to generic safe copy.
+composer is disabled, and the page exposes a recheck control that calls only
+`recheck_codex_availability`. Safe backend command errors are rendered without
+exposing raw Tauri, SQLite, filesystem, or process diagnostics. The client
+accepts command errors and persisted failure messages only when their finite
+code and application-owned fixed message match; any other error envelope falls
+back to generic safe copy.
 
 # V1 workspace and turn controls
 
@@ -85,10 +87,11 @@ until the user selects **Set up** from the channel header. The UI does not
 provide V1 actions for direct messages, calls, attachments, editing, or
 deletion.
 
-The composer uses checkbox-style explicit multi-selection for invited agent
-targets. It posts precisely that ID list; message text (including `@` text)
-never adds, removes, or infers a target. An empty selection is an intentional
-human-only message.
+The composer has no separate target picker. Typing `@` opens an invited-agent
+suggestion menu, and choosing a suggestion inserts that agent's display-name
+mention into the draft. The submitted mentions determine the explicit target
+ID list; repeated mentions do not create duplicate jobs. A draft without a
+matching mention is an intentional human-only message.
 
 Posting captures both the selected channel and the submitted draft before its
 asynchronous command begins. The response clears the draft and reloads the

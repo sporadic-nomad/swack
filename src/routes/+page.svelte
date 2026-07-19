@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import {
     listenToFrontendEvents,
     MAX_AGENT_OUTPUT_DELTA_BYTES,
@@ -32,6 +32,12 @@
     attemptCount: number | null;
   };
 
+  type MentionTrigger = {
+    start: number;
+    end: number;
+    query: string;
+  };
+
   let channels = $state<ChannelSummary[]>([]);
   let agentUsers = $state<AgentUser[]>([]);
   let selectedChannelId = $state<string | null>(null);
@@ -46,7 +52,9 @@
   let inviteError = $state<AppError | null>(null);
   let retryErrors = $state<Record<string, AppError>>({});
   let draft = $state("");
-  let targetAgentUserIds = $state<string[]>([]);
+  let draftCursor = $state(0);
+  let mentionSelectionIndex = $state(0);
+  let composerTextarea = $state<HTMLTextAreaElement | undefined>(undefined);
   let agentDisplayName = $state("");
   let agentModel = $state("");
   let agentInstructions = $state("");
@@ -80,6 +88,14 @@
   let codexAvailable = $derived(availability?.state === "available");
   let isPosting = $derived(Boolean(selectedChannelId && postingChannelIds.includes(selectedChannelId)));
   let canDispatch = $derived(Boolean(selectedChannel && codexAvailable && !isPosting));
+  let activeMention = $derived(findMentionTrigger(draft, draftCursor));
+  let mentionSuggestions = $derived(
+    activeMention
+      ? activeMembers
+        .filter(({ agent_user }) => agent_user.display_name.toLocaleLowerCase().includes(activeMention.query.toLocaleLowerCase()))
+        .slice(0, 6)
+      : []
+  );
   let visibleAgentOutput = $derived(Object.entries(agentOutput).filter(([, delta]) => delta.length > 0));
   let availableInvitees = $derived(agentUsers.filter((agentUser) => !activeMembers.some(
     ({ agent_user }) => agent_user.id === agentUser.id
@@ -227,13 +243,6 @@
     return [...eventsById.values()].sort((left, right) => left.seq - right.seq);
   }
 
-  function reconcileDispatchTargets(members: ChannelMemberSummary[]) {
-    const currentMemberIds = new Set(members.map(({ agent_user }) => agent_user.id));
-    // Membership refreshes may remove an explicitly selected agent, but they
-    // must never silently target a newly invited agent.
-    targetAgentUserIds = targetAgentUserIds.filter((agentUserId) => currentMemberIds.has(agentUserId));
-  }
-
   function isKnownSelectedChannelSession(sessionId: string): boolean {
     return activeMembers.some(({ agent_session_id }) => agent_session_id === sessionId);
   }
@@ -274,7 +283,6 @@
       hasLoadedChannelDetails = true;
       olderTranscriptCursor = response.page.next_cursor;
       hasOlderTranscriptEvents = response.page.has_more;
-      reconcileDispatchTargets(response.members);
       appError = null;
     } catch (error) {
       if (generation === transcriptLoadGeneration && channelId === selectedChannelId) appError = toSafeAppError(error);
@@ -312,7 +320,6 @@
     hasLoadedChannelDetails = false;
     olderTranscriptCursor = null;
     hasOlderTranscriptEvents = false;
-    targetAgentUserIds = [];
     persistSelectedChannel(channelId);
     await loadActiveChannel(channelId);
   }
@@ -355,7 +362,6 @@
         hasLoadedChannelDetails = false;
         olderTranscriptCursor = null;
         hasOlderTranscriptEvents = false;
-        targetAgentUserIds = [];
       }
     } catch (error) {
       if (generation === workspaceLoadGeneration) appError = toSafeAppError(error);
@@ -444,7 +450,7 @@
     const requestChannelId = selectedChannelId;
     const submittedDraft = draft;
     const text = submittedDraft.trim();
-    const submittedTargetAgentUserIds = [...targetAgentUserIds];
+    const submittedTargetAgentUserIds = targetAgentUserIdsForMessage(text);
     if (!requestChannelId || !selectedChannel || selectedChannel.channel.id !== requestChannelId || !text || !canDispatch) return;
 
     postingChannelIds = [...postingChannelIds, requestChannelId];
@@ -489,14 +495,6 @@
     }
   }
 
-  function toggleTarget(agentUserId: string) {
-    if (targetAgentUserIds.includes(agentUserId)) {
-      targetAgentUserIds = targetAgentUserIds.filter((targetId) => targetId !== agentUserId);
-    } else {
-      targetAgentUserIds = [...targetAgentUserIds, agentUserId];
-    }
-  }
-
   function clearCreateAgentError() {
     createAgentError = null;
   }
@@ -513,7 +511,96 @@
     showWorkspaceSetup = false;
   }
 
+  function isMentionBoundary(character: string): boolean {
+    return !character || !/[\p{L}\p{N}_]/u.test(character);
+  }
+
+  function findMentionTrigger(text: string, cursor: number): MentionTrigger | null {
+    const textBeforeCursor = text.slice(0, cursor);
+    const mentionStart = textBeforeCursor.lastIndexOf("@");
+    if (mentionStart < 0 || !isMentionBoundary(textBeforeCursor[mentionStart - 1] ?? "")) return null;
+
+    const query = textBeforeCursor.slice(mentionStart + 1);
+    if (query.includes("\n") || query.includes("@")) return null;
+    return { start: mentionStart, end: cursor, query };
+  }
+
+  function targetAgentUserIdsForMessage(text: string): string[] {
+    const normalizedText = text.toLocaleLowerCase();
+    const membersByLongestName = [...activeMembers]
+      .filter(({ agent_user }) => agent_user.display_name.trim().length > 0)
+      .sort((left, right) => right.agent_user.display_name.length - left.agent_user.display_name.length);
+    const targetAgentUserIds: string[] = [];
+    let mentionStart = normalizedText.indexOf("@");
+
+    while (mentionStart >= 0) {
+      if (isMentionBoundary(normalizedText[mentionStart - 1] ?? "")) {
+        const target = membersByLongestName.find(({ agent_user }) => {
+          const mentionName = agent_user.display_name.trim().toLocaleLowerCase();
+          const mentionEnd = mentionStart + mentionName.length + 1;
+          return normalizedText.startsWith(mentionName, mentionStart + 1)
+            && isMentionBoundary(normalizedText[mentionEnd] ?? "");
+        });
+        if (target && !targetAgentUserIds.includes(target.agent_user.id)) {
+          targetAgentUserIds.push(target.agent_user.id);
+        }
+      }
+      mentionStart = normalizedText.indexOf("@", mentionStart + 1);
+    }
+
+    return targetAgentUserIds;
+  }
+
+  function updateDraftCursor(textarea: HTMLTextAreaElement) {
+    draftCursor = textarea.selectionStart;
+    mentionSelectionIndex = 0;
+  }
+
+  function handleDraftInput(event: Event) {
+    updateDraftCursor(event.currentTarget as HTMLTextAreaElement);
+  }
+
+  function handleDraftSelection(event: Event) {
+    updateDraftCursor(event.currentTarget as HTMLTextAreaElement);
+  }
+
+  async function selectMention(member: ChannelMemberSummary) {
+    const mention = activeMention;
+    if (!mention) return;
+
+    const mentionText = `@${member.agent_user.display_name}`;
+    const suffix = draft.slice(mention.end);
+    const separator = suffix.startsWith(" ") || suffix.startsWith("\n") ? "" : " ";
+    const nextCursor = mention.start + mentionText.length + separator.length;
+    draft = `${draft.slice(0, mention.start)}${mentionText}${separator}${suffix}`;
+    draftCursor = nextCursor;
+    mentionSelectionIndex = 0;
+
+    await tick();
+    composerTextarea?.focus();
+    composerTextarea?.setSelectionRange(nextCursor, nextCursor);
+  }
+
   function handleKeydown(event: KeyboardEvent) {
+    const selectedMention = mentionSuggestions[Math.min(mentionSelectionIndex, mentionSuggestions.length - 1)];
+    if (activeMention && selectedMention) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        mentionSelectionIndex = (mentionSelectionIndex + 1) % mentionSuggestions.length;
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        mentionSelectionIndex = (mentionSelectionIndex - 1 + mentionSuggestions.length) % mentionSuggestions.length;
+        return;
+      }
+      if (!event.shiftKey && (event.key === "Enter" || event.key === "Tab")) {
+        event.preventDefault();
+        void selectMention(selectedMention);
+        return;
+      }
+    }
+
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       void sendMessage();
@@ -778,53 +865,55 @@
     </div>
 
     <div class="composer-wrap">
-      {#if selectedChannel && activeMembers.length > 0}
-        <fieldset class="target-picker" disabled={!codexAvailable}>
-          <legend>Agent targets</legend>
-          <p>
-            {targetAgentUserIds.length === 0
-              ? "No agents selected — this sends a human-only message."
-              : `${targetAgentUserIds.length} agent${targetAgentUserIds.length === 1 ? "" : "s"} selected for this message.`}
-            @ text never changes targets.
-          </p>
-          {#each activeMembers as member (member.agent_user.id)}
-            <label class:targeted={targetAgentUserIds.includes(member.agent_user.id)} class="target-option">
-              <input
-                type="checkbox"
-                checked={targetAgentUserIds.includes(member.agent_user.id)}
-                onchange={() => toggleTarget(member.agent_user.id)}
-              />
-              {member.agent_user.display_name}
-            </label>
-          {/each}
-        </fieldset>
-      {/if}
-      <div class="composer" class:disabled={!canDispatch}>
-        <textarea
-          bind:value={draft}
-          onkeydown={handleKeydown}
-          disabled={!canDispatch}
-          placeholder={codexAvailable ? `Message #${activeChannelName}` : "Codex is unavailable — history remains readable"}
-          aria-label={`Message ${activeChannelName}`}
-        ></textarea>
-        <div class="composer-toolbar">
-          <div class="format-tools">
-            <button aria-label="Attachments are unavailable in this V1 prototype" title="Attachments are unavailable in this V1 prototype" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg></button>
-            <span class="toolbar-line"></span>
-            <button class="format-bold" aria-label="Rich-text editing is unavailable in this V1 prototype" title="Rich-text editing is unavailable in this V1 prototype" disabled>B</button>
-            <button class="format-italic" aria-label="Rich-text editing is unavailable in this V1 prototype" title="Rich-text editing is unavailable in this V1 prototype" disabled>I</button>
-          </div>
-          <div class="send-tools">
-            <button aria-label="Emoji" disabled>☺</button>
-            <button class="send-button" class:ready={draft.trim().length > 0 && canDispatch} onclick={() => void sendMessage()} disabled={!canDispatch || draft.trim().length === 0} aria-label="Send message">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
-            </button>
+      <div class="composer-container">
+        <div class="composer" class:disabled={!canDispatch}>
+          <textarea
+            bind:this={composerTextarea}
+            bind:value={draft}
+            onkeydown={handleKeydown}
+            oninput={handleDraftInput}
+            onselect={handleDraftSelection}
+            disabled={!canDispatch}
+            placeholder={codexAvailable ? `Message #${activeChannelName} · use @ to mention an agent` : "Codex is unavailable — history remains readable"}
+            aria-label={`Message ${activeChannelName}`}
+          ></textarea>
+          <div class="composer-toolbar">
+            <div class="format-tools">
+              <button aria-label="Attachments are unavailable in this V1 prototype" title="Attachments are unavailable in this V1 prototype" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg></button>
+              <span class="toolbar-line"></span>
+              <button class="format-bold" aria-label="Rich-text editing is unavailable in this V1 prototype" title="Rich-text editing is unavailable in this V1 prototype" disabled>B</button>
+              <button class="format-italic" aria-label="Rich-text editing is unavailable in this V1 prototype" title="Rich-text editing is unavailable in this V1 prototype" disabled>I</button>
+            </div>
+            <div class="send-tools">
+              <button aria-label="Emoji" disabled>☺</button>
+              <button class="send-button" class:ready={draft.trim().length > 0 && canDispatch} onclick={() => void sendMessage()} disabled={!canDispatch || draft.trim().length === 0} aria-label="Send message">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+              </button>
+            </div>
           </div>
         </div>
+        {#if canDispatch && activeMention}
+          <div class="mention-menu" id="agent-mention-menu" role="listbox" aria-label="Mention an invited agent">
+            {#each mentionSuggestions as member, index (member.agent_user.id)}
+              <button
+                type="button"
+                class:active={index === mentionSelectionIndex}
+                class="mention-option"
+                onclick={() => void selectMention(member)}
+                onmousedown={(event) => event.preventDefault()}
+              >
+                <span class="avatar mention-avatar" style={`--avatar: ${colorFor(member.agent_user.id)}`}>{initials(member.agent_user.display_name)}</span>
+                <span><strong>{member.agent_user.display_name}</strong><small>Invited agent</small></span>
+              </button>
+            {:else}
+              <p class="mention-empty">No invited agent matches @{activeMention.query}.</p>
+            {/each}
+          </div>
+        {/if}
       </div>
       <p class="compose-hint">
         {#if codexAvailable}
-          Press <kbd>Enter</kbd> to send · <kbd>Shift + Enter</kbd> for a new line · editing and deleting messages are unavailable in V1
+          Type <kbd>@</kbd> to choose an invited agent · <kbd>Enter</kbd> sends · <kbd>Shift + Enter</kbd> adds a new line
         {:else}
           Read-only while Codex is unavailable. Recheck Codex to enable dispatch.
         {/if}
@@ -1073,13 +1162,7 @@
   .load-earlier:disabled { cursor: default; opacity: .7; }
 
   .composer-wrap { padding: 9px 37px 14px; }
-  .target-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; margin: 0 0 7px; padding: 0; border: 0; color: #88838d; font-size: 10px; }
-  .target-picker legend { margin: 0 7px 0 2px; color: #68616c; font-size: 11px; font-weight: 700; }
-  .target-picker p { width: 100%; margin: 0 0 1px 2px; color: #8d8791; font-size: 10px; }
-  .target-option { display: flex; align-items: center; gap: 4px; border: 1px solid #dfdbe2; border-radius: 10px; padding: 3px 7px; color: #77717d; background: #faf9fb; font-size: 10px; }
-  .target-option.targeted { border-color: #a58bb4; color: #553469; background: #f2eaf6; }
-  .target-option input { width: 11px; height: 11px; margin: 0; accent-color: #6e4b80; }
-  .target-picker:disabled .target-option { cursor: default; opacity: .65; }
+  .composer-container { position: relative; }
   .composer { overflow: hidden; border: 1px solid #dcd8e0; border-radius: 8px; box-shadow: 0 1px 2px rgba(25,15,32,.03); transition: border-color .15s, box-shadow .15s; }
   .composer.disabled { background: #f8f7f9; }
   .composer:focus-within { border-color: #7d608d; box-shadow: 0 0 0 2px rgba(111,72,135,.1); }
@@ -1098,6 +1181,14 @@
   .composer-toolbar button:disabled { cursor: default; opacity: .55; }
   .send-button svg { fill: currentColor; stroke: white; stroke-width: 1.4; }
   .compose-hint { margin: 7px 0 0 2px; color: #a09ba5; font-size: 10px; } kbd { padding: 1px 3px; border: 1px solid #dfdbe2; border-radius: 3px; background: #faf9fb; font-family: inherit; font-size: 9px; }
+  .mention-menu { position: absolute; z-index: 3; bottom: calc(100% + 7px); left: 0; display: grid; width: min(340px, 100%); overflow: hidden; border: 1px solid #dcd6e0; border-radius: 7px; box-shadow: 0 7px 20px rgba(47,34,56,.15); background: #fff; }
+  .mention-option { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px; padding: 6px 8px; color: #4a434e; background: #fff; text-align: left; }
+  .mention-option:hover, .mention-option.active { background: #f4edf7; }
+  .mention-avatar { width: 28px; height: 28px; border-radius: 7px; font-size: 8px; }
+  .mention-option > span:last-child { display: grid; gap: 1px; min-width: 0; }
+  .mention-option strong { overflow: hidden; color: #403844; font-size: 11px; font-weight: 730; text-overflow: ellipsis; white-space: nowrap; }
+  .mention-option small, .mention-empty { color: #8e8792; font-size: 10px; }
+  .mention-empty { margin: 0; padding: 10px; line-height: 1.4; }
 
   .members-panel { min-height: 100vh; border-left: 1px solid #ebe9ee; background: #fff; padding: 23px 17px; }
   .members-panel header { display: flex; align-items: center; justify-content: space-between; margin: 0 5px 22px; }.members-panel h2 { margin: 0; font-size: 15px; letter-spacing: -.01em; }.members-panel header button { width: 23px; height: 23px; color: #79757e; background: transparent; font-size: 23px; font-weight: 300; line-height: 20px; }.members-panel header button:hover { color: #292630; }
