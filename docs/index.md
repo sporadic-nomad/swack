@@ -36,3 +36,6 @@ decisions that should remain discoverable across implementation work.
 * [Durable agent turn outcomes](./agent-turn-outcomes.md) - Prompt-delivery
   acknowledgement plus atomic durable success, tool lifecycle, and failure
   transitions.
+* [Durable frontend channel state](./frontend-durable-channel-state.md) -
+  Typed Tauri client boundaries, canonical transcript reconciliation, and
+  availability-aware dispatch behavior.
