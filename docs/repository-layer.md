@@ -93,9 +93,18 @@ an idle session together. Terminal failure inserts only `turn_failed` with a
 fixed `SanitizedFailure`, then commits failed job and session states; it never
 receives live delta text or provider diagnostics.
 
+When a running resumed turn receives the finite unavailable-session category,
+the repository owns one additional guarded immediate transaction. It appends
+the typed `session_rebuilt` audit event, clears the provider session ID, and
+resets the delivery cursor to zero while leaving the job and session `running`.
+The runtime can then reload a complete message-only prepared turn for a fresh
+provider process without requeuing or incrementing the job.
+
 # Related documents
 
 - [Embedded SQLite migrations](./database-migrations.md) - The schema and
   storage validation used by repository queries.
 - [Backend test database helper](./backend-test-database.md) - Isolated,
   migrated SQLite instances for repository tests.
+- [Provider session resume and transcript rebuild](./provider-session-rebuild.md) -
+  Provider-only context recovery under the running-job guard.

@@ -14,9 +14,9 @@ use crate::domain::{
     AgentUser, AgentUserId, AgentUserSummary, AppError, AppResult, Channel, ChannelEvent,
     ChannelEventId, ChannelEventPage, ChannelEventPayload, ChannelId, ChannelMember,
     ChannelMemberSummary, ChannelSummary, EventAuthorType, EventPageDirection, EventPageRequest,
-    MessageEventPayload, Provider, SanitizedFailure, Timestamp, ToolFinishedEventPayload,
-    ToolOutcome, ToolStartedEventPayload, TurnFailedEventPayload, TurnFinishedEventPayload,
-    TurnInterruptedEventPayload,
+    MessageEventPayload, Provider, SanitizedFailure, SessionRebuiltEventPayload, Timestamp,
+    ToolFinishedEventPayload, ToolOutcome, ToolStartedEventPayload, TurnFailedEventPayload,
+    TurnFinishedEventPayload, TurnInterruptedEventPayload,
 };
 
 /// A channel directory already canonicalized and approved by the channel service.
@@ -227,6 +227,20 @@ pub struct CompletedAgentTurn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailedAgentTurn {
     pub turn_failed: ChannelEvent,
+    pub job: AgentJob,
+    pub session: AgentSession,
+}
+
+/// The committed state that lets a running job restart with a fresh provider session.
+///
+/// A saved provider conversation is only an optimization. When that provider
+/// context is unavailable, the same durable running job retains ownership
+/// while its provider ID and delivery cursor are reset. The next prepared turn
+/// therefore reloads the complete canonical message transcript for a new
+/// provider conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RebuiltRunningAgentSession {
+    pub event: ChannelEvent,
     pub job: AgentJob,
     pub session: AgentSession,
 }
@@ -1211,6 +1225,90 @@ pub async fn append_running_agent_tool_lifecycle(
     transaction.commit().await.map_err(AppError::from)?;
 
     Ok(event)
+}
+
+/// Rebuilds only the unavailable provider context for one authorized running turn.
+///
+/// The job remains `running`, so this is not a retry and cannot replay an
+/// interrupted job. The durable provider-session ID and delivery cursor are
+/// cleared together with a compact audit event. Resetting the cursor is
+/// essential when the failed resume had already accepted stdin: a new provider
+/// conversation must receive the complete final-message transcript rather
+/// than the old provider session's incremental tail.
+pub async fn rebuild_running_agent_session(
+    pool: &SqlitePool,
+    claim: &ClaimedAgentJob,
+    rebuilt_at: Timestamp,
+) -> AppResult<RebuiltRunningAgentSession> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+    let job = get_agent_job_in_transaction(&mut transaction, claim.job.id).await?;
+    let session =
+        get_agent_session_by_id_in_transaction(&mut transaction, claim.session.id).await?;
+    ensure_running_claim(&job, &session, claim)?;
+    if session.provider_session_id.is_none() {
+        return Err(AppError::conflict());
+    }
+
+    let event = append_channel_event(
+        &mut transaction,
+        &NewChannelEvent {
+            id: ChannelEventId::new(),
+            channel_id: session.channel_id,
+            author_type: EventAuthorType::System,
+            author_agent_user_id: None,
+            payload: ChannelEventPayload::SessionRebuilt(SessionRebuiltEventPayload {
+                agent_session_id: session.id,
+                agent_job_id: job.id,
+                trigger_event_seq: job.trigger_event_seq,
+            }),
+            created_at: rebuilt_at.clone(),
+        },
+    )
+    .await?;
+    let session_changed = transition_agent_session(
+        &mut transaction,
+        session.id,
+        &AgentSessionTransition {
+            expected_status: AgentSessionStatus::Running,
+            next_status: AgentSessionStatus::Running,
+            provider_session_id: None,
+            last_completed_turn_seq: session.last_completed_turn_seq,
+            updated_at: rebuilt_at.clone(),
+        },
+    )
+    .await?;
+    if !session_changed {
+        return Err(AppError::conflict());
+    }
+    let cursor_reset = sqlx::query(
+        "UPDATE agent_sessions \
+         SET last_delivered_seq = 0 \
+         WHERE id = ? AND status = 'running'",
+    )
+    .bind(session.id.to_string())
+    .execute(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    if cursor_reset.rows_affected() != 1 {
+        return Err(AppError::conflict());
+    }
+
+    let rebuilt_session = AgentSession {
+        provider_session_id: None,
+        last_delivered_seq: 0,
+        updated_at: rebuilt_at,
+        ..session
+    };
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(RebuiltRunningAgentSession {
+        event,
+        job,
+        session: rebuilt_session,
+    })
 }
 
 /// Atomically records the final durable outcome of a successful running turn.
@@ -2733,6 +2831,131 @@ mod tests {
                 ..
             } if *author_id == agent.id && text == "Implemented it." && target_agent_user_ids.is_empty()
         ));
+    }
+
+    #[tokio::test]
+    async fn rebuilding_a_running_session_clears_only_provider_context_and_audits_it() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, _agent, session) = create_invited_session(&pool).await;
+        let history = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "Earlier durable context.", 3),
+        )
+        .await
+        .expect("history message should persist");
+        let prompt = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "Current request.", 4),
+        )
+        .await
+        .expect("prompt message should persist");
+
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        assert!(transition_agent_session(
+            &mut transaction,
+            session.id,
+            &AgentSessionTransition {
+                expected_status: AgentSessionStatus::Idle,
+                next_status: AgentSessionStatus::Idle,
+                provider_session_id: Some("missing-provider-session".to_owned()),
+                last_completed_turn_seq: None,
+                updated_at: timestamp(5),
+            },
+        )
+        .await
+        .expect("provider session should save"));
+        assert!(advance_agent_session_delivery_cursor(
+            &mut transaction,
+            session.id,
+            0,
+            history.seq,
+            &timestamp(5),
+        )
+        .await
+        .expect("history delivery cursor should advance"));
+        transaction
+            .commit()
+            .await
+            .expect("provider state should commit");
+
+        let queued_job = insert_queued_job(&pool, session.id, prompt.seq, 6).await;
+        let claim = claim_oldest_queued_agent_job(&pool, session.id, timestamp(7))
+            .await
+            .expect("job should claim")
+            .expect("queued job should be present");
+        let running = mark_claimed_agent_job_running(&pool, claim, timestamp(8))
+            .await
+            .expect("job should enter running")
+            .expect("running claim should remain current");
+        let accepted = accept_running_agent_turn_input(
+            &pool,
+            &running,
+            history.seq,
+            Some(prompt.seq),
+            timestamp(9),
+        )
+        .await
+        .expect("resumed input should acknowledge")
+        .expect("current prompt is a message");
+        assert_eq!(accepted.session.last_delivered_seq, prompt.seq);
+
+        let rebuilt = rebuild_running_agent_session(&pool, &running, timestamp(10))
+            .await
+            .expect("running provider context should rebuild");
+        assert_eq!(rebuilt.job.id, queued_job.id);
+        assert_eq!(rebuilt.job.status, AgentJobStatus::Running);
+        assert_eq!(rebuilt.session.status, AgentSessionStatus::Running);
+        assert_eq!(rebuilt.session.provider_session_id, None);
+        assert_eq!(
+            rebuilt.session.last_delivered_seq, 0,
+            "a fresh provider cannot inherit an acknowledged resume cursor"
+        );
+        assert!(matches!(
+            rebuilt.event.payload,
+            ChannelEventPayload::SessionRebuilt(ref payload)
+                if payload.agent_session_id == session.id
+                    && payload.agent_job_id == queued_job.id
+                    && payload.trigger_event_seq == prompt.seq
+        ));
+
+        let durable_session = get_agent_session_by_id(&pool, session.id)
+            .await
+            .expect("session should remain readable");
+        assert_eq!(durable_session.status, AgentSessionStatus::Running);
+        assert_eq!(durable_session.provider_session_id, None);
+        assert_eq!(durable_session.last_delivered_seq, 0);
+        assert_eq!(
+            list_completed_chat_messages_after_delivery_cursor(&pool, &durable_session)
+                .await
+                .expect("fresh context should load")
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            vec![history.seq, prompt.seq],
+            "the new provider starts from all durable final messages"
+        );
+        let page = list_channel_event_page(
+            &pool,
+            channel.id,
+            &EventPageRequest {
+                cursor: None,
+                direction: EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .expect("audit event should list");
+        assert_eq!(
+            page.events
+                .iter()
+                .map(ChannelEvent::event_type)
+                .collect::<Vec<_>>(),
+            vec![
+                ChannelEventType::Message,
+                ChannelEventType::Message,
+                ChannelEventType::SessionRebuilt,
+            ]
+        );
     }
 
     async fn open_repository_test_database() -> (TempDir, SqlitePool) {

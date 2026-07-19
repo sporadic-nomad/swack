@@ -23,6 +23,11 @@ the turn. Tool and turn lifecycle events are not context. An empty new-context
 range has no delivery-cursor candidate, so it cannot advance past a non-message
 event.
 
+If a saved provider session is rebuilt, the runtime clears this cursor before
+loading the replacement turn. The ordinary message-only query then produces
+the complete canonical transcript for the fresh provider conversation; it
+still excludes the rebuild audit and every tool, failure, and system event.
+
 # Prompt boundary
 
 The renderer emits one prompt for an adapter's stdin path in this order:
@@ -42,3 +47,5 @@ prompt. Process command construction remains in the provider adapter boundary.
   cursor-based repository read used to assemble a prepared turn.
 - [Typed Tauri commands and live-event delivery](./tauri-command-events.md) -
   Durable transcript events and transient delivery responsibilities.
+- [Provider session resume and transcript rebuild](./provider-session-rebuild.md) -
+  Why a fresh provider turn resets its durable delivery cursor.

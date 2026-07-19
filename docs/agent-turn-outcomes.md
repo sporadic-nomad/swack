@@ -52,6 +52,12 @@ session `failed`. Later jobs remain durable `queued` rows but cannot be claimed
 until an explicit retry requeues the failed or interrupted oldest job. This
 preserves per-session FIFO order.
 
+A missing saved provider session is not a terminal job failure. While an
+authorized job is still running, Swack records `session_rebuilt`, clears only
+the provider session and delivery cursor, and invokes a fresh provider turn
+from message-only durable history. The replacement provider ID reaches this
+same terminal-success transaction only after that fresh turn succeeds.
+
 ## Related concepts
 
 - [Per-session runtime worker ownership](./runtime-worker-ownership.md) -
@@ -60,3 +66,5 @@ preserves per-session FIFO order.
   The bounded adapter signal and provider-data filtering boundary.
 - [SQLite repository layer](./repository-layer.md) -
   The guarded transactions that own transcript and lifecycle writes.
+- [Provider session resume and transcript rebuild](./provider-session-rebuild.md) -
+  The narrow in-process exception to terminal provider failures.

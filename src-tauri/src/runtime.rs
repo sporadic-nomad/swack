@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 
 use crate::{
     codex_adapter::{
-        ActiveAgentProcess, ActiveProcessRegistration, AgentEvent, AgentEventSink,
+        ActiveAgentProcess, ActiveProcessRegistration, AgentError, AgentEvent, AgentEventSink,
         CodingAgentAdapter, TurnProcessSupervisor,
     },
     domain::{AgentFailureCode, AgentSessionId, AppError, AppResult, SanitizedFailure, Timestamp},
@@ -361,11 +361,19 @@ fn publish_lifecycle_update(dependencies: &WorkerDependencies, claim: &ClaimedAg
         });
 }
 
-/// The terminal durable disposition of one adapter invocation.
+/// The terminal durable disposition of one worker-owned job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TurnDisposition {
     Completed,
     Failed,
+}
+
+/// The result of one provider invocation while the durable job remains running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdapterAttemptDisposition {
+    Completed,
+    Failed(AgentFailureCode),
+    SessionUnavailable,
 }
 
 async fn invoke_adapter(
@@ -374,6 +382,56 @@ async fn invoke_adapter(
     worker: WorkerIdentity,
     claim: ClaimedAgentJob,
 ) -> AppResult<TurnDisposition> {
+    let mut claim = claim;
+    loop {
+        match invoke_adapter_attempt(dependencies, inner, worker, &claim).await? {
+            AdapterAttemptDisposition::Completed => return Ok(TurnDisposition::Completed),
+            AdapterAttemptDisposition::Failed(failure_code) => {
+                persist_turn_failure(dependencies, &claim, failure_code).await?;
+                return Ok(TurnDisposition::Failed);
+            }
+            AdapterAttemptDisposition::SessionUnavailable => {
+                let rebuilt = match repositories::rebuild_running_agent_session(
+                    &dependencies.pool,
+                    &claim,
+                    Timestamp::now()?,
+                )
+                .await
+                {
+                    Ok(rebuilt) => rebuilt,
+                    Err(error) => {
+                        tracing::warn!(
+                            agent_session_id = %claim.session.id,
+                            error_code = ?error.code,
+                            "Unable to prepare a fresh provider session after resume failure"
+                        );
+                        persist_turn_failure(dependencies, &claim, AgentFailureCode::Internal)
+                            .await?;
+                        return Ok(TurnDisposition::Failed);
+                    }
+                };
+                publish_session_rebuilt(dependencies, &rebuilt);
+                claim = ClaimedAgentJob {
+                    job: rebuilt.job,
+                    session: rebuilt.session,
+                };
+            }
+        }
+    }
+}
+
+/// Executes one provider attempt for a durable running job.
+///
+/// A saved provider session can fail without invalidating the durable job. In
+/// that one case the caller records a rebuild and runs this function again
+/// with the provider ID and delivery cursor reset. Every other finite adapter
+/// outcome remains a normal terminal turn failure.
+async fn invoke_adapter_attempt(
+    dependencies: &WorkerDependencies,
+    inner: &Weak<RuntimeInner>,
+    worker: WorkerIdentity,
+    claim: &ClaimedAgentJob,
+) -> AppResult<AdapterAttemptDisposition> {
     let turn =
         match turn_context::load_prepared_turn(&dependencies.pool, claim.session.id, claim.job.id)
             .await
@@ -385,8 +443,9 @@ async fn invoke_adapter(
                     error_code = ?error.code,
                     "Unable to load a running agent turn"
                 );
-                persist_turn_failure(dependencies, &claim, AgentFailureCode::Internal).await?;
-                return Ok(TurnDisposition::Failed);
+                return Ok(AdapterAttemptDisposition::Failed(
+                    AgentFailureCode::Internal,
+                ));
             }
         };
     let (sink, mut events) = AgentEventSink::channel();
@@ -410,6 +469,7 @@ async fn invoke_adapter(
     let mut prompt_accepted = false;
     let mut runtime_failure = None;
     let mut reported_failure = None;
+    let mut reported_completion = false;
     let mut reported_provider_session_id = None;
     let mut pending_text_deltas = Vec::new();
     let mut pending_tool_lifecycle = Vec::new();
@@ -500,7 +560,9 @@ async fn invoke_adapter(
                             pending_tool_lifecycle.push(lifecycle);
                         }
                     }
-                    AgentEvent::TurnCompleted => {}
+                    AgentEvent::TurnCompleted => {
+                        reported_completion = true;
+                    }
                     AgentEvent::TurnFailed { failure_code } => {
                         reported_failure.get_or_insert(failure_code);
                     }
@@ -511,19 +573,30 @@ async fn invoke_adapter(
     }
 
     let result = result.ok_or_else(AppError::internal)?;
+    let adapter_reported_session_unavailable =
+        matches!(&result, Err(AgentError::SessionUnavailable));
+    let may_rebuild_provider_session = claim.session.provider_session_id.is_some()
+        && adapter_reported_session_unavailable
+        && runtime_failure.is_none()
+        && !reported_completion
+        && reported_failure
+            .is_none_or(|failure_code| failure_code == AgentFailureCode::SessionUnavailable);
+    if may_rebuild_provider_session {
+        return Ok(AdapterAttemptDisposition::SessionUnavailable);
+    }
     let failure_code = runtime_failure
         .or(reported_failure)
         .or_else(|| result.as_ref().err().map(|error| error.failure_code()))
         .or_else(|| (!prompt_accepted).then_some(AgentFailureCode::Internal));
     if let Some(failure_code) = failure_code {
-        persist_turn_failure(dependencies, &claim, failure_code).await?;
-        return Ok(TurnDisposition::Failed);
+        return Ok(AdapterAttemptDisposition::Failed(failure_code));
     }
 
     let turn_result = result.expect("a non-failed adapter result should be present");
     if turn_result.final_text.trim().is_empty() {
-        persist_turn_failure(dependencies, &claim, AgentFailureCode::OutputInvalid).await?;
-        return Ok(TurnDisposition::Failed);
+        return Ok(AdapterAttemptDisposition::Failed(
+            AgentFailureCode::OutputInvalid,
+        ));
     }
     if turn_result
         .provider_session_id
@@ -531,8 +604,9 @@ async fn invoke_adapter(
         .zip(reported_provider_session_id.as_ref())
         .is_some_and(|(result_id, reported_id)| result_id != reported_id)
     {
-        persist_turn_failure(dependencies, &claim, AgentFailureCode::OutputInvalid).await?;
-        return Ok(TurnDisposition::Failed);
+        return Ok(AdapterAttemptDisposition::Failed(
+            AgentFailureCode::OutputInvalid,
+        ));
     }
     let provider_session_id = turn_result
         .provider_session_id
@@ -569,7 +643,7 @@ async fn invoke_adapter(
                 .emit_agent_session_updated(AgentSessionUpdatedEvent {
                     session: completed.session,
                 });
-            Ok(TurnDisposition::Completed)
+            Ok(AdapterAttemptDisposition::Completed)
         }
         Err(error) => {
             tracing::warn!(
@@ -577,10 +651,28 @@ async fn invoke_adapter(
                 error_code = ?error.code,
                 "Unable to persist a successful turn; recording a safe failure"
             );
-            persist_turn_failure(dependencies, &claim, AgentFailureCode::Internal).await?;
-            Ok(TurnDisposition::Failed)
+            Ok(AdapterAttemptDisposition::Failed(
+                AgentFailureCode::Internal,
+            ))
         }
     }
+}
+
+/// Publishes the compact rebuild audit only after its transaction commits.
+fn publish_session_rebuilt(
+    dependencies: &WorkerDependencies,
+    rebuilt: &repositories::RebuiltRunningAgentSession,
+) {
+    let _ = dependencies
+        .frontend_event_emitter
+        .emit_channel_event_created(ChannelEventCreatedEvent {
+            event: rebuilt.event.clone(),
+        });
+    let _ = dependencies
+        .frontend_event_emitter
+        .emit_agent_session_updated(AgentSessionUpdatedEvent {
+            session: rebuilt.session.clone(),
+        });
 }
 
 /// Forwards one acknowledged live delta without making it durable state.
@@ -852,14 +944,15 @@ mod tests {
     use crate::{
         codex_adapter::{AgentError, TurnResult},
         domain::{
-            AgentJobId, AgentJobStatus, AgentSession, AgentSessionId, AgentSessionStatus,
-            AgentUser, AgentUserId, Channel, ChannelEventId, ChannelEventPayload, ChannelId,
-            EventAuthorType, MessageEventPayload, Provider,
+            AgentFailureCode, AgentJobId, AgentJobStatus, AgentSession, AgentSessionId,
+            AgentSessionStatus, AgentUser, AgentUserId, Channel, ChannelEventId,
+            ChannelEventPayload, ChannelId, EventAuthorType, MessageEventPayload, Provider,
+            SanitizedFailure, ToolStartedEventPayload, TurnFailedEventPayload,
         },
         events::{ChannelEventCreatedEvent, FrontendEventEmission, FrontendEventEmitter},
         repositories::{
-            self, CanonicalWorkingDirectory, NewAgentInvitation, NewChannel, NewChannelEvent,
-            NewQueuedAgentJob,
+            self, AgentSessionTransition, CanonicalWorkingDirectory, NewAgentInvitation,
+            NewChannel, NewChannelEvent, NewQueuedAgentJob,
         },
     };
 
@@ -961,8 +1054,15 @@ mod tests {
     /// post-commit event ordering observable without starting a process.
     struct ScriptedAdapter {
         calls: Mutex<Vec<AgentSessionId>>,
+        observed_calls: Mutex<Vec<ObservedAdapterCall>>,
         plans: Mutex<HashMap<AgentSessionId, VecDeque<ScriptedTurn>>>,
         started: Arc<Notify>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct ObservedAdapterCall {
+        provider_session_id: Option<String>,
+        turn: crate::domain::PreparedTurn,
     }
 
     struct ScriptedTurn {
@@ -975,6 +1075,7 @@ mod tests {
         fn new(plans: HashMap<AgentSessionId, VecDeque<ScriptedTurn>>) -> Self {
             Self {
                 calls: Mutex::new(Vec::new()),
+                observed_calls: Mutex::new(Vec::new()),
                 plans: Mutex::new(plans),
                 started: Arc::new(Notify::new()),
             }
@@ -999,12 +1100,19 @@ mod tests {
         fn run_turn<'a>(
             &'a self,
             session: &'a AgentSession,
-            _turn: crate::domain::PreparedTurn,
+            turn: crate::domain::PreparedTurn,
             sink: AgentEventSink,
             _process_supervisor: Arc<dyn TurnProcessSupervisor>,
         ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
             let session_id = session.id;
             self.calls.lock().unwrap().push(session_id);
+            self.observed_calls
+                .lock()
+                .unwrap()
+                .push(ObservedAdapterCall {
+                    provider_session_id: session.provider_session_id.clone(),
+                    turn,
+                });
             let plan = self
                 .plans
                 .lock()
@@ -1351,6 +1459,18 @@ mod tests {
                 .eq([later_job.id]),
             "the durable queue survives independently of discarded runtime workers"
         );
+        let restart_adapter = Arc::new(ScriptedAdapter::new(HashMap::new()));
+        let restart_runtime = RuntimeManager::new(
+            reopened_pool.clone(),
+            restart_adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+        restart_runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_worker_count(&restart_runtime, 0).await;
+        assert!(
+            restart_adapter.calls.lock().unwrap().is_empty(),
+            "startup-interrupted work remains retry-only even when its session receives a wake"
+        );
         reopened_pool.close().await;
     }
 
@@ -1488,6 +1608,222 @@ mod tests {
                 crate::domain::ChannelEventType::TurnFinished,
             ],
             "each durable runtime event is emitted only after its transaction commits"
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_resumed_session_rebuilds_from_only_final_messages_and_saves_replacement_id(
+    ) {
+        let fixture = RuntimeFixture::new().await;
+        let history = fixture.append_local_message("durable history").await;
+        fixture
+            .set_saved_provider_session_and_cursor("missing-provider-session", history.seq)
+            .await;
+        fixture.append_tool_started_event().await;
+        fixture.append_turn_failed_event().await;
+        let job = fixture.queue_job(fixture.session.id, u64::MAX).await;
+
+        let replacement_provider_session_id = "replacement-provider-session";
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([
+                ScriptedTurn {
+                    events: vec![
+                        AgentEvent::PromptAccepted,
+                        AgentEvent::TextDelta {
+                            text: "resume partial delta".to_owned(),
+                        },
+                        AgentEvent::TurnFailed {
+                            failure_code: AgentFailureCode::SessionUnavailable,
+                        },
+                    ],
+                    result: Err(AgentError::SessionUnavailable),
+                    finish_receiver: None,
+                },
+                ScriptedTurn {
+                    events: vec![
+                        AgentEvent::PromptAccepted,
+                        AgentEvent::SessionEstablished {
+                            provider_session_id: replacement_provider_session_id.to_owned(),
+                        },
+                        AgentEvent::TextDelta {
+                            text: "fresh final response".to_owned(),
+                        },
+                        AgentEvent::TurnCompleted,
+                    ],
+                    result: Ok(TurnResult {
+                        provider_session_id: Some(replacement_provider_session_id.to_owned()),
+                        final_text: "fresh final response".to_owned(),
+                    }),
+                    finish_receiver: None,
+                },
+            ]),
+        )])));
+        let emitter = Arc::new(RecordingEmitter::default());
+        let runtime = RuntimeManager::new(fixture.pool.clone(), adapter.clone(), emitter.clone());
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Completed).await;
+
+        let observed_calls = adapter.observed_calls.lock().unwrap().clone();
+        assert_eq!(observed_calls.len(), 2);
+        assert_eq!(
+            observed_calls[0].provider_session_id.as_deref(),
+            Some("missing-provider-session"),
+            "a session with a saved provider ID selects the resume adapter path"
+        );
+        assert_eq!(
+            observed_calls[1].provider_session_id, None,
+            "the rebuilt attempt must use a fresh exec path rather than resume"
+        );
+        assert_eq!(
+            observed_calls[0]
+                .turn
+                .messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["message 1"],
+            "the original resume receives only its normal incremental context"
+        );
+        assert_eq!(
+            observed_calls[1]
+                .turn
+                .messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["durable history", "message 1"],
+            "the fresh provider receives the complete durable message transcript"
+        );
+
+        let session = repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
+            .await
+            .unwrap();
+        assert_eq!(session.status, AgentSessionStatus::Idle);
+        assert_eq!(session.last_delivered_seq, job.trigger_event_seq);
+        assert_eq!(
+            session.provider_session_id.as_deref(),
+            Some(replacement_provider_session_id),
+            "only the successful fresh attempt replaces the unavailable provider ID"
+        );
+
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(20),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            transcript
+                .events
+                .iter()
+                .map(crate::domain::ChannelEvent::event_type)
+                .collect::<Vec<_>>(),
+            vec![
+                crate::domain::ChannelEventType::Message,
+                crate::domain::ChannelEventType::ToolStarted,
+                crate::domain::ChannelEventType::TurnFailed,
+                crate::domain::ChannelEventType::Message,
+                crate::domain::ChannelEventType::SessionRebuilt,
+                crate::domain::ChannelEventType::Message,
+                crate::domain::ChannelEventType::TurnFinished,
+            ],
+            "the compact rebuild audit commits before the fresh turn's terminal records"
+        );
+        assert!(matches!(
+            &transcript.events[4].payload,
+            ChannelEventPayload::SessionRebuilt(payload)
+                if payload.agent_session_id == fixture.session.id
+                    && payload.agent_job_id == job.id
+                    && payload.trigger_event_seq == job.trigger_event_seq
+        ));
+        assert_eq!(
+            emitter
+                .channel_events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|event| event.event.event_type())
+                .collect::<Vec<_>>(),
+            vec![
+                crate::domain::ChannelEventType::SessionRebuilt,
+                crate::domain::ChannelEventType::Message,
+                crate::domain::ChannelEventType::TurnFinished,
+            ],
+            "the audit and replacement response are emitted only after their commits"
+        );
+        assert_eq!(
+            emitter
+                .outputs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|output| output.delta.as_str())
+                .collect::<Vec<_>>(),
+            vec!["resume partial delta", "fresh final response"],
+            "both acknowledged attempts may stream transient output"
+        );
+        assert!(
+            !format!("{:?}", transcript.events).contains("resume partial delta"),
+            "a failed resume never turns its transient output into canonical history"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_specific_session_unavailable_error_allows_a_rebuild() {
+        let fixture = RuntimeFixture::new().await;
+        fixture
+            .set_saved_provider_session_and_cursor("saved-provider-session", 0)
+            .await;
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::PromptAccepted],
+                result: Err(AgentError::ProcessFailed),
+                finish_receiver: None,
+            }]),
+        )])));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Failed).await;
+
+        assert_eq!(adapter.calls.lock().unwrap().len(), 1);
+        let session = repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            session.provider_session_id.as_deref(),
+            Some("saved-provider-session")
+        );
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            transcript
+                .events
+                .iter()
+                .all(|event| event.event_type() != crate::domain::ChannelEventType::SessionRebuilt),
+            "ordinary process failures remain terminal and never trigger a fresh execution"
         );
     }
 
@@ -1782,6 +2118,104 @@ mod tests {
             .await
             .unwrap()
             .session
+        }
+
+        async fn append_local_message(&self, text: &str) -> crate::domain::ChannelEvent {
+            repositories::append_channel_event_atomically(
+                &self.pool,
+                &NewChannelEvent {
+                    id: ChannelEventId::new(),
+                    channel_id: self.channel.id,
+                    author_type: EventAuthorType::LocalUser,
+                    author_agent_user_id: None,
+                    payload: ChannelEventPayload::Message(MessageEventPayload {
+                        text: text.to_owned(),
+                        target_agent_user_ids: Vec::new(),
+                    }),
+                    created_at: Timestamp::now().unwrap(),
+                },
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn append_tool_started_event(&self) {
+            repositories::append_channel_event_atomically(
+                &self.pool,
+                &NewChannelEvent {
+                    id: ChannelEventId::new(),
+                    channel_id: self.channel.id,
+                    author_type: EventAuthorType::System,
+                    author_agent_user_id: None,
+                    payload: ChannelEventPayload::ToolStarted(ToolStartedEventPayload {
+                        agent_session_id: self.session.id,
+                        agent_job_id: AgentJobId::new(),
+                        tool_name: "command".to_owned(),
+                        label: "Running command".to_owned(),
+                    }),
+                    created_at: Timestamp::now().unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        async fn append_turn_failed_event(&self) {
+            repositories::append_channel_event_atomically(
+                &self.pool,
+                &NewChannelEvent {
+                    id: ChannelEventId::new(),
+                    channel_id: self.channel.id,
+                    author_type: EventAuthorType::System,
+                    author_agent_user_id: None,
+                    payload: ChannelEventPayload::TurnFailed(TurnFailedEventPayload {
+                        agent_session_id: self.session.id,
+                        agent_job_id: AgentJobId::new(),
+                        trigger_event_seq: 1,
+                        failure: SanitizedFailure::new(AgentFailureCode::ProcessFailed),
+                    }),
+                    created_at: Timestamp::now().unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        async fn set_saved_provider_session_and_cursor(
+            &self,
+            provider_session_id: &str,
+            last_delivered_seq: u64,
+        ) {
+            let session = repositories::get_agent_session_by_id(&self.pool, self.session.id)
+                .await
+                .unwrap();
+            let updated_at = Timestamp::now().unwrap();
+            let mut transaction = self.pool.begin().await.unwrap();
+            assert!(repositories::transition_agent_session(
+                &mut transaction,
+                session.id,
+                &AgentSessionTransition {
+                    expected_status: session.status,
+                    next_status: session.status,
+                    provider_session_id: Some(provider_session_id.to_owned()),
+                    last_completed_turn_seq: session.last_completed_turn_seq,
+                    updated_at: updated_at.clone(),
+                },
+            )
+            .await
+            .unwrap());
+            if last_delivered_seq != 0 {
+                assert!(repositories::advance_agent_session_delivery_cursor(
+                    &mut transaction,
+                    session.id,
+                    session.last_delivered_seq,
+                    last_delivered_seq,
+                    &updated_at,
+                )
+                .await
+                .unwrap());
+            }
+            transaction.commit().await.unwrap();
         }
 
         async fn queue_job(
