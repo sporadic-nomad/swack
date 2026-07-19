@@ -16,3 +16,5 @@ decisions that should remain discoverable across implementation work.
   isolation rules for SQLite helpers used by Rust backend tests.
 * [Embedded SQLite migrations](./database-migrations.md) - Ordering and
   embedding rules for the durable SQLite migration sequence.
+* [SQLite repository layer](./repository-layer.md) - SQL ownership and the
+  durable agent, channel, and invitation repository contract.
