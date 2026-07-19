@@ -80,8 +80,10 @@ The page exposes three typed, availability-gated setup forms:
   currently selected channel.
 
 Each form renders the backend's safe validation error beside the control that
-caused it. The UI does not provide V1 actions for direct messages, calls,
-attachments, editing, or deletion.
+caused it. They live in a dedicated workspace-setup modal, which stays closed
+until the user selects **Set up** from the channel header. The UI does not
+provide V1 actions for direct messages, calls, attachments, editing, or
+deletion.
 
 The composer uses checkbox-style explicit multi-selection for invited agent
 targets. It posts precisely that ID list; message text (including `@` text)
