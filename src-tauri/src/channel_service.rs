@@ -15,7 +15,7 @@ use crate::{
         GetAgentSessionRequest, GetAgentSessionResponse, InviteAgentToChannelRequest,
         InviteAgentToChannelResponse, ListChannelEventsRequest, ListChannelEventsResponse,
         ListChannelsRequest, ListChannelsResponse, MessageEventPayload, PostChannelMessageRequest,
-        PostChannelMessageResponse, Timestamp,
+        PostChannelMessageResponse, RetryAgentJobRequest, RetryAgentJobResponse, Timestamp,
     },
     repositories::{
         self, CanonicalWorkingDirectory, NewAgentInvitation, NewChannel, NewChannelEvent,
@@ -199,6 +199,25 @@ impl<'a> ChannelService<'a> {
         Ok(PostChannelMessageResponse { event, jobs })
     }
 
+    /// Deliberately requeues one previously failed or interrupted job.
+    ///
+    /// Availability is checked before reading or changing SQLite, so an
+    /// unavailable Codex installation leaves the durable failed/interrupted
+    /// row untouched. The repository preserves the row's trigger sequence and
+    /// creation timestamp, which keeps the retry in its original FIFO slot.
+    pub async fn retry_agent_job(
+        &self,
+        app_state: &AppState,
+        request: RetryAgentJobRequest,
+    ) -> AppResult<RetryAgentJobResponse> {
+        app_state.gate_mutating_operation().await?;
+
+        let (job, session) =
+            repositories::retry_agent_job(self.pool, request.job_id, Timestamp::now()?).await?;
+
+        Ok(RetryAgentJobResponse { job, session })
+    }
+
     /// Exercises the pre-Task-013 deferred transaction hazard in a regression test.
     ///
     /// The barrier is reached only after the transaction has completed its
@@ -361,16 +380,17 @@ const fn invalid_working_directory() -> AppError {
 mod tests {
     use std::{fs, path::PathBuf, sync::Arc};
 
-    use sqlx::{query_scalar, SqlitePool};
+    use sqlx::{query_scalar, Sqlite, SqlitePool, Transaction};
     use tempfile::TempDir;
     use tokio::sync::Barrier;
 
     use super::*;
     use crate::domain::{
-        AgentJobId, AgentSessionStatus, AgentUser, AgentUserId, AppErrorCode, ChannelEventPayload,
-        ChannelEventType, CodexAvailability, CodexUnavailableReason, EventAuthorType,
-        EventPageDirection, EventPageRequest, GetAgentSessionRequest, ListChannelEventsRequest,
-        MessageEventPayload, Provider, ToolStartedEventPayload, TurnStartedEventPayload,
+        AgentFailureCode, AgentJob, AgentJobStatus, AgentSessionStatus, AgentUser, AgentUserId,
+        AppErrorCode, ChannelEventPayload, ChannelEventType, CodexAvailability,
+        CodexUnavailableReason, EventAuthorType, EventPageDirection, EventPageRequest,
+        GetAgentSessionRequest, ListChannelEventsRequest, MessageEventPayload, Provider,
+        RetryAgentJobRequest, SanitizedFailure, ToolStartedEventPayload, TurnStartedEventPayload,
     };
 
     #[tokio::test]
@@ -1400,6 +1420,532 @@ mod tests {
             invited.session
         );
         reopened_pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn database_reopen_interrupts_active_jobs_without_replaying_or_changing_queued_jobs() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
+        let database_path = temporary_directory.path().join("recovery.sqlite3");
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let pool = crate::database::open_test_database(&database_path)
+            .await
+            .expect("migrated temporary database should open");
+        let service = ChannelService::new(&pool);
+        let channel = service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+        let first_agent = insert_test_agent_user(&pool).await;
+        let second_agent = insert_named_test_agent_user(&pool, "Second agent").await;
+        let first_invitation = service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: first_agent.id,
+                },
+            )
+            .await
+            .expect("first invitation should persist");
+        let second_invitation = service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: second_agent.id,
+                },
+            )
+            .await
+            .expect("second invitation should persist");
+        let first_active = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "First active turn".to_owned(),
+                    target_agent_user_ids: vec![first_agent.id],
+                },
+            )
+            .await
+            .expect("first job should queue")
+            .jobs
+            .into_iter()
+            .next()
+            .expect("one first job should be returned");
+        let second_active = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "Second active turn".to_owned(),
+                    target_agent_user_ids: vec![second_agent.id],
+                },
+            )
+            .await
+            .expect("second job should queue")
+            .jobs
+            .into_iter()
+            .next()
+            .expect("one second job should be returned");
+        let queued_later = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "Later queued turn".to_owned(),
+                    target_agent_user_ids: vec![first_agent.id],
+                },
+            )
+            .await
+            .expect("later job should queue")
+            .jobs
+            .into_iter()
+            .next()
+            .expect("one queued job should be returned");
+
+        let lifecycle_time = Timestamp::now().expect("current timestamp should persist");
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        transition_job_for_test(
+            &mut transaction,
+            &first_active,
+            AgentJobStatus::Starting,
+            None,
+            Some(lifecycle_time.clone()),
+            None,
+        )
+        .await;
+        transition_session_for_test(
+            &mut transaction,
+            &first_invitation.session,
+            AgentSessionStatus::Starting,
+            lifecycle_time.clone(),
+        )
+        .await;
+        transition_job_for_test(
+            &mut transaction,
+            &second_active,
+            AgentJobStatus::Running,
+            None,
+            Some(lifecycle_time.clone()),
+            None,
+        )
+        .await;
+        transition_session_for_test(
+            &mut transaction,
+            &second_invitation.session,
+            AgentSessionStatus::Running,
+            lifecycle_time.clone(),
+        )
+        .await;
+        transaction
+            .commit()
+            .await
+            .expect("lifecycle state should commit");
+
+        pool.close().await;
+        let reopened_pool = crate::database::open_test_database(&database_path)
+            .await
+            .expect("opening the database should run interruption recovery");
+
+        for active_job in [&first_active, &second_active] {
+            let recovered = repositories::get_agent_job(&reopened_pool, active_job.id)
+                .await
+                .expect("interrupted job should remain readable");
+            assert_eq!(recovered.status, AgentJobStatus::Interrupted);
+            assert_eq!(recovered.attempt_count, active_job.attempt_count);
+            assert_eq!(recovered.started_at, Some(lifecycle_time.clone()));
+            assert_eq!(
+                recovered.failure,
+                Some(SanitizedFailure::new(AgentFailureCode::Interrupted))
+            );
+            assert!(recovered.finished_at.is_some());
+        }
+        assert_eq!(
+            repositories::get_agent_session_by_id(&reopened_pool, first_invitation.session.id)
+                .await
+                .expect("first session should remain readable")
+                .status,
+            AgentSessionStatus::Failed
+        );
+        assert_eq!(
+            repositories::get_agent_session_by_id(&reopened_pool, second_invitation.session.id)
+                .await
+                .expect("second session should remain readable")
+                .status,
+            AgentSessionStatus::Failed
+        );
+        assert_eq!(
+            repositories::list_queued_agent_jobs(&reopened_pool, first_invitation.session.id)
+                .await
+                .expect("later queued job should remain readable"),
+            vec![queued_later.clone()],
+            "startup recovery must not dispatch, reorder, or otherwise alter queued work"
+        );
+
+        let events = repositories::list_channel_event_page(
+            &reopened_pool,
+            channel.id,
+            &EventPageRequest {
+                cursor: None,
+                direction: EventPageDirection::After,
+                limit: Some(100),
+            },
+        )
+        .await
+        .expect("recovery events should be readable")
+        .events;
+        let interrupted_job_ids = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                ChannelEventPayload::TurnInterrupted(payload) => Some(payload.agent_job_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(interrupted_job_ids, vec![first_active.id, second_active.id]);
+        reopened_pool.close().await;
+
+        let reopened_again_pool = crate::database::open_test_database(&database_path)
+            .await
+            .expect("reopening an already recovered database should remain safe");
+        let events_after_second_reopen = repositories::list_channel_event_page(
+            &reopened_again_pool,
+            channel.id,
+            &EventPageRequest {
+                cursor: None,
+                direction: EventPageDirection::After,
+                limit: Some(100),
+            },
+        )
+        .await
+        .expect("second recovery check should leave events readable")
+        .events;
+        let interrupted_job_ids_after_second_reopen = events_after_second_reopen
+            .iter()
+            .filter_map(|event| match &event.payload {
+                ChannelEventPayload::TurnInterrupted(payload) => Some(payload.agent_job_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            interrupted_job_ids_after_second_reopen, interrupted_job_ids,
+            "a second startup must not append duplicate interruption events"
+        );
+        for active_job in [&first_active, &second_active] {
+            assert_eq!(
+                repositories::get_agent_job(&reopened_again_pool, active_job.id)
+                    .await
+                    .expect("recovered job should remain readable after a second startup")
+                    .status,
+                AgentJobStatus::Interrupted
+            );
+        }
+        reopened_again_pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn retry_reuses_the_failed_job_row_clears_failure_and_restores_its_fifo_position() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let service = ChannelService::new(&pool);
+        let channel = service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+        let agent = insert_test_agent_user(&pool).await;
+        let invitation = service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: agent.id,
+                },
+            )
+            .await
+            .expect("invitation should create a session");
+        let failed_job = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "Retry me".to_owned(),
+                    target_agent_user_ids: vec![agent.id],
+                },
+            )
+            .await
+            .expect("first job should queue")
+            .jobs
+            .into_iter()
+            .next()
+            .expect("one failed job should be returned");
+        let later_job = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "Wait behind the retry".to_owned(),
+                    target_agent_user_ids: vec![agent.id],
+                },
+            )
+            .await
+            .expect("later job should queue")
+            .jobs
+            .into_iter()
+            .next()
+            .expect("one later job should be returned");
+
+        let failed_at = Timestamp::now().expect("current timestamp should persist");
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        transition_job_for_test(
+            &mut transaction,
+            &failed_job,
+            AgentJobStatus::Failed,
+            Some(SanitizedFailure::new(AgentFailureCode::ProcessFailed)),
+            Some(failed_at.clone()),
+            Some(failed_at),
+        )
+        .await;
+        transaction.commit().await.expect("failure should commit");
+
+        let retried = service
+            .retry_agent_job(
+                &available_app_state(),
+                RetryAgentJobRequest {
+                    job_id: failed_job.id,
+                },
+            )
+            .await
+            .expect("a failed job should be deliberately retryable");
+        assert_eq!(retried.job.id, failed_job.id);
+        assert_eq!(retried.job.agent_session_id, failed_job.agent_session_id);
+        assert_eq!(retried.job.trigger_event_seq, failed_job.trigger_event_seq);
+        assert_eq!(retried.job.created_at, failed_job.created_at);
+        assert_eq!(retried.job.status, AgentJobStatus::Queued);
+        assert_eq!(retried.job.attempt_count, failed_job.attempt_count + 1);
+        assert_eq!(retried.job.failure, None);
+        assert_eq!(retried.job.started_at, None);
+        assert_eq!(retried.job.finished_at, None);
+        assert_eq!(retried.session.id, invitation.session.id);
+        assert_eq!(retried.session.status, AgentSessionStatus::Queued);
+        assert_eq!(
+            repositories::list_queued_agent_jobs(&pool, invitation.session.id)
+                .await
+                .expect("queued jobs should remain readable")
+                .iter()
+                .map(|job| job.id)
+                .collect::<Vec<_>>(),
+            vec![failed_job.id, later_job.id],
+            "retry keeps the original created-at FIFO key instead of appending behind later work"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_accepts_only_failed_or_interrupted_jobs_and_unavailability_changes_nothing() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let service = ChannelService::new(&pool);
+        let channel = service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+        let mut agents = Vec::new();
+        for display_name in [
+            "Queued agent",
+            "Starting agent",
+            "Running agent",
+            "Completed agent",
+            "Failed agent",
+            "Interrupted agent",
+        ] {
+            let agent = insert_named_test_agent_user(&pool, display_name).await;
+            let invitation = service
+                .invite_agent_to_channel(
+                    &available_app_state(),
+                    InviteAgentToChannelRequest {
+                        channel_id: channel.id,
+                        agent_user_id: agent.id,
+                    },
+                )
+                .await
+                .expect("agent should be invited");
+            agents.push((agent, invitation.session));
+        }
+        let jobs = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "Exercise every retry state".to_owned(),
+                    target_agent_user_ids: agents.iter().map(|(agent, _)| agent.id).collect(),
+                },
+            )
+            .await
+            .expect("jobs should queue for every invited agent")
+            .jobs;
+
+        let transition_time = Timestamp::now().expect("current timestamp should persist");
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        transition_job_for_test(
+            &mut transaction,
+            &jobs[1],
+            AgentJobStatus::Starting,
+            None,
+            Some(transition_time.clone()),
+            None,
+        )
+        .await;
+        transition_job_for_test(
+            &mut transaction,
+            &jobs[2],
+            AgentJobStatus::Running,
+            None,
+            Some(transition_time.clone()),
+            None,
+        )
+        .await;
+        transition_job_for_test(
+            &mut transaction,
+            &jobs[3],
+            AgentJobStatus::Completed,
+            None,
+            Some(transition_time.clone()),
+            Some(transition_time.clone()),
+        )
+        .await;
+        transition_job_for_test(
+            &mut transaction,
+            &jobs[4],
+            AgentJobStatus::Failed,
+            Some(SanitizedFailure::new(AgentFailureCode::ProcessFailed)),
+            Some(transition_time.clone()),
+            Some(transition_time.clone()),
+        )
+        .await;
+        transition_job_for_test(
+            &mut transaction,
+            &jobs[5],
+            AgentJobStatus::Interrupted,
+            Some(SanitizedFailure::new(AgentFailureCode::Interrupted)),
+            Some(transition_time.clone()),
+            Some(transition_time),
+        )
+        .await;
+        transaction
+            .commit()
+            .await
+            .expect("state setup should commit");
+
+        for job in &jobs[..4] {
+            assert_eq!(
+                service
+                    .retry_agent_job(
+                        &available_app_state(),
+                        RetryAgentJobRequest { job_id: job.id },
+                    )
+                    .await
+                    .expect_err("queued, active, and completed jobs must not be retryable"),
+                AppError::conflict()
+            );
+        }
+        let failed_before_unavailable = repositories::get_agent_job(&pool, jobs[4].id)
+            .await
+            .expect("failed job should remain readable");
+        let failed_session_before_unavailable =
+            repositories::get_agent_session_by_id(&pool, jobs[4].agent_session_id)
+                .await
+                .expect("failed job session should remain readable");
+        assert_eq!(
+            service
+                .retry_agent_job(
+                    &unavailable_app_state(),
+                    RetryAgentJobRequest { job_id: jobs[4].id },
+                )
+                .await
+                .expect_err("unavailable Codex must precede all durable retry work"),
+            AppError::unavailable()
+        );
+        assert_eq!(
+            repositories::get_agent_job(&pool, jobs[4].id)
+                .await
+                .expect("unavailable retry must leave the failed job readable"),
+            failed_before_unavailable
+        );
+        assert_eq!(
+            repositories::get_agent_session_by_id(&pool, jobs[4].agent_session_id)
+                .await
+                .expect("unavailable retry must leave the failed session readable"),
+            failed_session_before_unavailable
+        );
+        for job in &jobs[4..] {
+            assert_eq!(
+                service
+                    .retry_agent_job(
+                        &available_app_state(),
+                        RetryAgentJobRequest { job_id: job.id },
+                    )
+                    .await
+                    .expect("failed and interrupted jobs must be retryable")
+                    .job
+                    .status,
+                AgentJobStatus::Queued
+            );
+        }
+    }
+
+    async fn transition_job_for_test(
+        transaction: &mut Transaction<'_, Sqlite>,
+        job: &AgentJob,
+        next_status: AgentJobStatus,
+        failure: Option<SanitizedFailure>,
+        started_at: Option<Timestamp>,
+        finished_at: Option<Timestamp>,
+    ) {
+        assert!(repositories::transition_agent_job(
+            transaction,
+            job.id,
+            &repositories::AgentJobTransition {
+                expected_status: AgentJobStatus::Queued,
+                next_status,
+                attempt_count: job.attempt_count,
+                failure,
+                started_at,
+                finished_at,
+            },
+        )
+        .await
+        .expect("test lifecycle transition should run"));
+    }
+
+    async fn transition_session_for_test(
+        transaction: &mut Transaction<'_, Sqlite>,
+        session: &crate::domain::AgentSession,
+        next_status: AgentSessionStatus,
+        updated_at: Timestamp,
+    ) {
+        assert!(repositories::transition_agent_session(
+            transaction,
+            session.id,
+            &repositories::AgentSessionTransition {
+                expected_status: AgentSessionStatus::Idle,
+                next_status,
+                provider_session_id: session.provider_session_id.clone(),
+                last_completed_turn_seq: session.last_completed_turn_seq,
+                updated_at,
+            },
+        )
+        .await
+        .expect("test session transition should run"));
     }
 
     fn create_channel_request(

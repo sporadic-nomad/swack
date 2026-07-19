@@ -9,7 +9,10 @@ use sqlx::{
 };
 use tauri::{AppHandle, Manager};
 
-use crate::domain::{AppError, AppResult};
+use crate::{
+    domain::{AppError, AppResult},
+    repositories,
+};
 
 const DATABASE_FILE_NAME: &str = "swack.sqlite3";
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,6 +79,9 @@ async fn open_database_at(database_path: &Path) -> AppResult<SqlitePool> {
         .map_err(|error| database_initialization_error("opening local database", error))?;
 
     run_migrations(&pool).await?;
+    repositories::recover_interrupted_jobs_on_startup(&pool)
+        .await
+        .map_err(|error| database_initialization_error("recovering interrupted jobs", error))?;
 
     Ok(pool)
 }

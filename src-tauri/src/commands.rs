@@ -14,7 +14,8 @@ use crate::{
         InviteAgentToChannelResponse, ListAgentUsersRequest, ListAgentUsersResponse,
         ListChannelEventsRequest, ListChannelEventsResponse, ListChannelsRequest,
         ListChannelsResponse, PostChannelMessageRequest, PostChannelMessageResponse,
-        RecheckCodexAvailabilityRequest, RecheckCodexAvailabilityResponse,
+        RecheckCodexAvailabilityRequest, RecheckCodexAvailabilityResponse, RetryAgentJobRequest,
+        RetryAgentJobResponse,
     },
     events::{
         emit_agent_job_updated_after_commit, emit_agent_session_updated_after_commit,
@@ -176,6 +177,41 @@ pub async fn post_channel_message(
     Ok(response)
 }
 
+/// Deliberately requeues a failed or interrupted job after the database commits.
+///
+/// The service gates Codex availability before it accesses SQLite. Once the
+/// same durable job row is queued again, this command emits its committed job
+/// and session state and wakes only that session's runtime worker.
+#[tauri::command]
+pub async fn retry_agent_job(
+    request: RetryAgentJobRequest,
+    app: AppHandle,
+    app_state: State<'_, AppState>,
+    database: State<'_, SqlitePool>,
+    runtime_manager: State<'_, RuntimeManager>,
+) -> CommandResult<RetryAgentJobResponse> {
+    let response = ChannelService::new(database.inner())
+        .retry_agent_job(app_state.inner(), request)
+        .await?;
+
+    let _ = emit_agent_job_updated_after_commit(
+        &app,
+        AgentJobUpdatedEvent {
+            channel_id: response.session.channel_id,
+            job: response.job.clone(),
+        },
+    );
+    let _ = emit_agent_session_updated_after_commit(
+        &app,
+        AgentSessionUpdatedEvent {
+            session: response.session.clone(),
+        },
+    );
+    runtime_manager.notify_session_has_queued_job(response.job.agent_session_id);
+
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -184,7 +220,7 @@ mod tests {
         AppError, CreateAgentUserRequest, CreateChannelRequest, GetAgentSessionRequest,
         GetCodexAvailabilityRequest, InviteAgentToChannelRequest, ListAgentUsersRequest,
         ListChannelEventsRequest, ListChannelsRequest, PostChannelMessageRequest,
-        RecheckCodexAvailabilityRequest,
+        RecheckCodexAvailabilityRequest, RetryAgentJobRequest,
     };
 
     #[test]
@@ -209,6 +245,19 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn retry_request_accepts_only_a_job_id() {
+        assert!(serde_json::from_value::<RetryAgentJobRequest>(json!({
+            "job_id": "00000000-0000-4000-8000-000000000001"
+        }))
+        .is_ok());
+        assert!(serde_json::from_value::<RetryAgentJobRequest>(json!({
+            "job_id": "00000000-0000-4000-8000-000000000001",
+            "attempt_count": 10
+        }))
+        .is_err());
     }
 
     #[test]

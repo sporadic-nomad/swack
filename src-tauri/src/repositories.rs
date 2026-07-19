@@ -14,7 +14,7 @@ use crate::domain::{
     AgentUser, AgentUserId, AgentUserSummary, AppError, AppResult, Channel, ChannelEvent,
     ChannelEventId, ChannelEventPage, ChannelEventPayload, ChannelId, ChannelMember,
     ChannelMemberSummary, ChannelSummary, EventAuthorType, EventPageDirection, EventPageRequest,
-    Provider, SanitizedFailure, Timestamp,
+    Provider, SanitizedFailure, Timestamp, TurnInterruptedEventPayload,
 };
 
 /// A channel directory already canonicalized and approved by the channel service.
@@ -171,6 +171,19 @@ pub struct AgentSessionTransition {
     pub provider_session_id: Option<String>,
     pub last_completed_turn_seq: Option<u64>,
     pub updated_at: Timestamp,
+}
+
+/// Durable records changed by one startup interruption recovery action.
+///
+/// The database initializer performs every recovery action in one transaction,
+/// then returns these committed records to a caller that needs observability.
+/// Opening the database itself has no frontend listener or runtime worker to
+/// notify, so it deliberately does not replay interrupted work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupRecoveryRecord {
+    pub event: ChannelEvent,
+    pub job: AgentJob,
+    pub session: AgentSession,
 }
 
 impl AgentSessionTransition {
@@ -645,6 +658,25 @@ pub async fn get_agent_session_by_id(
     decode_agent_session(&row)
 }
 
+async fn get_agent_session_by_id_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    agent_session_id: AgentSessionId,
+) -> AppResult<AgentSession> {
+    let row = sqlx::query(
+        "SELECT id, channel_id, agent_user_id, provider_session_id, status, \
+                last_delivered_seq, last_completed_turn_seq, created_at, updated_at \
+         FROM agent_sessions \
+         WHERE id = ?",
+    )
+    .bind(agent_session_id.to_string())
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(AppError::from)?
+    .ok_or_else(AppError::not_found)?;
+
+    decode_agent_session(&row)
+}
+
 /// Finds one durable agent job by its globally unique job identifier.
 pub async fn get_agent_job(pool: &SqlitePool, agent_job_id: AgentJobId) -> AppResult<AgentJob> {
     let row = sqlx::query(
@@ -660,6 +692,103 @@ pub async fn get_agent_job(pool: &SqlitePool, agent_job_id: AgentJobId) -> AppRe
     .ok_or_else(AppError::not_found)?;
 
     decode_agent_job(&row)
+}
+
+async fn get_agent_job_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    agent_job_id: AgentJobId,
+) -> AppResult<AgentJob> {
+    let row = sqlx::query(
+        "SELECT id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+                started_at, finished_at, created_at \
+         FROM agent_jobs \
+         WHERE id = ?",
+    )
+    .bind(agent_job_id.to_string())
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(AppError::from)?
+    .ok_or_else(AppError::not_found)?;
+
+    decode_agent_job(&row)
+}
+
+/// Requeues one failed or interrupted job without changing its original FIFO key.
+///
+/// This is the repository half of deliberate retry. The caller must have
+/// already gated Codex availability. SQLite's immediate transaction serializes
+/// retries with lifecycle workers, returns a stable conflict for every
+/// non-retryable job status, and retains `created_at` and
+/// `trigger_event_seq` unchanged.
+pub async fn retry_agent_job(
+    pool: &SqlitePool,
+    agent_job_id: AgentJobId,
+    retried_at: Timestamp,
+) -> AppResult<(AgentJob, AgentSession)> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+    let job = get_agent_job_in_transaction(&mut transaction, agent_job_id).await?;
+    if !matches!(
+        job.status,
+        AgentJobStatus::Failed | AgentJobStatus::Interrupted
+    ) {
+        return Err(AppError::conflict());
+    }
+
+    let session =
+        get_agent_session_by_id_in_transaction(&mut transaction, job.agent_session_id).await?;
+    let attempt_count = job
+        .attempt_count
+        .checked_add(1)
+        .ok_or_else(AppError::internal)?;
+    let changed = sqlx::query(
+        "UPDATE agent_jobs \
+         SET status = 'queued', attempt_count = ?, failure_json = NULL, \
+             started_at = NULL, finished_at = NULL \
+         WHERE id = ? AND status IN ('failed', 'interrupted')",
+    )
+    .bind(i64::from(attempt_count))
+    .bind(job.id.to_string())
+    .execute(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    if changed.rows_affected() != 1 {
+        return Err(AppError::conflict());
+    }
+
+    sqlx::query(
+        "UPDATE agent_sessions \
+         SET status = 'queued', updated_at = ? \
+         WHERE id = ?",
+    )
+    .bind(retried_at.as_datetime())
+    .bind(session.id.to_string())
+    .execute(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+
+    let queued_job = AgentJob {
+        id: job.id,
+        agent_session_id: job.agent_session_id,
+        trigger_event_seq: job.trigger_event_seq,
+        status: AgentJobStatus::Queued,
+        attempt_count,
+        failure: None,
+        started_at: None,
+        finished_at: None,
+        created_at: job.created_at,
+    };
+    let queued_session = AgentSession {
+        status: AgentSessionStatus::Queued,
+        updated_at: retried_at,
+        ..session
+    };
+
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok((queued_job, queued_session))
 }
 
 /// Returns the first queued job for one session in durable FIFO order.
@@ -895,6 +1024,115 @@ pub async fn list_jobs_requiring_startup_recovery(pool: &SqlitePool) -> AppResul
     .map_err(AppError::from)?;
 
     rows.iter().map(decode_agent_job).collect()
+}
+
+/// Makes all jobs left active by a prior process truthfully interrupted.
+///
+/// Each recovered job retains its original attempt count and start time, gains
+/// the finite interrupted failure and finish timestamp, and appends exactly one
+/// compact `turn_interrupted` event. Its associated session becomes failed so
+/// any later queued work remains paused until the human explicitly retries the
+/// failed/interrupted job. Existing queued jobs are never selected or changed.
+pub async fn recover_interrupted_jobs_on_startup(
+    pool: &SqlitePool,
+) -> AppResult<Vec<StartupRecoveryRecord>> {
+    let recovered_at = Timestamp::now()?;
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+    let rows = sqlx::query(
+        "SELECT id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+                started_at, finished_at, created_at \
+         FROM agent_jobs \
+         WHERE status IN ('starting', 'running') \
+         ORDER BY created_at ASC, id ASC",
+    )
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    let active_jobs = rows
+        .iter()
+        .map(decode_agent_job)
+        .collect::<AppResult<Vec<_>>>()?;
+    let mut recovered = Vec::with_capacity(active_jobs.len());
+
+    for job in active_jobs {
+        let session =
+            get_agent_session_by_id_in_transaction(&mut transaction, job.agent_session_id).await?;
+        let job_changed = transition_agent_job(
+            &mut transaction,
+            job.id,
+            &AgentJobTransition {
+                expected_status: job.status,
+                next_status: AgentJobStatus::Interrupted,
+                attempt_count: job.attempt_count,
+                failure: Some(SanitizedFailure::new(
+                    crate::domain::AgentFailureCode::Interrupted,
+                )),
+                started_at: job.started_at.clone(),
+                finished_at: Some(recovered_at.clone()),
+            },
+        )
+        .await?;
+        if !job_changed {
+            return Err(AppError::conflict());
+        }
+
+        let session_changed = transition_agent_session(
+            &mut transaction,
+            session.id,
+            &AgentSessionTransition {
+                expected_status: session.status,
+                next_status: AgentSessionStatus::Failed,
+                provider_session_id: session.provider_session_id.clone(),
+                last_completed_turn_seq: session.last_completed_turn_seq,
+                updated_at: recovered_at.clone(),
+            },
+        )
+        .await?;
+        if !session_changed {
+            return Err(AppError::conflict());
+        }
+
+        let event = append_channel_event(
+            &mut transaction,
+            &NewChannelEvent {
+                id: ChannelEventId::new(),
+                channel_id: session.channel_id,
+                author_type: EventAuthorType::System,
+                author_agent_user_id: None,
+                payload: ChannelEventPayload::TurnInterrupted(TurnInterruptedEventPayload {
+                    agent_session_id: session.id,
+                    agent_job_id: job.id,
+                    trigger_event_seq: job.trigger_event_seq,
+                }),
+                created_at: recovered_at.clone(),
+            },
+        )
+        .await?;
+
+        recovered.push(StartupRecoveryRecord {
+            event,
+            job: AgentJob {
+                status: AgentJobStatus::Interrupted,
+                failure: Some(SanitizedFailure::new(
+                    crate::domain::AgentFailureCode::Interrupted,
+                )),
+                finished_at: Some(recovered_at.clone()),
+                ..job
+            },
+            session: AgentSession {
+                status: AgentSessionStatus::Failed,
+                updated_at: recovered_at.clone(),
+                ..session
+            },
+        });
+    }
+
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(recovered)
 }
 
 fn decode_agent_user(row: &SqliteRow) -> AppResult<AgentUser> {

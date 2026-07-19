@@ -55,9 +55,18 @@ event payloads to reconstruct authors.
 
 The repository exposes stable FIFO reads for a session's queued jobs, session
 lookup by its invited `(channel, agent user)` pair or durable session ID, job
-lookup by durable job ID, and a read-only startup recovery selection for
-`starting` and `running` jobs. It does not requeue or otherwise alter jobs
-during that selection.
+lookup by durable job ID, and startup recovery for `starting` and `running`
+jobs. Recovery uses one immediate SQLite transaction to mark every such job
+`interrupted`, retain its original start time and attempt count, add the safe
+interrupted failure and finish time, append its typed `turn_interrupted` event,
+and mark its session `failed`. It deliberately leaves queued jobs untouched
+and never dispatches them.
+
+Explicit retry also uses an immediate transaction. Only a `failed` or
+`interrupted` job can become `queued`; the same durable row retains its
+`created_at` FIFO key and trigger sequence, increments its attempt count, and
+clears failure/start/finish fields. Its session is returned to `queued` in the
+same commit. All other job states return the stable conflict error.
 
 Posting a local-user message starts a SQLite immediate write transaction before
 it validates the channel and every explicit target agent against

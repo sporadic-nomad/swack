@@ -96,6 +96,20 @@ After that transaction commits, the command best-effort emits the durable
 channel-event and job-update envelopes and notifies each affected runtime
 session. The notification boundary does not start a Codex process itself.
 
+## Explicit job retry
+
+`retry_agent_job` accepts only a typed `job_id`. It checks Codex availability
+before reading SQLite, so unavailable Codex leaves durable jobs and sessions
+unchanged. A job can be retried only when its durable state is `failed` or
+`interrupted`; all other states return the stable conflict error. Retry reuses
+the same row, increments `attempt_count`, clears its safe failure and lifecycle
+timestamps, preserves its trigger and FIFO order, and returns it and its
+session as `queued`.
+
+After that transaction commits, the command best-effort emits the job and
+session update envelopes and notifies only the retried job's session. The
+notifier does not itself construct or replay a Codex process.
+
 ## Transcript and session read commands
 
 `list_channel_events` accepts a channel ID and a keyset page request. It

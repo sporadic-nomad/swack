@@ -31,7 +31,7 @@ implementation contract remains [BACKEND_IMPLEMENTATION_PLAN.md](./BACKEND_IMPLE
 | [011](./backend-implementation-tasks/011.md) | complete | Codex | Commit `65b7f06`; Rust, frontend, and production-build validation passed. |
 | [012](./backend-implementation-tasks/012.md) | complete | Codex | Commit `421d600`; full Rust, frontend, production, and desktop build validation passed. |
 | [013](./backend-implementation-tasks/013.md) | complete | Codex | Commit `412abfd`; full Rust and frontend validation passed. |
-| [014](./backend-implementation-tasks/014.md) | not_started | — | — |
+| [014](./backend-implementation-tasks/014.md) | in_progress | Codex | Implementing startup interruption recovery and explicit retry. |
 | [015](./backend-implementation-tasks/015.md) | not_started | — | — |
 | [016](./backend-implementation-tasks/016.md) | not_started | — | — |
 | [017](./backend-implementation-tasks/017.md) | not_started | — | — |

@@ -47,7 +47,8 @@ pub fn run() {
             commands::list_channel_events,
             commands::get_agent_session,
             commands::invite_agent_to_channel,
-            commands::post_channel_message
+            commands::post_channel_message,
+            commands::retry_agent_job
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

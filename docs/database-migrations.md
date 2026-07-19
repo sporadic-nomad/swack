@@ -10,7 +10,8 @@ timestamp: 2026-07-19T00:00:00Z
 
 SQLite migrations live in `src-tauri/migrations/` and are embedded in the
 desktop binary with SQLx. Database initialization runs them before the pool is
-made available to application repositories.
+made available to application repositories, then transactionally recovers any
+jobs left `starting` or `running` by the prior desktop process.
 
 Cargo watches the migration directory, so adding or editing a migration causes
 the binary to be rebuilt with the current embedded migration set.
@@ -30,7 +31,10 @@ the binary to be rebuilt with the current embedded migration set.
 
 Migration versions are ordered and never reused after release. A migrated
 database records each embedded migration once; rerunning initialization is
-idempotent.
+idempotent. Recovery does not replay work: it marks active prior-process jobs
+`interrupted`, records one compact `turn_interrupted` event per job, marks the
+associated sessions `failed`, and leaves queued jobs untouched for explicit
+retry.
 
 # Schema validation boundaries
 
