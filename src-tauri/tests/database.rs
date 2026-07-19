@@ -15,7 +15,7 @@ async fn fresh_temporary_database_runs_embedded_migrations_idempotently() {
 
     assert_eq!(
         applied_migration_versions(&test_database.pool).await,
-        vec![1, 2],
+        vec![1, 2, 3],
         "a fresh database should receive every embedded migration"
     );
 
@@ -24,7 +24,7 @@ async fn fresh_temporary_database_runs_embedded_migrations_idempotently() {
         .expect("running embedded migrations a second time should succeed");
     assert_eq!(
         applied_migration_versions(&test_database.pool).await,
-        vec![1, 2],
+        vec![1, 2, 3],
         "rerunning migrations should not record migrations twice"
     );
 
@@ -34,7 +34,7 @@ async fn fresh_temporary_database_runs_embedded_migrations_idempotently() {
         .expect("opening an already migrated temporary database should succeed");
     assert_eq!(
         applied_migration_versions(&reopened_pool).await,
-        vec![1, 2],
+        vec![1, 2, 3],
         "reopening a migrated database should not reapply migrations"
     );
     reopened_pool.close().await;
@@ -223,6 +223,55 @@ async fn persisted_timestamp_fields_accept_direct_sqlx_datetime_utc_binds() {
         .await
         .expect("typed timestamp should be readable as text");
     assert_eq!(stored_timestamp, "2026-07-19T00:00:00+00:00");
+
+    insert_agent_user(pool, SECOND_AGENT_USER_ID, "codex")
+        .await
+        .expect("second agent user should insert for new table timestamp checks");
+    insert_channel_member(pool, CHANNEL_ONE_ID, SECOND_AGENT_USER_ID)
+        .await
+        .expect("second membership should insert for a new session");
+    for (index, timestamp) in timestamp_values.iter().enumerate() {
+        let id = format!("abababab-abab-4aba-8aba-{index:012x}");
+        insert_channel_event_with_timestamp(
+            pool,
+            &id,
+            CHANNEL_ONE_ID,
+            i64::try_from(index + 1).expect("small test sequence should fit i64"),
+            "local_user",
+            None,
+            r#"{"type":"message","text":"timestamp","target_agent_user_ids":[]}"#,
+            timestamp.clone(),
+        )
+        .await
+        .expect("typed event timestamps should satisfy the canonical storage contract");
+    }
+    insert_agent_session_with_timestamps(
+        pool,
+        AGENT_SESSION_ONE_ID,
+        CHANNEL_ONE_ID,
+        SECOND_AGENT_USER_ID,
+        "idle",
+        0,
+        None,
+        timestamp_values[0].clone(),
+        timestamp_values[1].clone(),
+    )
+    .await
+    .expect("typed session timestamps should satisfy the canonical storage contract");
+    insert_agent_job_with_timestamps(
+        pool,
+        AGENT_JOB_ONE_ID,
+        AGENT_SESSION_ONE_ID,
+        1,
+        "completed",
+        0,
+        None,
+        Some(timestamp_values[2].clone()),
+        Some(timestamp_values[3].clone()),
+        timestamp_values[1].clone(),
+    )
+    .await
+    .expect("typed job lifecycle timestamps should satisfy the canonical storage contract");
 }
 
 #[tokio::test]
@@ -426,6 +475,484 @@ async fn channel_memberships_enforce_foreign_keys_and_unique_invitations() {
 }
 
 #[tokio::test]
+async fn channel_events_enforce_transcript_ordering_authorship_and_json_storage() {
+    let test_database = open_test_database()
+        .await
+        .expect("temporary database should open");
+    let pool = &test_database.pool;
+
+    insert_agent_user(pool, AGENT_USER_ID, "codex")
+        .await
+        .expect("agent user should insert");
+    insert_agent_user(pool, SECOND_AGENT_USER_ID, "codex")
+        .await
+        .expect("second agent user should insert");
+    insert_channel(pool, CHANNEL_ONE_ID, "/projects/swack")
+        .await
+        .expect("first channel should insert");
+    insert_channel(pool, CHANNEL_TWO_ID, "/projects/other")
+        .await
+        .expect("second channel should insert");
+    insert_channel_member(pool, CHANNEL_ONE_ID, AGENT_USER_ID)
+        .await
+        .expect("agent should be invited to the first channel");
+
+    insert_channel_event(
+        pool,
+        CHANNEL_EVENT_ONE_ID,
+        CHANNEL_ONE_ID,
+        1,
+        "local_user",
+        None,
+        r#"{"type":"message","text":"Hello","target_agent_user_ids":[]}"#,
+    )
+    .await
+    .expect("the first local-user event should insert");
+    insert_channel_event(
+        pool,
+        CHANNEL_EVENT_TWO_ID,
+        CHANNEL_ONE_ID,
+        2,
+        "agent_user",
+        Some(AGENT_USER_ID),
+        r#"{"type":"message","text":"Hi","target_agent_user_ids":[]}"#,
+    )
+    .await
+    .expect("an invited agent can author an event in its channel");
+    insert_channel_event(
+        pool,
+        CHANNEL_EVENT_THREE_ID,
+        CHANNEL_TWO_ID,
+        1,
+        "system",
+        None,
+        r#"{"type":"turn_finished","unrecognized":"Rust validates this later"}"#,
+    )
+    .await
+    .expect("the same sequence can start a different channel");
+
+    assert!(
+        insert_channel_event(
+            pool,
+            CHANNEL_EVENT_FOUR_ID,
+            CHANNEL_ONE_ID,
+            1,
+            "local_user",
+            None,
+            r#"{"type":"message","text":"duplicate","target_agent_user_ids":[]}"#,
+        )
+        .await
+        .is_err(),
+        "a channel sequence cannot be reused"
+    );
+    assert!(
+        insert_channel_event(
+            pool,
+            CHANNEL_EVENT_FOUR_ID,
+            CHANNEL_ONE_ID,
+            3,
+            "local_user",
+            None,
+            "not json",
+        )
+        .await
+        .is_err(),
+        "event bodies must be valid JSON text"
+    );
+    assert!(
+        insert_channel_event(
+            pool,
+            CHANNEL_EVENT_FOUR_ID,
+            CHANNEL_ONE_ID,
+            3,
+            "local_user",
+            Some(AGENT_USER_ID),
+            r#"{"type":"message","text":"bad author","target_agent_user_ids":[]}"#,
+        )
+        .await
+        .is_err(),
+        "local-user events cannot name an agent author"
+    );
+    assert!(
+        insert_channel_event(
+            pool,
+            CHANNEL_EVENT_FOUR_ID,
+            CHANNEL_ONE_ID,
+            3,
+            "agent_user",
+            None,
+            r#"{"type":"message","text":"bad author","target_agent_user_ids":[]}"#,
+        )
+        .await
+        .is_err(),
+        "agent-user events must name their author"
+    );
+    assert!(
+        insert_channel_event(
+            pool,
+            CHANNEL_EVENT_FOUR_ID,
+            CHANNEL_ONE_ID,
+            3,
+            "agent_user",
+            Some(SECOND_AGENT_USER_ID),
+            r#"{"type":"message","text":"bad member","target_agent_user_ids":[]}"#,
+        )
+        .await
+        .is_err(),
+        "agent-authored events require channel membership"
+    );
+    assert!(
+        insert_channel_event(
+            pool,
+            "not-a-canonical-uuid",
+            CHANNEL_ONE_ID,
+            3,
+            "local_user",
+            None,
+            r#"{"type":"message","text":"bad id","target_agent_user_ids":[]}"#,
+        )
+        .await
+        .is_err(),
+        "event IDs must use canonical UUID text"
+    );
+    assert!(
+        insert_channel_event(
+            pool,
+            CHANNEL_EVENT_FOUR_ID,
+            CHANNEL_ONE_ID,
+            0,
+            "local_user",
+            None,
+            r#"{"type":"message","text":"zero sequence","target_agent_user_ids":[]}"#,
+        )
+        .await
+        .is_err(),
+        "event sequences must start at one"
+    );
+}
+
+#[tokio::test]
+async fn agent_sessions_require_an_invited_agent_pair_and_valid_v1_values() {
+    let test_database = open_test_database()
+        .await
+        .expect("temporary database should open");
+    let pool = &test_database.pool;
+
+    insert_agent_user(pool, AGENT_USER_ID, "codex")
+        .await
+        .expect("agent user should insert");
+    insert_agent_user(pool, SECOND_AGENT_USER_ID, "codex")
+        .await
+        .expect("second agent user should insert");
+    insert_channel(pool, CHANNEL_ONE_ID, "/projects/swack")
+        .await
+        .expect("first channel should insert");
+    insert_channel(pool, CHANNEL_TWO_ID, "/projects/other")
+        .await
+        .expect("second channel should insert");
+    insert_channel_member(pool, CHANNEL_ONE_ID, AGENT_USER_ID)
+        .await
+        .expect("first membership should insert");
+    insert_channel_member(pool, CHANNEL_ONE_ID, SECOND_AGENT_USER_ID)
+        .await
+        .expect("second membership should insert");
+
+    assert!(
+        insert_agent_session(
+            pool,
+            AGENT_SESSION_ONE_ID,
+            CHANNEL_TWO_ID,
+            AGENT_USER_ID,
+            "idle",
+            0,
+            None,
+        )
+        .await
+        .is_err(),
+        "a session cannot reference a channel-agent pair without a membership"
+    );
+
+    insert_agent_session(
+        pool,
+        AGENT_SESSION_ONE_ID,
+        CHANNEL_ONE_ID,
+        AGENT_USER_ID,
+        "idle",
+        0,
+        None,
+    )
+    .await
+    .expect("a session can reference an invited agent pair");
+    assert!(
+        insert_agent_session(
+            pool,
+            AGENT_SESSION_TWO_ID,
+            CHANNEL_ONE_ID,
+            AGENT_USER_ID,
+            "idle",
+            0,
+            None,
+        )
+        .await
+        .is_err(),
+        "only one session exists for each channel-agent pair"
+    );
+
+    for status in [
+        "idle",
+        "queued",
+        "starting",
+        "running",
+        "failed",
+        "needs_rebuild",
+    ] {
+        query("UPDATE agent_sessions SET status = ? WHERE id = ?")
+            .bind(status)
+            .bind(AGENT_SESSION_ONE_ID)
+            .execute(pool)
+            .await
+            .expect("every documented V1 session status should be accepted");
+    }
+    assert!(
+        query("UPDATE agent_sessions SET status = 'stopped' WHERE id = ?")
+            .bind(AGENT_SESSION_ONE_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "undocumented session statuses must be rejected"
+    );
+    assert!(
+        query("UPDATE agent_sessions SET last_delivered_seq = -1 WHERE id = ?")
+            .bind(AGENT_SESSION_ONE_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "the delivery cursor cannot be negative"
+    );
+    assert!(
+        query("UPDATE agent_sessions SET last_completed_turn_seq = 0 WHERE id = ?")
+            .bind(AGENT_SESSION_ONE_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "a completed turn sequence must be positive when present"
+    );
+    assert!(
+        query("UPDATE agent_sessions SET provider_session_id = '   ' WHERE id = ?")
+            .bind(AGENT_SESSION_ONE_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "a provider session ID is either absent or nonblank"
+    );
+    assert!(
+        query("UPDATE agent_sessions SET updated_at = '2026-07-19T00:00:00Z' WHERE id = ?")
+            .bind(AGENT_SESSION_ONE_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "session timestamps follow the existing SQLx UTC storage contract"
+    );
+
+    insert_agent_session(
+        pool,
+        AGENT_SESSION_TWO_ID,
+        CHANNEL_ONE_ID,
+        SECOND_AGENT_USER_ID,
+        "idle",
+        0,
+        None,
+    )
+    .await
+    .expect("a second invited agent receives its own session");
+}
+
+#[tokio::test]
+async fn agent_jobs_enforce_v1_values_and_one_execution_slot_per_session() {
+    let test_database = open_test_database()
+        .await
+        .expect("temporary database should open");
+    let pool = &test_database.pool;
+
+    insert_agent_user(pool, AGENT_USER_ID, "codex")
+        .await
+        .expect("agent user should insert");
+    insert_agent_user(pool, SECOND_AGENT_USER_ID, "codex")
+        .await
+        .expect("second agent user should insert");
+    insert_channel(pool, CHANNEL_ONE_ID, "/projects/swack")
+        .await
+        .expect("channel should insert");
+    insert_channel_member(pool, CHANNEL_ONE_ID, AGENT_USER_ID)
+        .await
+        .expect("first membership should insert");
+    insert_channel_member(pool, CHANNEL_ONE_ID, SECOND_AGENT_USER_ID)
+        .await
+        .expect("second membership should insert");
+    insert_agent_session(
+        pool,
+        AGENT_SESSION_ONE_ID,
+        CHANNEL_ONE_ID,
+        AGENT_USER_ID,
+        "idle",
+        0,
+        None,
+    )
+    .await
+    .expect("first session should insert");
+    insert_agent_session(
+        pool,
+        AGENT_SESSION_TWO_ID,
+        CHANNEL_ONE_ID,
+        SECOND_AGENT_USER_ID,
+        "idle",
+        0,
+        None,
+    )
+    .await
+    .expect("second session should insert");
+
+    assert!(
+        insert_agent_job(
+            pool,
+            AGENT_JOB_ONE_ID,
+            MISSING_AGENT_SESSION_ID,
+            1,
+            "queued",
+            0,
+            None,
+            None,
+            None,
+        )
+        .await
+        .is_err(),
+        "a job cannot reference a missing session"
+    );
+
+    for (id, trigger_sequence) in [
+        (AGENT_JOB_ONE_ID, 1),
+        (AGENT_JOB_TWO_ID, 2),
+        (AGENT_JOB_THREE_ID, 3),
+    ] {
+        insert_agent_job(
+            pool,
+            id,
+            AGENT_SESSION_ONE_ID,
+            trigger_sequence,
+            "queued",
+            0,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("a session can retain any number of queued jobs");
+    }
+
+    insert_agent_job(
+        pool,
+        AGENT_JOB_FOUR_ID,
+        AGENT_SESSION_ONE_ID,
+        4,
+        "starting",
+        0,
+        None,
+        Some(standard_timestamp()),
+        None,
+    )
+    .await
+    .expect("the first executing job should occupy the session slot");
+    assert!(
+        insert_agent_job(
+            pool,
+            AGENT_JOB_FIVE_ID,
+            AGENT_SESSION_ONE_ID,
+            5,
+            "running",
+            0,
+            None,
+            Some(standard_timestamp()),
+            None,
+        )
+        .await
+        .is_err(),
+        "a starting job prevents a second starting or running job for its session"
+    );
+    insert_agent_job(
+        pool,
+        AGENT_JOB_FIVE_ID,
+        AGENT_SESSION_TWO_ID,
+        1,
+        "running",
+        0,
+        None,
+        Some(standard_timestamp()),
+        None,
+    )
+    .await
+    .expect("a different session can execute independently");
+
+    assert!(
+        query("UPDATE agent_jobs SET status = 'cancelled' WHERE id = ?")
+            .bind(AGENT_JOB_ONE_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "undocumented job statuses must be rejected"
+    );
+    assert!(
+        query("UPDATE agent_jobs SET attempt_count = -1 WHERE id = ?")
+            .bind(AGENT_JOB_ONE_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "attempt counts cannot be negative"
+    );
+    assert!(
+        query("UPDATE agent_jobs SET failure_json = 'not json' WHERE id = ?")
+            .bind(AGENT_JOB_ONE_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "failure details must be valid JSON text"
+    );
+    query("UPDATE agent_jobs SET failure_json = ? WHERE id = ?")
+        .bind(r#"{"not":"the final sanitized failure shape"}"#)
+        .bind(AGENT_JOB_ONE_ID)
+        .execute(pool)
+        .await
+        .expect("the migration deliberately leaves payload-shape validation to Rust");
+    assert!(
+        query("UPDATE agent_jobs SET finished_at = '2026-07-19T00:00:00Z' WHERE id = ?")
+            .bind(AGENT_JOB_ONE_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "job lifecycle timestamps use the existing SQLx UTC storage contract"
+    );
+
+    query("UPDATE agent_jobs SET status = 'completed', finished_at = ? WHERE id = ?")
+        .bind(standard_timestamp())
+        .bind(AGENT_JOB_FOUR_ID)
+        .execute(pool)
+        .await
+        .expect("finishing the active job should release the partial-index slot");
+    insert_agent_job(
+        pool,
+        AGENT_JOB_SIX_ID,
+        AGENT_SESSION_ONE_ID,
+        6,
+        "running",
+        0,
+        None,
+        Some(standard_timestamp()),
+        None,
+    )
+    .await
+    .expect("a later job can execute after the previous slot is released");
+}
+
+#[tokio::test]
 async fn each_pool_connection_has_required_sqlite_pragmas() {
     let test_database = open_test_database()
         .await
@@ -481,6 +1008,19 @@ const CHANNEL_ONE_ID: &str = "33333333-3333-4333-8333-333333333333";
 const CHANNEL_TWO_ID: &str = "44444444-4444-4444-8444-444444444444";
 const MISSING_CHANNEL_ID: &str = "55555555-5555-4555-8555-555555555555";
 const MISSING_AGENT_USER_ID: &str = "66666666-6666-4666-8666-666666666666";
+const CHANNEL_EVENT_ONE_ID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const CHANNEL_EVENT_TWO_ID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const CHANNEL_EVENT_THREE_ID: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const CHANNEL_EVENT_FOUR_ID: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const AGENT_SESSION_ONE_ID: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+const AGENT_SESSION_TWO_ID: &str = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+const MISSING_AGENT_SESSION_ID: &str = "01234567-89ab-4cde-8fab-0123456789ab";
+const AGENT_JOB_ONE_ID: &str = "10101010-1010-4010-8010-101010101010";
+const AGENT_JOB_TWO_ID: &str = "20202020-2020-4020-8020-202020202020";
+const AGENT_JOB_THREE_ID: &str = "30303030-3030-4030-8030-303030303030";
+const AGENT_JOB_FOUR_ID: &str = "40404040-4040-4040-8040-404040404040";
+const AGENT_JOB_FIVE_ID: &str = "50505050-5050-4050-8050-505050505050";
+const AGENT_JOB_SIX_ID: &str = "60606060-6060-4060-8060-606060606060";
 const TIMESTAMP_TEXT: &str = "2026-07-19T00:00:00+00:00";
 
 fn standard_timestamp() -> DateTime<Utc> {
@@ -630,6 +1170,167 @@ async fn insert_channel_member_with_timestamp_text(
     .bind(channel_id)
     .bind(agent_user_id)
     .bind(joined_at)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+async fn insert_channel_event(
+    pool: &SqlitePool,
+    id: &str,
+    channel_id: &str,
+    seq: i64,
+    author_type: &str,
+    author_agent_user_id: Option<&str>,
+    body_json: &str,
+) -> Result<(), sqlx::Error> {
+    insert_channel_event_with_timestamp(
+        pool,
+        id,
+        channel_id,
+        seq,
+        author_type,
+        author_agent_user_id,
+        body_json,
+        standard_timestamp(),
+    )
+    .await
+}
+
+async fn insert_channel_event_with_timestamp(
+    pool: &SqlitePool,
+    id: &str,
+    channel_id: &str,
+    seq: i64,
+    author_type: &str,
+    author_agent_user_id: Option<&str>,
+    body_json: &str,
+    created_at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    query(
+        "INSERT INTO channel_events \
+         (id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(channel_id)
+    .bind(seq)
+    .bind(author_type)
+    .bind(author_agent_user_id)
+    .bind(body_json)
+    .bind(created_at)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+async fn insert_agent_session(
+    pool: &SqlitePool,
+    id: &str,
+    channel_id: &str,
+    agent_user_id: &str,
+    status: &str,
+    last_delivered_seq: i64,
+    last_completed_turn_seq: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    insert_agent_session_with_timestamps(
+        pool,
+        id,
+        channel_id,
+        agent_user_id,
+        status,
+        last_delivered_seq,
+        last_completed_turn_seq,
+        standard_timestamp(),
+        standard_timestamp(),
+    )
+    .await
+}
+
+async fn insert_agent_session_with_timestamps(
+    pool: &SqlitePool,
+    id: &str,
+    channel_id: &str,
+    agent_user_id: &str,
+    status: &str,
+    last_delivered_seq: i64,
+    last_completed_turn_seq: Option<i64>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    query(
+        "INSERT INTO agent_sessions \
+         (id, channel_id, agent_user_id, provider_session_id, status, last_delivered_seq, \
+          last_completed_turn_seq, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(channel_id)
+    .bind(agent_user_id)
+    .bind(Option::<&str>::None)
+    .bind(status)
+    .bind(last_delivered_seq)
+    .bind(last_completed_turn_seq)
+    .bind(created_at)
+    .bind(updated_at)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+async fn insert_agent_job(
+    pool: &SqlitePool,
+    id: &str,
+    agent_session_id: &str,
+    trigger_event_seq: i64,
+    status: &str,
+    attempt_count: i64,
+    failure_json: Option<&str>,
+    started_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
+) -> Result<(), sqlx::Error> {
+    insert_agent_job_with_timestamps(
+        pool,
+        id,
+        agent_session_id,
+        trigger_event_seq,
+        status,
+        attempt_count,
+        failure_json,
+        started_at,
+        finished_at,
+        standard_timestamp(),
+    )
+    .await
+}
+
+async fn insert_agent_job_with_timestamps(
+    pool: &SqlitePool,
+    id: &str,
+    agent_session_id: &str,
+    trigger_event_seq: i64,
+    status: &str,
+    attempt_count: i64,
+    failure_json: Option<&str>,
+    started_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    query(
+        "INSERT INTO agent_jobs \
+         (id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, started_at, \
+          finished_at, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(agent_session_id)
+    .bind(trigger_event_seq)
+    .bind(status)
+    .bind(attempt_count)
+    .bind(failure_json)
+    .bind(started_at)
+    .bind(finished_at)
+    .bind(created_at)
     .execute(pool)
     .await
     .map(|_| ())

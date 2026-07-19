@@ -22,6 +22,11 @@ the binary to be rebuilt with the current embedded migration set.
   baseline.
 - The core identity and channel schema is deliberately the subsequent
   `0002_core_identity_and_channels.sql` migration from task 004.
+- `0003_transcript_sessions_and_jobs.sql` adds the canonical channel-event
+  transcript, one membership-backed session per invited agent/channel pair,
+  and durable agent jobs. It includes the partial execution-slot index that
+  permits one `starting` or `running` job per session while retaining an
+  unlimited FIFO queue.
 
 Migration versions are ordered and never reused after release. A migrated
 database records each embedded migration once; rerunning initialization is
@@ -44,6 +49,12 @@ because Chrono itself also permits extended signed years outside this schema
 range. Frontend DTO Serde remains Chrono's UTC representation, which uses `Z`
 instead of the database's `+00:00` suffix; repositories bind the contained
 `DateTime<Utc>` directly so SQLx owns the storage formatting.
+
+The transcript and job migration applies that same UUID and timestamp contract
+to every new identifier and lifecycle timestamp. Its JSON columns use SQLite's
+`json_valid` check for text storage only; Rust validates the closed,
+application-specific channel-event and sanitized-failure payload types before
+they are written.
 
 The `channels.working_directory` constraint is only a platform-neutral
 syntactic storage guard. It accepts normalized-looking POSIX absolute paths
