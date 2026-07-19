@@ -1,0 +1,81 @@
+---
+type: Guide
+title: Frontend UI map
+description: A navigation guide to the Swack Svelte chat UI, its component boundaries, and the safe path for common changes.
+tags: [frontend, svelte, ui, agents]
+timestamp: 2026-07-19T00:00:00Z
+---
+
+# Purpose
+
+Use this guide to orient yourself before changing Swack's visible chat UI.
+The route and components deliberately separate durable application behavior
+from local rendering and interaction concerns.
+
+# Entry points
+
+| Location | Responsibility | Change here when… |
+| --- | --- | --- |
+| [`src/routes/+page.svelte`](../src/routes/+page.svelte) | Owns Tauri calls, canonical channel state, selected-channel persistence, and frontend-event reconciliation. | Adding a backend command, changing durable read/reload behavior, or changing cross-component request state. |
+| [`src/lib/tauri-client.ts`](../src/lib/tauri-client.ts) | The only frontend Tauri boundary; defines request/result DTOs and sanitizes application errors/events. | Adding or changing a typed Tauri command or frontend event contract. |
+| [`src/routes/chat.css`](../src/routes/chat.css) | Route-local visual styles shared by the chat components. | Changing chat layout, responsive behavior, colors, or component presentation. |
+| [`src/lib/components/chat/`](../src/lib/components/chat/) | Focused UI regions and small presentation helpers. | Changing the interaction or markup of one UI region without changing durable orchestration. |
+
+# Component map
+
+| Component | Owns | Receives from the route |
+| --- | --- | --- |
+| `ChatSidebar.svelte` | Workspace navigation rendering. | Channel/agent summaries and selection/reload callbacks. |
+| `ChannelHeader.svelte` | Channel title, availability indicator, and panel/setup controls. | Selected-channel summary, availability snapshot, and callbacks. |
+| `ChannelTranscript.svelte` | Rendering canonical transcript events and already-validated live output. | Read-only transcript data and load/recheck callbacks. |
+| `MessageComposer.svelte` | Draft text, mention-menu selection, keyboard navigation, and mention-to-agent-ID resolution. | Invited members, dispatch state, and one typed submit callback. |
+| `MembersPanel.svelte` | Session/job presentation and retry affordance rendering. | Member/session/job data and a retry callback. |
+| `WorkspaceSetupDialog.svelte` | Local setup-form fields and synchronization with the native dialog element. | Availability, safe errors, selectable invitees, and typed create/invite callbacks. |
+| `chat-ui.ts` / `chat-types.ts` | Stable avatar helpers and UI-specific job projection. | Shared by components; neither accesses Tauri. |
+
+# Data-flow rules
+
+1. Keep all `tauriClient` calls in `+page.svelte`. Components must receive
+   typed values and callbacks instead of importing raw Tauri APIs.
+2. Treat command responses as canonical. Frontend events notify the route to
+   reconcile state; they do not form a replacement event log.
+3. Keep `agent-output` transient. It must never be inserted into the durable
+   transcript and must retain the route's session and UTF-8 byte-limit checks.
+4. Keep new state in the narrowest owner possible. Draft cursor/menu state and
+   setup-form input state belong to their respective components; selected
+   channel, sessions, jobs, availability, and request lifecycles belong to the
+   route.
+5. Preserve asynchronous guards. A late request for an old channel must never
+   replace a newer snapshot or clear a composer now associated with another
+   channel.
+
+# Common changes
+
+## Add a display-only control
+
+Place its markup and local interaction state in the closest component. Add a
+callback prop only if it changes route-owned state. Update `chat.css` for its
+styles and keep its accessible name or visible label.
+
+## Add a durable action
+
+First mirror the command in `tauri-client.ts`. Add the asynchronous action and
+safe error handling in `+page.svelte`, then pass a typed callback into the
+component. Reconcile canonical state after success when the command changes
+the channel, transcript, member list, session, or job data.
+
+## Change mentioning or dispatch
+
+Start in `MessageComposer.svelte`, but retain the requirement that it submits
+an ordered, duplicate-free list of explicit agent-user IDs. The route must
+capture the channel ID before awaiting the post command and return whether the
+composer may safely clear the submitted draft.
+
+# Related documents
+
+- [Durable frontend channel state](./frontend-durable-channel-state.md) -
+  Canonical state, event reconciliation, availability, and retry invariants.
+- [Typed Tauri commands and live-event delivery](./tauri-command-events.md) -
+  Backend command and event contracts consumed by the UI.
+- [Definitions](./definitions.md) - Domain terminology used by UI labels and
+  command data.

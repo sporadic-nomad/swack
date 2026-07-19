@@ -81,6 +81,8 @@ Follow these rules when working with the wiki:
 ### General
 
 - Use English for code, comments, documentation, and user-facing UI copy.
+- Rustdocs is a must. They are used by AI agents, so need to be short but precise;
+- Write comments (in both backend and UI code) to explain complicated code or annotate main sections or components. They are used by AI agents and should help agents to understand and explore code, so need to be short but precise;
 - Keep changes focused and preserve existing user work in unrelated files.
 - Prefer small, readable functions and explicit types over clever abstractions.
 - Use two spaces for JavaScript, TypeScript, Svelte, JSON, and CSS; use

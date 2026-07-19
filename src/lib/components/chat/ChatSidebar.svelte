@@ -1,0 +1,111 @@
+<script lang="ts">
+  import type { AgentUser, ChannelMemberSummary, ChannelSummary } from "$lib/tauri-client";
+  import { colorFor, initials } from "./chat-ui";
+
+  type Props = {
+    channels: ChannelSummary[];
+    agentUsers: AgentUser[];
+    activeMembers: ChannelMemberSummary[];
+    selectedChannelId: string | null;
+    isLoadingWorkspace: boolean;
+    codexAvailable: boolean;
+    onSelectChannel: (channelId: string) => void;
+    onReloadWorkspace: () => void;
+  };
+
+  let {
+    channels,
+    agentUsers,
+    activeMembers,
+    selectedChannelId,
+    isLoadingWorkspace,
+    codexAvailable,
+    onSelectChannel,
+    onReloadWorkspace
+  }: Props = $props();
+
+  // Navigation only: durable selection and reload behavior stay in the route.
+</script>
+
+<aside class="sidebar" aria-label="Workspace navigation">
+  <!-- Workspace identity and durable workspace reload control. -->
+  <div class="workspace-heading">
+    <button class="workspace-button" aria-label="Open workspace menu">
+      <span class="workspace-mark">S</span>
+      <span>Swack</span>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+    </button>
+    <button class="new-message" aria-label="Reload durable channel data" onclick={onReloadWorkspace}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9" /><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L8 18l-4 1 1-4Z" /></svg>
+    </button>
+  </div>
+
+  <!-- V1 navigation placeholders remain disabled until their workflows exist. -->
+  <nav class="primary-nav" aria-label="Primary navigation">
+    <button class="nav-item active"><span class="nav-icon">⌂</span>Home</button>
+    <button class="nav-item" disabled><span class="nav-icon mention">@</span>Mentions</button>
+    <button class="nav-item" disabled><span class="nav-icon">☷</span>Threads</button>
+  </nav>
+
+  <div class="sidebar-divider"></div>
+
+  <!-- Scrollable channel and agent-user navigation. -->
+  <div class="sidebar-content">
+    <!-- Durable channels; selecting one asks the route to load its snapshot. -->
+    <section class="channels-section">
+      <div class="section-heading">
+        <button class="section-title" aria-expanded="true">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          Channels
+        </button>
+      </div>
+      <div class="channel-list">
+        {#if isLoadingWorkspace}
+          <p class="sidebar-empty">Loading channels…</p>
+        {:else if channels.length === 0}
+          <p class="sidebar-empty">No durable channels yet.</p>
+        {:else}
+          {#each channels as channel (channel.channel.id)}
+            <button
+              class:active={selectedChannelId === channel.channel.id}
+              class="channel"
+              onclick={() => onSelectChannel(channel.channel.id)}
+            >
+              <span class="hash">#</span>{channel.channel.name}
+              {#if channel.members.length > 0}<span class="unread">{channel.members.length}</span>{/if}
+            </button>
+          {/each}
+        {/if}
+      </div>
+    </section>
+
+    <!-- Agent users are visible here; direct messages are intentionally V1-disabled. -->
+    <section class="direct-section">
+      <div class="section-heading">
+        <button class="section-title" aria-expanded="true">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          Agent users
+        </button>
+      </div>
+      <div class="dm current">
+        <span class="avatar tiny" style="--avatar: #3d76ef">YO</span>You <span class="presence online"></span>
+      </div>
+      {#each agentUsers as agentUser (agentUser.id)}
+        <div class="dm">
+          <span class="avatar tiny" style={`--avatar: ${colorFor(agentUser.id)}`}>{initials(agentUser.display_name)}</span>{agentUser.display_name}
+          <span class:online={activeMembers.some(({ agent_user }) => agent_user.id === agentUser.id)} class="presence"></span>
+        </div>
+      {/each}
+      <p class="prototype-note">Direct messages and calls are not available in this V1 prototype.</p>
+    </section>
+  </div>
+
+  <!-- Local-user identity and current dispatch availability. -->
+  <div class="profile-row">
+    <button class="profile-button">
+      <span class="avatar profile-avatar" style="--avatar: #3d76ef">YO</span>
+      <span class="profile-copy"><strong>You</strong><small>{codexAvailable ? "Codex ready" : "Read-only"}</small></span>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+    </button>
+  </div>
+</aside>

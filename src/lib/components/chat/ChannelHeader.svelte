@@ -1,0 +1,63 @@
+<script lang="ts">
+  import type { ChannelMemberSummary, ChannelSummary, CodexAvailability } from "$lib/tauri-client";
+  import { colorFor, initials } from "./chat-ui";
+
+  type Props = {
+    selectedChannel: ChannelSummary | null;
+    activeChannelName: string;
+    activeMembers: ChannelMemberSummary[];
+    availability: CodexAvailability | null;
+    isRechecking: boolean;
+    onOpenSetup: () => void;
+    onRecheckAvailability: () => void;
+    onToggleMembers: () => void;
+  };
+
+  let {
+    selectedChannel,
+    activeChannelName,
+    activeMembers,
+    availability,
+    isRechecking,
+    onOpenSetup,
+    onRecheckAvailability,
+    onToggleMembers
+  }: Props = $props();
+
+  // Header controls emit intent through callbacks; this component has no
+  // channel, availability, or panel state of its own.
+</script>
+
+<header class="channel-header">
+  <!-- Selected durable channel identity and working-context hint. -->
+  <div class="channel-title">
+    <div>
+      <h1><span>#</span>{activeChannelName}</h1>
+      <p>{selectedChannel ? `Codex working context: ${selectedChannel.channel.working_directory}` : "Choose a durable channel to read its history."}</p>
+    </div>
+  </div>
+  <!-- Route-backed setup, availability, and member-panel controls. -->
+  <div class="header-actions">
+    <button class="setup-control" onclick={onOpenSetup} aria-haspopup="dialog" aria-controls="workspace-setup">Set up</button>
+    {#if availability?.state === "unavailable"}
+      <button class="availability-control" onclick={onRecheckAvailability} disabled={isRechecking}>
+        {isRechecking ? "Checking…" : "Codex unavailable · Recheck"}
+      </button>
+    {:else if availability?.state === "available"}
+      <span class="availability-ready" title={`Codex ${availability.version}`}>Codex ready</span>
+    {/if}
+    <button class="member-stack" onclick={onToggleMembers} aria-label="Toggle member list">
+      {#each activeMembers.slice(0, 3) as member, index (member.agent_user.id)}
+        <span class={`mini-avatar a${index + 1}`} style={`background: ${colorFor(member.agent_user.id)}`}>{initials(member.agent_user.display_name)}</span>
+      {/each}
+      <span>{activeMembers.length}</span>
+    </button>
+    <div class="header-rule"></div>
+    <button class="icon-button" aria-label="Channel details" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10v6"/><path d="M12 7h.01"/></svg>
+    </button>
+    <button class="icon-button" aria-label="More options" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="19" cy="12" r="1" fill="currentColor"/></svg>
+    </button>
+  </div>
+</header>

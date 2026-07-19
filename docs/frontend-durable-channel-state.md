@@ -13,6 +13,14 @@ as its only Tauri boundary. The module mirrors every implemented Rust command,
 DTO, safe application error, and frontend event envelope. Page components do
 not issue raw `invoke` calls or accept unvalidated event payloads.
 
+`src/routes/+page.svelte` is the stateful coordinator for that boundary and
+for channel-selection, reconciliation, and command lifecycle state. Its
+workspace navigation, channel header, transcript, composer, member panel, and
+workspace setup dialog live in focused components under
+[`src/lib/components/chat/`](../src/lib/components/chat/). Components receive
+typed display data and callbacks; command dispatch and durable-state
+reconciliation remain in the route coordinator.
+
 # Canonical read model
 
 On first mount, browser reconnect, and return to a visible window, the page
