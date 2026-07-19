@@ -83,7 +83,8 @@ pub const DEFAULT_EVENT_PAGE_SIZE: u32 = 50;
 /// The largest canonical event page accepted by the command boundary.
 pub const MAX_EVENT_PAGE_SIZE: u32 = 100;
 
-const MAX_MESSAGE_TEXT_LENGTH: usize = 32_000;
+/// Largest UTF-8 payload accepted for one durable chat message or live text delta.
+pub const MAX_MESSAGE_TEXT_LENGTH: usize = 32_000;
 const MAX_MESSAGE_TARGETS: usize = 32;
 const MAX_COMPACT_TOOL_TEXT_LENGTH: usize = 160;
 
@@ -223,6 +224,7 @@ pub enum AgentFailureCode {
     ProviderUnavailable,
     SessionUnavailable,
     ProcessFailed,
+    InputLimitExceeded,
     OutputInvalid,
     OutputLimitExceeded,
     Interrupted,
@@ -236,6 +238,7 @@ impl AgentFailureCode {
             Self::ProviderUnavailable => "Codex is unavailable.",
             Self::SessionUnavailable => "The saved Codex session is unavailable.",
             Self::ProcessFailed => "Codex could not complete the turn.",
+            Self::InputLimitExceeded => "The pending agent context exceeded safety limits.",
             Self::OutputInvalid => "Codex returned invalid output.",
             Self::OutputLimitExceeded => "Codex output exceeded safety limits.",
             Self::Interrupted => "The turn was interrupted.",
@@ -929,6 +932,11 @@ impl AppError {
             code: AppErrorCode::Internal,
             message: "An unexpected application error occurred.",
         }
+    }
+
+    /// Identifies a durable backlog that cannot be rendered into a bounded provider prompt.
+    pub const fn prepared_turn_context_limit() -> Self {
+        Self::validation_with_message("The pending agent context exceeded safety limits.")
     }
 
     /// Returns a safe, actionable error when local durable storage cannot start.

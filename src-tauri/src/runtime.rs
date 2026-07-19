@@ -9,6 +9,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
+    time::Duration,
 };
 
 use sqlx::SqlitePool;
@@ -16,10 +17,13 @@ use tokio::task::JoinHandle;
 
 use crate::{
     codex_adapter::{
-        ActiveAgentProcess, ActiveProcessRegistration, AgentError, AgentEvent, AgentEventSink,
-        CodingAgentAdapter, TurnProcessSupervisor,
+        validate_agent_event, ActiveAgentProcess, ActiveProcessRegistration, AgentError,
+        AgentEvent, AgentEventSink, CodingAgentAdapter, TurnProcessSupervisor,
     },
-    domain::{AgentFailureCode, AgentSessionId, AppError, AppResult, SanitizedFailure, Timestamp},
+    domain::{
+        AgentFailureCode, AgentSessionId, AppError, AppResult, SanitizedFailure, Timestamp,
+        MAX_MESSAGE_TEXT_LENGTH,
+    },
     events::{
         AgentJobUpdatedEvent, AgentOutputEvent, AgentSessionUpdatedEvent, ChannelEventCreatedEvent,
         FrontendEventEmitter,
@@ -27,6 +31,16 @@ use crate::{
     repositories::{self, AgentToolLifecycle, ClaimedAgentJob},
     turn_context,
 };
+
+/// An adapter that has emitted a terminal record has already finished all
+/// provider work. It must return its matching adapter completion promptly;
+/// keeping a worker or supervised child alive past this bound is a protocol
+/// failure.
+///
+/// The built-in Codex adapter emits `TurnCompleted` only after its child and
+/// both output readers have completed, so normal process shutdown does not
+/// consume this allowance.
+const TERMINAL_COMPLETION_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Receives a post-commit signal that a session has queued work.
 ///
@@ -376,6 +390,59 @@ enum AdapterAttemptDisposition {
     SessionUnavailable,
 }
 
+/// The strict event ordering owned by one runtime adapter attempt.
+///
+/// Provider records are untrusted until the adapter has confirmed it wrote and
+/// closed the prompt. Once acknowledged, exactly one terminal marker must end
+/// the stream. Keeping this state separate from persistence makes malformed
+/// event streams fail before their result can become a canonical message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdapterProtocolState {
+    AwaitingPromptAccepted,
+    Streaming,
+    Terminated(AdapterTerminal),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdapterTerminal {
+    Completed,
+    Failed(AgentFailureCode),
+}
+
+impl AdapterProtocolState {
+    fn observe(&mut self, event: &AgentEvent) -> Result<(), AgentError> {
+        match (*self, event) {
+            (Self::AwaitingPromptAccepted, AgentEvent::PromptAccepted) => {
+                *self = Self::Streaming;
+                Ok(())
+            }
+            (Self::AwaitingPromptAccepted, _) => Err(AgentError::OutputInvalid),
+            (Self::Streaming, AgentEvent::PromptAccepted) => Err(AgentError::OutputInvalid),
+            (Self::Streaming, AgentEvent::TurnCompleted) => {
+                *self = Self::Terminated(AdapterTerminal::Completed);
+                Ok(())
+            }
+            (Self::Streaming, AgentEvent::TurnFailed { failure_code }) => {
+                *self = Self::Terminated(AdapterTerminal::Failed(*failure_code));
+                Ok(())
+            }
+            (Self::Streaming, _) => Ok(()),
+            (Self::Terminated(_), _) => Err(AgentError::OutputInvalid),
+        }
+    }
+
+    const fn prompt_accepted(self) -> bool {
+        !matches!(self, Self::AwaitingPromptAccepted)
+    }
+
+    const fn terminal(self) -> Option<AdapterTerminal> {
+        match self {
+            Self::Terminated(terminal) => Some(terminal),
+            Self::AwaitingPromptAccepted | Self::Streaming => None,
+        }
+    }
+}
+
 async fn invoke_adapter(
     dependencies: &WorkerDependencies,
     inner: &Weak<RuntimeInner>,
@@ -444,11 +511,12 @@ async fn invoke_adapter_attempt(
                     "Unable to load a running agent turn"
                 );
                 return Ok(AdapterAttemptDisposition::Failed(
-                    AgentFailureCode::Internal,
+                    prepared_turn_load_failure_code(error),
                 ));
             }
         };
     let (sink, mut events) = AgentEventSink::channel();
+    let sink_monitor = sink.monitor();
     let process_supervisor: Arc<dyn TurnProcessSupervisor> =
         Arc::new(RuntimeTurnProcessSupervisor {
             inner: inner.clone(),
@@ -456,166 +524,237 @@ async fn invoke_adapter_attempt(
         });
     let expected_last_delivered_seq = turn.message_range.after_sequence;
     let highest_delivered_seq = turn.highest_delivered_seq;
-    let run_turn = dependencies
-        .adapter
-        .run_turn(&claim.session, turn, sink, process_supervisor);
-    tokio::pin!(run_turn);
-
     // The receiver stays open until every adapter sender drops. This lets the
     // runtime commit ordered tool events that were already emitted when the
     // provider future resolves, while the prompt acknowledgement advances the
     // cursor during process execution rather than after terminal completion.
-    let mut result = None;
-    let mut prompt_accepted = false;
-    let mut runtime_failure = None;
-    let mut reported_failure = None;
-    let mut reported_completion = false;
-    let mut reported_provider_session_id = None;
-    let mut pending_text_deltas = Vec::new();
-    let mut pending_tool_lifecycle = Vec::new();
-    loop {
-        tokio::select! {
-            adapter_result = &mut run_turn, if result.is_none() => {
-                result = Some(adapter_result);
-            }
-            Some(event) = events.recv() => {
-                match event {
-                    AgentEvent::PromptAccepted => {
-                        if prompt_accepted {
-                            runtime_failure.get_or_insert(AgentFailureCode::Internal);
-                            continue;
+    // The scope intentionally drops the adapter future immediately when the
+    // bounded sink rejects an event, closes before its result, or keeps a
+    // terminal event open without returning. Each path first reaps a live
+    // supervised child.
+    let (result, runtime_failure, protocol_state, reported_provider_session_id) = {
+        let run_turn =
+            dependencies
+                .adapter
+                .run_turn(&claim.session, turn, sink, process_supervisor);
+        tokio::pin!(run_turn);
+        let sink_failure = sink_monitor.wait_for_failure();
+        tokio::pin!(sink_failure);
+
+        let mut result = None;
+        let mut runtime_failure = None;
+        let mut reported_provider_session_id = None;
+        let mut protocol_state = AdapterProtocolState::AwaitingPromptAccepted;
+        // The sleep is reset only after a terminal event. A distant initial
+        // deadline keeps the select branch inert while normal streaming is in
+        // progress without allocating a new timer for every event.
+        let mut terminal_completion_timeout =
+            Box::pin(tokio::time::sleep(Duration::from_secs(24 * 60 * 60)));
+        loop {
+            tokio::select! {
+                biased;
+                event = events.recv() => {
+                    let Some(event) = event else {
+                        // A normal adapter may drop its last sender in the
+                        // same scheduler turn that it resolves. Give that
+                        // already-ready result precedence; otherwise a closed
+                        // event stream before completion is a finite protocol
+                        // violation rather than an unbounded wait.
+                        if result.is_none() {
+                            tokio::select! {
+                                biased;
+                                adapter_result = &mut run_turn => {
+                                    result = Some(adapter_result);
+                                }
+                                _ = tokio::task::yield_now() => {
+                                    terminate_active_worker_process(inner, worker).await;
+                                    runtime_failure = Some(AgentFailureCode::OutputInvalid);
+                                    result = Some(Err(AgentError::OutputInvalid));
+                                }
+                            }
                         }
-                        match repositories::accept_running_agent_turn_input(
-                            &dependencies.pool,
-                            &claim,
-                            expected_last_delivered_seq,
-                            highest_delivered_seq,
-                            Timestamp::now()?,
-                        ).await {
-                            Ok(accepted) => {
-                                prompt_accepted = true;
-                                if let Some(accepted) = accepted {
-                                    let _ = dependencies.frontend_event_emitter.emit_agent_session_updated(
-                                        AgentSessionUpdatedEvent { session: accepted.session },
-                                    );
-                                }
-                                for delta in std::mem::take(&mut pending_text_deltas) {
-                                    emit_transient_text_delta(dependencies, &claim, delta);
-                                }
-                                for lifecycle in std::mem::take(&mut pending_tool_lifecycle) {
-                                    if persist_tool_lifecycle(dependencies, &claim, lifecycle).await.is_err() {
-                                        runtime_failure.get_or_insert(AgentFailureCode::Internal);
-                                        break;
+                        break;
+                    };
+                    if let Err(error) = validate_agent_event(&event) {
+                        terminate_active_worker_process(inner, worker).await;
+                        runtime_failure.get_or_insert(error.failure_code());
+                        result = Some(Err(error));
+                        break;
+                    }
+                    if protocol_state.observe(&event).is_err() {
+                        terminate_active_worker_process(inner, worker).await;
+                        runtime_failure = Some(AgentFailureCode::OutputInvalid);
+                        result = Some(Err(AgentError::OutputInvalid));
+                        break;
+                    }
+
+                    match event {
+                        AgentEvent::PromptAccepted => {
+                            match repositories::accept_running_agent_turn_input(
+                                &dependencies.pool,
+                                &claim,
+                                expected_last_delivered_seq,
+                                highest_delivered_seq,
+                                Timestamp::now()?,
+                            ).await {
+                                Ok(accepted) => {
+                                    if let Some(accepted) = accepted {
+                                        let _ = dependencies.frontend_event_emitter.emit_agent_session_updated(
+                                            AgentSessionUpdatedEvent { session: accepted.session },
+                                        );
                                     }
                                 }
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    agent_session_id = %claim.session.id,
-                                    error_code = ?error.code,
-                                    "Unable to acknowledge accepted agent prompt"
-                                );
-                                runtime_failure.get_or_insert(AgentFailureCode::Internal);
+                                Err(error) => {
+                                    tracing::warn!(
+                                        agent_session_id = %claim.session.id,
+                                        error_code = ?error.code,
+                                        "Unable to acknowledge accepted agent prompt"
+                                    );
+                                    terminate_active_worker_process(inner, worker).await;
+                                    runtime_failure = Some(AgentFailureCode::Internal);
+                                    result = Some(Err(AgentError::EventSinkClosed));
+                                    break;
+                                }
                             }
                         }
-                    }
-                    AgentEvent::SessionEstablished { provider_session_id } => {
-                        if reported_provider_session_id
-                            .as_ref()
-                            .is_some_and(|existing| existing != &provider_session_id)
-                        {
-                            runtime_failure.get_or_insert(AgentFailureCode::OutputInvalid);
-                        } else {
-                            reported_provider_session_id = Some(provider_session_id);
+                        AgentEvent::SessionEstablished { provider_session_id } => {
+                            if reported_provider_session_id
+                                .as_ref()
+                                .is_some_and(|existing| existing != &provider_session_id)
+                            {
+                                terminate_active_worker_process(inner, worker).await;
+                                runtime_failure = Some(AgentFailureCode::OutputInvalid);
+                                result = Some(Err(AgentError::OutputInvalid));
+                                break;
+                            } else {
+                                reported_provider_session_id = Some(provider_session_id);
+                            }
                         }
-                    }
-                    AgentEvent::TextDelta { text } => {
-                        if prompt_accepted {
+                        AgentEvent::TextDelta { text } => {
                             emit_transient_text_delta(dependencies, &claim, text);
-                        } else {
-                            // A provider can write startup output while stdin
-                            // is still being written. Do not expose it unless
-                            // the prompt acknowledgement commits; failed
-                            // startup text is discarded with the turn.
-                            pending_text_deltas.push(text);
                         }
-                    }
-                    AgentEvent::ToolStarted { tool_name, label } => {
-                        let lifecycle = AgentToolLifecycle::Started { tool_name, label };
-                        if prompt_accepted {
+                        AgentEvent::ToolStarted { tool_name, label } => {
+                            let lifecycle = AgentToolLifecycle::Started { tool_name, label };
                             if persist_tool_lifecycle(dependencies, &claim, lifecycle).await.is_err() {
-                                runtime_failure.get_or_insert(AgentFailureCode::Internal);
+                                terminate_active_worker_process(inner, worker).await;
+                                runtime_failure = Some(AgentFailureCode::Internal);
+                                result = Some(Err(AgentError::EventSinkClosed));
+                                break;
                             }
-                        } else {
-                            pending_tool_lifecycle.push(lifecycle);
                         }
-                    }
-                    AgentEvent::ToolFinished { tool_name, label, outcome } => {
-                        let lifecycle = AgentToolLifecycle::Finished { tool_name, label, outcome };
-                        if prompt_accepted {
+                        AgentEvent::ToolFinished { tool_name, label, outcome } => {
+                            let lifecycle = AgentToolLifecycle::Finished { tool_name, label, outcome };
                             if persist_tool_lifecycle(dependencies, &claim, lifecycle).await.is_err() {
-                                runtime_failure.get_or_insert(AgentFailureCode::Internal);
+                                terminate_active_worker_process(inner, worker).await;
+                                runtime_failure = Some(AgentFailureCode::Internal);
+                                result = Some(Err(AgentError::EventSinkClosed));
+                                break;
                             }
-                        } else {
-                            pending_tool_lifecycle.push(lifecycle);
                         }
-                    }
-                    AgentEvent::TurnCompleted => {
-                        reported_completion = true;
-                    }
-                    AgentEvent::TurnFailed { failure_code } => {
-                        reported_failure.get_or_insert(failure_code);
+                        AgentEvent::TurnCompleted | AgentEvent::TurnFailed { .. } => {
+                            terminal_completion_timeout.as_mut().reset(
+                                tokio::time::Instant::now() + TERMINAL_COMPLETION_TIMEOUT,
+                            );
+                        }
                     }
                 }
+                adapter_result = &mut run_turn, if result.is_none() => {
+                    result = Some(adapter_result);
+                    // Preserve every normalized event already queued by the
+                    // adapter's final poll, then force the receiver closed so
+                    // an accidental retained sender cannot make result
+                    // validation wait forever.
+                    events.close();
+                }
+                sink_error = &mut sink_failure, if result.is_none() => {
+                    terminate_active_worker_process(inner, worker).await;
+                    runtime_failure.get_or_insert(sink_error.failure_code());
+                    result = Some(Err(sink_error));
+                    break;
+                }
+                _ = &mut terminal_completion_timeout,
+                    if result.is_none() && protocol_state.terminal().is_some() => {
+                    terminate_active_worker_process(inner, worker).await;
+                    runtime_failure = Some(AgentFailureCode::OutputInvalid);
+                    result = Some(Err(AgentError::OutputInvalid));
+                    break;
+                }
             }
-            else => break,
         }
-    }
+        (
+            result,
+            runtime_failure,
+            protocol_state,
+            reported_provider_session_id,
+        )
+    };
 
-    let result = result.ok_or_else(AppError::internal)?;
-    let adapter_reported_session_unavailable =
-        matches!(&result, Err(AgentError::SessionUnavailable));
-    let may_rebuild_provider_session = claim.session.provider_session_id.is_some()
-        && adapter_reported_session_unavailable
-        && runtime_failure.is_none()
-        && !reported_completion
-        && reported_failure
-            .is_none_or(|failure_code| failure_code == AgentFailureCode::SessionUnavailable);
-    if may_rebuild_provider_session {
-        return Ok(AdapterAttemptDisposition::SessionUnavailable);
-    }
-    let failure_code = runtime_failure
-        .or(reported_failure)
-        .or_else(|| result.as_ref().err().map(|error| error.failure_code()))
-        .or_else(|| (!prompt_accepted).then_some(AgentFailureCode::Internal));
-    if let Some(failure_code) = failure_code {
+    let sink_boundary_failure = sink_monitor.failure_code().map(AgentError::failure_code);
+    if let Some(failure_code) = runtime_failure.or(sink_boundary_failure) {
         return Ok(AdapterAttemptDisposition::Failed(failure_code));
     }
 
-    let turn_result = result.expect("a non-failed adapter result should be present");
+    let Some(result) = result else {
+        terminate_active_worker_process(inner, worker).await;
+        return Ok(AdapterAttemptDisposition::Failed(
+            AgentFailureCode::OutputInvalid,
+        ));
+    };
+
+    let turn_result = match result {
+        Ok(turn_result) => {
+            if protocol_state.terminal() != Some(AdapterTerminal::Completed) {
+                terminate_active_worker_process(inner, worker).await;
+                return Ok(AdapterAttemptDisposition::Failed(
+                    AgentFailureCode::OutputInvalid,
+                ));
+            }
+            turn_result
+        }
+        Err(error) => {
+            // An adapter can fail before it writes the prompt (for example,
+            // while spawning the provider). That path has no provider event
+            // stream and therefore no terminal record to validate. Once a
+            // prompt acknowledgement exists, however, an error is coherent
+            // only when one matching `TurnFailed` terminates the stream.
+            if protocol_state.prompt_accepted()
+                && protocol_state.terminal() != Some(AdapterTerminal::Failed(error.failure_code()))
+            {
+                terminate_active_worker_process(inner, worker).await;
+                return Ok(AdapterAttemptDisposition::Failed(
+                    AgentFailureCode::OutputInvalid,
+                ));
+            }
+
+            if error == AgentError::SessionUnavailable
+                && claim.session.provider_session_id.is_some()
+            {
+                return Ok(AdapterAttemptDisposition::SessionUnavailable);
+            }
+            return Ok(AdapterAttemptDisposition::Failed(error.failure_code()));
+        }
+    };
+
     if turn_result.final_text.trim().is_empty() {
+        terminate_active_worker_process(inner, worker).await;
         return Ok(AdapterAttemptDisposition::Failed(
             AgentFailureCode::OutputInvalid,
         ));
     }
-    if turn_result
-        .provider_session_id
-        .as_ref()
-        .zip(reported_provider_session_id.as_ref())
-        .is_some_and(|(result_id, reported_id)| result_id != reported_id)
-    {
+    // A provider session ID becomes durable only when two independent
+    // adapter outputs corroborate it exactly. This rejects an ID appearing in
+    // only the event stream, only the result, or with a different value.
+    if turn_result.provider_session_id.as_ref() != reported_provider_session_id.as_ref() {
+        terminate_active_worker_process(inner, worker).await;
         return Ok(AdapterAttemptDisposition::Failed(
             AgentFailureCode::OutputInvalid,
         ));
     }
-    let provider_session_id = turn_result
-        .provider_session_id
-        .or(reported_provider_session_id);
     match repositories::complete_running_agent_turn(
         &dependencies.pool,
         &claim,
         turn_result.final_text,
-        provider_session_id,
+        turn_result.provider_session_id,
         Timestamp::now()?,
     )
     .await
@@ -658,6 +797,14 @@ async fn invoke_adapter_attempt(
     }
 }
 
+fn prepared_turn_load_failure_code(error: AppError) -> AgentFailureCode {
+    if error == AppError::prepared_turn_context_limit() {
+        AgentFailureCode::InputLimitExceeded
+    } else {
+        AgentFailureCode::Internal
+    }
+}
+
 /// Publishes the compact rebuild audit only after its transaction commits.
 fn publish_session_rebuilt(
     dependencies: &WorkerDependencies,
@@ -681,6 +828,14 @@ fn emit_transient_text_delta(
     claim: &ClaimedAgentJob,
     delta: String,
 ) {
+    if delta.len() > MAX_MESSAGE_TEXT_LENGTH {
+        tracing::warn!(
+            agent_session_id = %claim.session.id,
+            "Discarding an oversized transient agent-output delta"
+        );
+        return;
+    }
+
     let _ = dependencies
         .frontend_event_emitter
         .emit_agent_output(AgentOutputEvent {
@@ -781,6 +936,34 @@ async fn remove_worker(inner: &Weak<RuntimeInner>, worker: WorkerIdentity) {
         remove_worker_entry_if_current(&mut state, worker)
     });
     if let Some(process) = orphaned_process {
+        process.terminate_and_reap().await;
+    }
+}
+
+/// Reaps only the process registered by this generation without removing its
+/// worker slot. An event-boundary failure still needs that worker to record its
+/// finite durable terminal outcome, but it must not leave a nonconforming
+/// adapter's child running while that outcome is written.
+async fn terminate_active_worker_process(inner: &Weak<RuntimeInner>, worker: WorkerIdentity) {
+    let process = inner.upgrade().and_then(|inner| {
+        let mut state = inner
+            .state
+            .lock()
+            .expect("runtime state lock must not be poisoned");
+        if state
+            .active_processes
+            .get(&worker.agent_session_id)
+            .is_some_and(|entry| entry.worker == worker)
+        {
+            state
+                .active_processes
+                .remove(&worker.agent_session_id)
+                .map(|entry| entry.process)
+        } else {
+            None
+        }
+    });
+    if let Some(process) = process {
         process.terminate_and_reap().await;
     }
 }
@@ -1030,11 +1213,16 @@ mod tests {
             &'a self,
             session: &'a AgentSession,
             _turn: crate::domain::PreparedTurn,
-            _sink: AgentEventSink,
+            sink: AgentEventSink,
             _process_supervisor: Arc<dyn TurnProcessSupervisor>,
         ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
             let session_id = session.id;
             Box::pin(async move {
+                // A real adapter owns its sender until it resolves. Keeping
+                // the fake's sender too makes closed-stream tests exercise a
+                // genuine protocol violation rather than an implementation
+                // detail of the fixture.
+                let _sink = sink;
                 self.calls.lock().unwrap().push(session_id);
                 self.started.notify_waiters();
                 let receiver = self
@@ -1125,11 +1313,81 @@ mod tests {
                 for event in plan.events {
                     sink.emit(event)?;
                 }
+                let _sink = sink;
                 started.notify_waiters();
                 if let Some(receiver) = plan.finish_receiver {
                     let _ = receiver.await;
                 }
                 plan.result
+            })
+        }
+    }
+
+    /// A fake that keeps a runtime-supervised process registered after sending
+    /// a malformed terminal stream. The runtime must reap it before dropping
+    /// the nonconforming adapter future.
+    struct ProcessHoldingProtocolViolationAdapter {
+        process: Arc<RecordingProcess>,
+    }
+
+    impl CodingAgentAdapter for ProcessHoldingProtocolViolationAdapter {
+        fn run_turn<'a>(
+            &'a self,
+            _session: &'a AgentSession,
+            _turn: crate::domain::PreparedTurn,
+            sink: AgentEventSink,
+            process_supervisor: Arc<dyn TurnProcessSupervisor>,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
+            let process = self.process.clone();
+            Box::pin(async move {
+                let _registration = process_supervisor.register_active_process(process);
+                sink.emit(AgentEvent::PromptAccepted)?;
+                sink.emit(AgentEvent::TurnCompleted)?;
+                sink.emit(AgentEvent::TurnCompleted)?;
+                std::future::pending::<Result<TurnResult, AgentError>>().await
+            })
+        }
+    }
+
+    /// Emits a valid terminal event then never completes. It can either retain
+    /// the event sink (exercising the terminal-result deadline) or drop it
+    /// first (exercising immediate closed-stream handling). In both cases the
+    /// registered process must be reaped before the finite failure is stored.
+    struct TerminalThenHangingAdapter {
+        process: Arc<RecordingProcess>,
+        retain_event_sink: bool,
+    }
+
+    impl CodingAgentAdapter for TerminalThenHangingAdapter {
+        fn run_turn<'a>(
+            &'a self,
+            _session: &'a AgentSession,
+            _turn: crate::domain::PreparedTurn,
+            sink: AgentEventSink,
+            process_supervisor: Arc<dyn TurnProcessSupervisor>,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
+            let process = self.process.clone();
+            let retain_event_sink = self.retain_event_sink;
+            Box::pin(async move {
+                let registration = process_supervisor.register_active_process(process);
+                if !registration.is_registered() {
+                    return Err(AgentError::ProcessFailed);
+                }
+                sink.emit(AgentEvent::PromptAccepted)?;
+                sink.emit(AgentEvent::TurnCompleted)?;
+
+                if retain_event_sink {
+                    // Keep both the sender and the process registration alive
+                    // for the pending future, just as a stuck child-backed
+                    // adapter would.
+                    let _retained_sink = sink;
+                    let _retained_registration = registration;
+                    std::future::pending::<Result<TurnResult, AgentError>>().await
+                } else {
+                    drop(sink);
+                    let _retained_registration = registration;
+                    std::future::pending::<Result<TurnResult, AgentError>>().await
+                }
             })
         }
     }
@@ -1482,10 +1740,10 @@ mod tests {
             fixture.session.id,
             VecDeque::from([ScriptedTurn {
                 events: vec![
+                    AgentEvent::PromptAccepted,
                     AgentEvent::SessionEstablished {
                         provider_session_id: "safe-provider-session".to_owned(),
                     },
-                    AgentEvent::PromptAccepted,
                     AgentEvent::TextDelta {
                         text: "Final answer".to_owned(),
                     },
@@ -1608,6 +1866,770 @@ mod tests {
                 crate::domain::ChannelEventType::TurnFinished,
             ],
             "each durable runtime event is emitted only after its transaction commits"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_transient_adapter_text_is_not_forwarded_to_the_frontend() {
+        let fixture = RuntimeFixture::new().await;
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![
+                    AgentEvent::PromptAccepted,
+                    AgentEvent::TextDelta {
+                        text: "x".repeat(MAX_MESSAGE_TEXT_LENGTH + 1),
+                    },
+                    AgentEvent::TurnCompleted,
+                ],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    final_text: "Safe final answer.".to_owned(),
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let emitter = Arc::new(RecordingEmitter::default());
+        let runtime = RuntimeManager::new(fixture.pool.clone(), adapter, emitter.clone());
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Completed).await;
+
+        assert!(emitter.outputs.lock().unwrap().is_empty());
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_pre_ack_delta_fails_without_transient_or_durable_partial_output() {
+        let fixture = RuntimeFixture::new().await;
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::TextDelta {
+                    text: "x".repeat(crate::codex_adapter::MAX_AGENT_TEXT_DELTA_BYTES + 1),
+                }],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    final_text: "must not complete".to_owned(),
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let emitter = Arc::new(RecordingEmitter::default());
+        let runtime = RuntimeManager::new(fixture.pool.clone(), adapter, emitter.clone());
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Failed).await;
+
+        assert_eq!(
+            repositories::get_agent_job(&fixture.pool, job.id)
+                .await
+                .unwrap()
+                .failure,
+            Some(SanitizedFailure::new(AgentFailureCode::OutputLimitExceeded))
+        );
+        assert!(emitter.outputs.lock().unwrap().is_empty());
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            transcript.events.iter().all(|event| event.event_type()
+                != crate::domain::ChannelEventType::ToolStarted
+                && event.event_type() != crate::domain::ChannelEventType::ToolFinished),
+            "a rejected startup delta must not create a partial transcript"
+        );
+        assert!(
+            !format!("{:?}", transcript.events).contains("must not complete"),
+            "the adapter result must not be persisted after the boundary failure"
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tool_event_before_prompt_acknowledgement_fails_before_any_lifecycle_is_persisted() {
+        let fixture = RuntimeFixture::new().await;
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::ToolStarted {
+                    tool_name: "command".to_owned(),
+                    label: "Running command".to_owned(),
+                }],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    final_text: "must not complete".to_owned(),
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let emitter = Arc::new(RecordingEmitter::default());
+        let runtime = RuntimeManager::new(fixture.pool.clone(), adapter, emitter.clone());
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Failed).await;
+
+        assert_eq!(
+            repositories::get_agent_job(&fixture.pool, job.id)
+                .await
+                .unwrap()
+                .failure,
+            Some(SanitizedFailure::new(AgentFailureCode::OutputInvalid))
+        );
+        assert!(emitter.outputs.lock().unwrap().is_empty());
+        assert!(
+            emitter
+                .channel_events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|event| event.event.event_type()
+                    != crate::domain::ChannelEventType::ToolStarted),
+            "a pre-ack tool record must not become durable lifecycle history"
+        );
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(100),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            transcript
+                .events
+                .iter()
+                .all(|event| event.event_type() != crate::domain::ChannelEventType::ToolStarted),
+            "a pre-ack tool record must never become durable lifecycle history"
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn acknowledged_events_flush_in_order_after_a_valid_acknowledgement() {
+        let fixture = RuntimeFixture::new().await;
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![
+                    AgentEvent::PromptAccepted,
+                    AgentEvent::TextDelta {
+                        text: "startup delta".to_owned(),
+                    },
+                    AgentEvent::ToolStarted {
+                        tool_name: "command".to_owned(),
+                        label: "Running command".to_owned(),
+                    },
+                    AgentEvent::TextDelta {
+                        text: "post-ack delta".to_owned(),
+                    },
+                    AgentEvent::ToolFinished {
+                        tool_name: "command".to_owned(),
+                        label: "Running command".to_owned(),
+                        outcome: crate::domain::ToolOutcome::Completed,
+                    },
+                    AgentEvent::TurnCompleted,
+                ],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    final_text: "final answer".to_owned(),
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let emitter = Arc::new(RecordingEmitter::default());
+        let runtime = RuntimeManager::new(fixture.pool.clone(), adapter, emitter.clone());
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Completed).await;
+
+        assert_eq!(
+            emitter
+                .outputs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|event| event.delta.as_str())
+                .collect::<Vec<_>>(),
+            vec!["startup delta", "post-ack delta"]
+        );
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            transcript
+                .events
+                .iter()
+                .map(crate::domain::ChannelEvent::event_type)
+                .collect::<Vec<_>>(),
+            vec![
+                crate::domain::ChannelEventType::Message,
+                crate::domain::ChannelEventType::ToolStarted,
+                crate::domain::ChannelEventType::ToolFinished,
+                crate::domain::ChannelEventType::Message,
+                crate::domain::ChannelEventType::TurnFinished,
+            ]
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn missing_terminal_event_rejects_success_without_persisting_its_final_message() {
+        let fixture = RuntimeFixture::new().await;
+        let final_text = "must not become a durable message";
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::PromptAccepted],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    final_text: final_text.to_owned(),
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter,
+            Arc::new(RecordingEmitter::default()),
+        );
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Failed).await;
+
+        assert_eq!(
+            repositories::get_agent_job(&fixture.pool, job.id)
+                .await
+                .unwrap()
+                .failure,
+            Some(SanitizedFailure::new(AgentFailureCode::OutputInvalid))
+        );
+        assert_eq!(
+            repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
+                .await
+                .unwrap()
+                .last_delivered_seq,
+            1,
+            "a valid prompt acknowledgement may advance only the delivery cursor"
+        );
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !format!("{:?}", transcript.events).contains(final_text),
+            "a result without TurnCompleted must not persist a final message"
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_terminal_reaps_the_supervised_process_and_rejects_the_attempt() {
+        let fixture = RuntimeFixture::new().await;
+        let process = Arc::new(RecordingProcess::new());
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            Arc::new(ProcessHoldingProtocolViolationAdapter {
+                process: process.clone(),
+            }),
+            Arc::new(RecordingEmitter::default()),
+        );
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Failed).await;
+
+        assert_eq!(process.terminate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            repositories::get_agent_job(&fixture.pool, job.id)
+                .await
+                .unwrap()
+                .failure,
+            Some(SanitizedFailure::new(AgentFailureCode::OutputInvalid))
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn terminal_event_without_a_result_reaps_the_supervised_process_after_the_bound() {
+        let fixture = RuntimeFixture::new().await;
+        let process = Arc::new(RecordingProcess::new());
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            Arc::new(TerminalThenHangingAdapter {
+                process: process.clone(),
+                retain_event_sink: true,
+            }),
+            Arc::new(RecordingEmitter::default()),
+        );
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Failed).await;
+
+        assert_eq!(process.terminate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            repositories::get_agent_job(&fixture.pool, job.id)
+                .await
+                .unwrap()
+                .failure,
+            Some(SanitizedFailure::new(AgentFailureCode::OutputInvalid))
+        );
+        runtime.shutdown().await;
+        assert_eq!(
+            process.terminate_calls.load(Ordering::SeqCst),
+            1,
+            "the timed-out attempt is reaped exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_event_stream_before_adapter_result_reaps_and_fails_without_waiting_for_timeout()
+    {
+        let fixture = RuntimeFixture::new().await;
+        let process = Arc::new(RecordingProcess::new());
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            Arc::new(TerminalThenHangingAdapter {
+                process: process.clone(),
+                retain_event_sink: false,
+            }),
+            Arc::new(RecordingEmitter::default()),
+        );
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        tokio::time::timeout(Duration::from_millis(500), async {
+            wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Failed).await;
+        })
+        .await
+        .expect("a closed event stream must not wait for the terminal deadline");
+
+        assert_eq!(process.terminate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            repositories::get_agent_job(&fixture.pool, job.id)
+                .await
+                .unwrap()
+                .failure,
+            Some(SanitizedFailure::new(AgentFailureCode::OutputInvalid))
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn terminal_result_may_arrive_shortly_after_its_terminal_event() {
+        let fixture = RuntimeFixture::new().await;
+        let (release_sender, release_receiver) = oneshot::channel();
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    final_text: "a deliberately delayed valid result".to_owned(),
+                }),
+                finish_receiver: Some(release_receiver),
+            }]),
+        )])));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        adapter.wait_for_calls(1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release_sender
+            .send(())
+            .expect("the delayed adapter should still be waiting to return");
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Completed).await;
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn terminal_before_prompt_acknowledgement_is_invalid_and_keeps_the_cursor_unsent() {
+        let fixture = RuntimeFixture::new().await;
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::TurnCompleted, AgentEvent::PromptAccepted],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    final_text: "must not complete".to_owned(),
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter,
+            Arc::new(RecordingEmitter::default()),
+        );
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Failed).await;
+
+        assert_eq!(
+            repositories::get_agent_job(&fixture.pool, job.id)
+                .await
+                .unwrap()
+                .failure,
+            Some(SanitizedFailure::new(AgentFailureCode::OutputInvalid))
+        );
+        assert_eq!(
+            repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
+                .await
+                .unwrap()
+                .last_delivered_seq,
+            0
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn conflicting_terminal_failures_reject_a_saved_session_rebuild() {
+        let fixture = RuntimeFixture::new().await;
+        fixture
+            .set_saved_provider_session_and_cursor("saved-provider-session", 0)
+            .await;
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![
+                    AgentEvent::PromptAccepted,
+                    AgentEvent::TurnFailed {
+                        failure_code: AgentFailureCode::SessionUnavailable,
+                    },
+                    AgentEvent::TurnFailed {
+                        failure_code: AgentFailureCode::ProcessFailed,
+                    },
+                ],
+                result: Err(AgentError::SessionUnavailable),
+                finish_receiver: None,
+            }]),
+        )])));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Failed).await;
+
+        assert_eq!(adapter.calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            repositories::get_agent_job(&fixture.pool, job.id)
+                .await
+                .unwrap()
+                .failure,
+            Some(SanitizedFailure::new(AgentFailureCode::OutputInvalid))
+        );
+        assert_eq!(
+            repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
+                .await
+                .unwrap()
+                .provider_session_id
+                .as_deref(),
+            Some("saved-provider-session")
+        );
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(transcript.events.iter().all(|event| {
+            event.event_type() != crate::domain::ChannelEventType::SessionRebuilt
+        }));
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_returned_error_must_match_its_single_terminal_failure_code() {
+        let fixture = RuntimeFixture::new().await;
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![
+                    AgentEvent::PromptAccepted,
+                    AgentEvent::TurnFailed {
+                        failure_code: AgentFailureCode::ProcessFailed,
+                    },
+                ],
+                result: Err(AgentError::OutputInvalid),
+                finish_receiver: None,
+            }]),
+        )])));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter,
+            Arc::new(RecordingEmitter::default()),
+        );
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Failed).await;
+
+        assert_eq!(
+            repositories::get_agent_job(&fixture.pool, job.id)
+                .await
+                .unwrap()
+                .failure,
+            Some(SanitizedFailure::new(AgentFailureCode::OutputInvalid))
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn one_acknowledged_completion_is_a_valid_adapter_protocol_control() {
+        let fixture = RuntimeFixture::new().await;
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    final_text: "valid final answer".to_owned(),
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter,
+            Arc::new(RecordingEmitter::default()),
+        );
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Completed).await;
+
+        assert_eq!(
+            repositories::get_agent_job(&fixture.pool, job.id)
+                .await
+                .unwrap()
+                .status,
+            AgentJobStatus::Completed
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn provider_session_id_requires_exact_event_and_result_corroboration() {
+        let matching_provider_session_id = "corroborated-provider-session";
+        let cases = [
+            // The no-provider-ID control remains valid for an adapter that
+            // does not establish a provider session on this turn.
+            (None, None, AgentJobStatus::Completed),
+            // An ID from either source alone is never durable state.
+            (
+                Some("event-only-provider-session"),
+                None,
+                AgentJobStatus::Failed,
+            ),
+            (
+                None,
+                Some("result-only-provider-session"),
+                AgentJobStatus::Failed,
+            ),
+            // Two values must agree byte-for-byte.
+            (
+                Some("event-provider-session"),
+                Some("different-result-provider-session"),
+                AgentJobStatus::Failed,
+            ),
+            // The positive provider-session control requires both sources.
+            (
+                Some(matching_provider_session_id),
+                Some(matching_provider_session_id),
+                AgentJobStatus::Completed,
+            ),
+        ];
+
+        for (event_provider_session_id, result_provider_session_id, expected_status) in cases {
+            let fixture = RuntimeFixture::new().await;
+            let mut events = vec![AgentEvent::PromptAccepted];
+            if let Some(provider_session_id) = event_provider_session_id {
+                events.push(AgentEvent::SessionEstablished {
+                    provider_session_id: provider_session_id.to_owned(),
+                });
+            }
+            events.push(AgentEvent::TurnCompleted);
+
+            let final_text = "untrusted provider-session final text";
+            let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+                fixture.session.id,
+                VecDeque::from([ScriptedTurn {
+                    events,
+                    result: Ok(TurnResult {
+                        provider_session_id: result_provider_session_id.map(str::to_owned),
+                        final_text: final_text.to_owned(),
+                    }),
+                    finish_receiver: None,
+                }]),
+            )])));
+            let runtime = RuntimeManager::new(
+                fixture.pool.clone(),
+                adapter,
+                Arc::new(RecordingEmitter::default()),
+            );
+            let job = fixture.queue_job(fixture.session.id, 1).await;
+
+            runtime.notify_session_has_queued_job(fixture.session.id);
+            wait_for_job_status(&fixture.pool, job.id, expected_status).await;
+
+            let session = repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
+                .await
+                .unwrap();
+            match expected_status {
+                AgentJobStatus::Completed => {
+                    assert_eq!(
+                        session.provider_session_id.as_deref(),
+                        result_provider_session_id
+                    );
+                }
+                AgentJobStatus::Failed => {
+                    assert_eq!(
+                        repositories::get_agent_job(&fixture.pool, job.id)
+                            .await
+                            .unwrap()
+                            .failure,
+                        Some(SanitizedFailure::new(AgentFailureCode::OutputInvalid))
+                    );
+                    assert_eq!(
+                        session.provider_session_id, None,
+                        "an uncorroborated provider ID must never become durable session state"
+                    );
+                    let transcript = repositories::list_channel_event_page(
+                        &fixture.pool,
+                        fixture.channel.id,
+                        &crate::domain::EventPageRequest {
+                            cursor: None,
+                            direction: crate::domain::EventPageDirection::After,
+                            limit: Some(10),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    assert!(
+                        !format!("{:?}", transcript.events).contains(final_text),
+                        "a rejected provider ID must not commit its final message"
+                    );
+                }
+                _ => unreachable!("the table contains only terminal statuses"),
+            }
+
+            runtime.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_noncanonical_directory_fails_before_adapter_process_invocation() {
+        let fixture = RuntimeFixture::new().await;
+        let working_directory = PathBuf::from(&fixture.channel.working_directory);
+        let directory_name = working_directory
+            .file_name()
+            .expect("the test working directory should have a final component");
+        let legacy_noncanonical_path = working_directory
+            .join("..")
+            .join(directory_name)
+            .to_string_lossy()
+            .into_owned();
+        let mut connection = fixture
+            .pool
+            .acquire()
+            .await
+            .expect("test database connection should open");
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut *connection)
+            .await
+            .expect("test may temporarily emulate a legacy unchecked row");
+        sqlx::query("UPDATE channels SET working_directory = ? WHERE id = ?")
+            .bind(&legacy_noncanonical_path)
+            .bind(fixture.channel.id.to_string())
+            .execute(&mut *connection)
+            .await
+            .expect("test may emulate a legacy noncanonical channel row");
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(&mut *connection)
+            .await
+            .expect("test should restore channel constraints");
+
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::new()));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Failed).await;
+
+        assert!(
+            adapter.calls.lock().unwrap().is_empty(),
+            "the rejected directory must not be rendered or passed to an adapter process"
+        );
+        assert_eq!(
+            repositories::get_agent_job(&fixture.pool, job.id)
+                .await
+                .expect("failed job should remain readable")
+                .failure,
+            Some(SanitizedFailure::new(AgentFailureCode::InputLimitExceeded))
+        );
+        runtime.shutdown().await;
+    }
+
+    #[test]
+    fn prepared_turn_backlog_limit_becomes_a_finite_durable_failure_category() {
+        assert_eq!(
+            prepared_turn_load_failure_code(AppError::prepared_turn_context_limit()),
+            AgentFailureCode::InputLimitExceeded
+        );
+        assert_eq!(
+            prepared_turn_load_failure_code(AppError::internal()),
+            AgentFailureCode::Internal
         );
     }
 
@@ -1784,7 +2806,12 @@ mod tests {
         let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
             fixture.session.id,
             VecDeque::from([ScriptedTurn {
-                events: vec![AgentEvent::PromptAccepted],
+                events: vec![
+                    AgentEvent::PromptAccepted,
+                    AgentEvent::TurnFailed {
+                        failure_code: AgentFailureCode::ProcessFailed,
+                    },
+                ],
                 result: Err(AgentError::ProcessFailed),
                 finish_receiver: None,
             }]),
@@ -1853,7 +2880,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             failed_job.failure,
-            Some(SanitizedFailure::new(AgentFailureCode::ProcessFailed))
+            Some(SanitizedFailure::new(AgentFailureCode::OutputInvalid))
         );
         let session = repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
             .await
@@ -1875,7 +2902,7 @@ mod tests {
         assert!(matches!(
             &transcript.events[1].payload,
             ChannelEventPayload::TurnFailed(payload)
-                if payload.failure == SanitizedFailure::new(AgentFailureCode::ProcessFailed)
+                if payload.failure == SanitizedFailure::new(AgentFailureCode::OutputInvalid)
         ));
         let durable_debug = format!("{:?}", transcript.events);
         assert!(!durable_debug.contains(private_partial_text));
@@ -1891,7 +2918,12 @@ mod tests {
         let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
             fixture.session.id,
             VecDeque::from([ScriptedTurn {
-                events: vec![AgentEvent::PromptAccepted],
+                events: vec![
+                    AgentEvent::PromptAccepted,
+                    AgentEvent::TurnFailed {
+                        failure_code: AgentFailureCode::OutputInvalid,
+                    },
+                ],
                 result: Err(AgentError::OutputInvalid),
                 finish_receiver: None,
             }]),
@@ -2038,10 +3070,11 @@ mod tests {
             let pool = crate::database::open_test_database(&database_path)
                 .await
                 .unwrap();
+            let working_directory = std::fs::canonicalize(temporary_directory.path()).unwrap();
             let channel = Channel {
                 id: ChannelId::new(),
                 name: "Runtime test".to_owned(),
-                working_directory: temporary_directory.path().to_string_lossy().into_owned(),
+                working_directory: working_directory.to_string_lossy().into_owned(),
                 created_at: Timestamp::now().unwrap(),
                 updated_at: Timestamp::now().unwrap(),
             };
@@ -2051,7 +3084,7 @@ mod tests {
                     id: channel.id,
                     name: channel.name.clone(),
                     working_directory: CanonicalWorkingDirectory::from_canonicalized_path(
-                        temporary_directory.path(),
+                        &working_directory,
                     )
                     .unwrap(),
                     created_at: channel.created_at.clone(),

@@ -45,7 +45,9 @@ The V1 agent-user command surface has exactly two operations:
   `instructions`. It removes surrounding Unicode whitespace, preserves all
   interior text, validates that each value remains nonblank, then assigns the
   UUID, UTC creation timestamp, and fixed `codex` provider in Rust. It requires
-  current Codex availability before the repository write.
+  current Codex availability before the repository write. V1 bounds display
+  names to 160 UTF-8 bytes, model identifiers to 256 bytes, and instructions
+  to 32 KiB before either persistence or prompt rendering.
 - `list_agent_users` accepts an empty request and returns persisted agent users
   in creation-time order with UUID tie-breaking. It remains available while
   Codex is unavailable because it is read-only.
@@ -61,7 +63,9 @@ The V1 channel command surface has exactly these operations:
 - `create_channel` accepts a nonblank `name` and an existing absolute
   `working_directory`. Rust verifies it is a directory, canonicalizes the
   selected path, assigns the channel UUID and timestamps, and persists the
-  canonical directory. It requires Codex availability before its write.
+  canonical directory. V1 bounds names to 160 UTF-8 bytes and incoming path
+  text to 32 KiB before filesystem work. It requires Codex availability before
+  its write.
 - `list_channels` accepts an empty request and returns each persisted channel
   with every invited agent's identity and current durable session summary. It
   remains readable while Codex is unavailable.

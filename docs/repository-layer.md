@@ -43,9 +43,11 @@ an allocation/read race between concurrent channel writers.
 Transcript reads use `seq` keysets only. `before` pages are newest-first and
 strictly precede their cursor; `after` pages are oldest-first and strictly
 follow it. They request one extra record to report a continuation and never
-use offset pagination. Repository context reads select only typed `message`
-events after a session's delivery cursor, in ascending sequence order;
-lifecycle and tool events cannot become Codex context.
+use offset pagination. The prepared-turn context read selects only typed
+`message` events after a session's delivery cursor, in ascending sequence
+order, and asks SQLite for one bounded overflow row while measuring raw UTF-8
+message bytes before text crosses into Rust. Lifecycle and tool events cannot
+become Codex context.
 
 Channel transcript reads first validate the channel, so a valid channel with no
 events is distinguishable from an unknown channel. They also load the invited

@@ -16,6 +16,7 @@ export type AgentFailureCode =
   | "provider_unavailable"
   | "session_unavailable"
   | "process_failed"
+  | "input_limit_exceeded"
   | "output_invalid"
   | "output_limit_exceeded"
   | "interrupted"
@@ -232,9 +233,61 @@ export type FrontendEvent =
   | { name: "agent-session-updated"; payload: AgentSessionUpdatedEvent }
   | { name: "agent-output"; payload: AgentOutputEvent };
 
+/** Matches Rust's 32 KiB UTF-8 bound for one transient agent-output delta. */
+export const MAX_AGENT_OUTPUT_DELTA_BYTES = 32_000;
+const MAX_DURABLE_MESSAGE_TEXT_BYTES = 32_000;
+const MAX_COMPACT_TOOL_TEXT_BYTES = 160;
+const MAX_MESSAGE_TARGETS = 32;
+const utf8Encoder = typeof TextEncoder === "undefined" ? null : new TextEncoder();
+
+/**
+ * Returns the UTF-8 payload length used by the Rust command and event limits.
+ *
+ * Tauri runs this UI in a modern WebView with `TextEncoder`. If a host ever
+ * lacks that API, the client rejects bounded dynamic payloads rather than
+ * accidentally treating UTF-16 code units as bytes.
+ */
+export function utf8ByteLength(value: string): number {
+  return utf8Encoder?.encode(value).byteLength ?? Number.POSITIVE_INFINITY;
+}
+
 const safeFallbackError: AppError = {
   code: "internal",
   message: "Swack could not complete that request. Please try again."
+};
+
+const safeAppErrorMessages: Record<AppErrorCode, readonly string[]> = {
+  validation: [
+    "The request contains invalid data.",
+    "The agent user display name is invalid.",
+    "The agent user model is invalid.",
+    "The agent user instructions are invalid.",
+    "The channel name is invalid.",
+    "The working directory is invalid.",
+    "The message text is invalid.",
+    "Too many agent targets were requested.",
+    "Agent targets must be unique.",
+    "The event page size is invalid.",
+    "The event sequence cursor is invalid."
+  ],
+  not_found: ["The requested resource was not found."],
+  conflict: ["The requested change conflicts with existing data."],
+  unavailable: ["Codex is currently unavailable."],
+  internal: [
+    "An unexpected application error occurred.",
+    "Swack could not initialize its local database. Check that application storage is available and try again."
+  ]
+};
+
+const safeFailureMessages: Record<AgentFailureCode, string> = {
+  provider_unavailable: "Codex is unavailable.",
+  session_unavailable: "The saved Codex session is unavailable.",
+  process_failed: "Codex could not complete the turn.",
+  input_limit_exceeded: "The pending agent context exceeded safety limits.",
+  output_invalid: "Codex returned invalid output.",
+  output_limit_exceeded: "Codex output exceeded safety limits.",
+  interrupted: "The turn was interrupted.",
+  internal: "The turn failed unexpectedly."
 };
 
 /** A command error that has been reduced to the backend's safe wire contract. */
@@ -262,13 +315,18 @@ function isOneOf<T extends string>(value: unknown, values: readonly T[]): value 
 }
 
 function isUuidList(value: unknown): value is Uuid[] {
-  return Array.isArray(value) && value.every(isString);
+  return Array.isArray(value) && value.length <= MAX_MESSAGE_TARGETS && value.every(isString);
+}
+
+function isBoundedUtf8String(value: unknown, maximumBytes: number): value is string {
+  return isString(value) && utf8ByteLength(value) <= maximumBytes;
 }
 
 function isSafeAppError(value: unknown): value is AppError {
   return isRecord(value)
     && isOneOf(value.code, ["validation", "not_found", "conflict", "unavailable", "internal"] as const)
-    && isString(value.message);
+    && isString(value.message)
+    && safeAppErrorMessages[value.code].includes(value.message);
 }
 
 function readSafeAppError(cause: unknown): AppError {
@@ -314,17 +372,18 @@ export const tauriClient = {
 };
 
 function isSanitizedFailure(value: unknown): value is SanitizedFailure {
-  return isRecord(value)
-    && isOneOf(value.code, [
+  if (!isRecord(value) || !isOneOf(value.code, [
       "provider_unavailable",
       "session_unavailable",
       "process_failed",
+      "input_limit_exceeded",
       "output_invalid",
       "output_limit_exceeded",
       "interrupted",
       "internal"
-    ] as const)
-    && isString(value.message);
+    ] as const)) return false;
+
+  return value.message === safeFailureMessages[value.code];
 }
 
 function isChannelEvent(value: unknown): value is ChannelEvent {
@@ -340,11 +399,15 @@ function isChannelEvent(value: unknown): value is ChannelEvent {
   const hasTurnFields = () => isString(value.agent_session_id) && isString(value.agent_job_id) && isFiniteNumber(value.trigger_event_seq);
   switch (value.type) {
     case "message":
-      return isString(value.text) && isUuidList(value.target_agent_user_ids);
+      return isBoundedUtf8String(value.text, MAX_DURABLE_MESSAGE_TEXT_BYTES) && isUuidList(value.target_agent_user_ids);
     case "tool_started":
-      return isString(value.agent_session_id) && isString(value.agent_job_id) && isString(value.tool_name) && isString(value.label);
+      return isString(value.agent_session_id) && isString(value.agent_job_id)
+        && isBoundedUtf8String(value.tool_name, MAX_COMPACT_TOOL_TEXT_BYTES)
+        && isBoundedUtf8String(value.label, MAX_COMPACT_TOOL_TEXT_BYTES);
     case "tool_finished":
-      return isString(value.agent_session_id) && isString(value.agent_job_id) && isString(value.tool_name) && isString(value.label)
+      return isString(value.agent_session_id) && isString(value.agent_job_id)
+        && isBoundedUtf8String(value.tool_name, MAX_COMPACT_TOOL_TEXT_BYTES)
+        && isBoundedUtf8String(value.label, MAX_COMPACT_TOOL_TEXT_BYTES)
         && isOneOf(value.outcome, ["completed", "failed"] as const);
     case "turn_started":
     case "turn_finished":
@@ -395,7 +458,7 @@ function decodeFrontendEvent(name: FrontendEvent["name"], payload: unknown): Fro
   if (name === "agent-session-updated" && isAgentSession(payload.session)) {
     return { name, payload: { session: payload.session } };
   }
-  if (name === "agent-output" && isString(payload.channel_id) && isString(payload.agent_session_id) && isString(payload.delta)) {
+  if (name === "agent-output" && isString(payload.channel_id) && isString(payload.agent_session_id) && isBoundedUtf8String(payload.delta, MAX_AGENT_OUTPUT_DELTA_BYTES)) {
     return { name, payload: { channel_id: payload.channel_id, agent_session_id: payload.agent_session_id, delta: payload.delta } };
   }
 

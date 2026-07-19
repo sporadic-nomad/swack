@@ -187,6 +187,20 @@ pub struct ClaimedAgentJob {
     pub session: AgentSession,
 }
 
+/// One bounded message row selected for a prepared provider turn.
+///
+/// Unlike a general transcript event, this deliberately contains no event JSON
+/// or timestamp. The context query measures UTF-8 bytes in SQLite before it
+/// returns text to Rust, so a legacy oversized row cannot become an unbounded
+/// allocation on the provider-input path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedTurnContextMessage {
+    pub sequence: u64,
+    pub author_type: EventAuthorType,
+    pub author_agent_user_id: Option<AgentUserId>,
+    pub text: String,
+}
+
 /// The records committed when a running turn accepts its prepared prompt.
 ///
 /// A delivery cursor has meaning only after the adapter has successfully
@@ -1528,32 +1542,108 @@ fn ensure_running_claim(
     Ok(())
 }
 
-/// Reads completed chat messages after a session's durable delivery cursor.
+/// Reads a bounded, ascending message-only slice for provider prompt context.
 ///
-/// Lifecycle, tool, failure, and system payloads are intentionally omitted.
-/// Persisted V1 message events are final chat messages, so this is the only
-/// repository read that can become Codex context.
-pub async fn list_completed_chat_messages_after_delivery_cursor(
+/// SQLite measures each message's UTF-8 byte length before exposing its text to
+/// Rust. The query returns at most one row beyond `maximum_messages`; that row,
+/// an over-budget cumulative byte count, or one over `maximum_message_bytes`
+/// causes a finite context-limit result without retaining the offending text.
+/// Lifecycle, tool, failure, and system events are intentionally excluded.
+pub async fn list_prepared_turn_context_messages(
     pool: &SqlitePool,
     session: &AgentSession,
-) -> AppResult<Vec<ChannelEvent>> {
+    maximum_message_bytes: usize,
+    maximum_total_bytes: usize,
+    maximum_messages: usize,
+) -> AppResult<Vec<PreparedTurnContextMessage>> {
+    let maximum_message_bytes = i64::try_from(maximum_message_bytes)
+        .map_err(|_| AppError::prepared_turn_context_limit())?;
+    let maximum_total_bytes =
+        i64::try_from(maximum_total_bytes).map_err(|_| AppError::prepared_turn_context_limit())?;
+    let maximum_messages =
+        i64::try_from(maximum_messages).map_err(|_| AppError::prepared_turn_context_limit())?;
+    let row_limit = maximum_messages
+        .checked_add(1)
+        .ok_or_else(AppError::prepared_turn_context_limit)?;
+    let oversized_text_bytes = maximum_total_bytes
+        .checked_add(1)
+        .ok_or_else(AppError::prepared_turn_context_limit)?;
+
     let rows = sqlx::query(
-        "SELECT id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at \
-         FROM channel_events \
-         WHERE channel_id = ? \
-             AND seq > ? \
-             AND json_extract(body_json, '$.type') = 'message' \
+        "WITH candidate_messages AS ( \
+             SELECT seq, author_type, author_agent_user_id, body_json, \
+                    CASE \
+                      WHEN json_type(body_json, '$.text') = 'text' \
+                      THEN MIN(length(CAST(json_extract(body_json, '$.text') AS BLOB)), ?) \
+                      ELSE ? \
+                    END AS message_text_bytes \
+             FROM channel_events \
+             WHERE channel_id = ? \
+                 AND seq > ? \
+                 AND json_extract(body_json, '$.type') = 'message' \
+             ORDER BY seq ASC \
+             LIMIT ? \
+         ), measured_messages AS ( \
+             SELECT seq, author_type, author_agent_user_id, body_json, message_text_bytes, \
+                    row_number() OVER (ORDER BY seq ASC) AS row_position, \
+                    sum(message_text_bytes) OVER (ORDER BY seq ASC ROWS UNBOUNDED PRECEDING) \
+                      AS cumulative_message_text_bytes \
+             FROM candidate_messages \
+         ) \
+         SELECT seq, author_type, author_agent_user_id, message_text_bytes, row_position, \
+                cumulative_message_text_bytes, \
+                CASE \
+                  WHEN row_position <= ? \
+                      AND message_text_bytes <= ? \
+                      AND cumulative_message_text_bytes <= ? \
+                  THEN json_extract(body_json, '$.text') \
+                  ELSE NULL \
+                END AS text \
+         FROM measured_messages \
          ORDER BY seq ASC",
     )
+    .bind(oversized_text_bytes)
+    .bind(oversized_text_bytes)
     .bind(session.channel_id.to_string())
     .bind(u64_to_i64(session.last_delivered_seq)?)
+    .bind(row_limit)
+    .bind(maximum_messages)
+    .bind(maximum_message_bytes)
+    .bind(maximum_total_bytes)
     .fetch_all(pool)
     .await
     .map_err(AppError::from)?;
 
     rows.iter()
-        .map(decode_channel_event)
-        .collect::<AppResult<Vec<_>>>()
+        .map(|row| {
+            let row_position = decode_sequence(decode_i64(row, "row_position")?)?;
+            let message_text_bytes = decode_i64(row, "message_text_bytes")?;
+            let cumulative_message_text_bytes = decode_i64(row, "cumulative_message_text_bytes")?;
+            if row_position > maximum_messages as u64
+                || message_text_bytes < 0
+                || message_text_bytes > maximum_message_bytes
+                || cumulative_message_text_bytes < 0
+                || cumulative_message_text_bytes > maximum_total_bytes
+            {
+                return Err(AppError::prepared_turn_context_limit());
+            }
+
+            let text = row
+                .try_get::<Option<String>, _>("text")
+                .map_err(AppError::from)?
+                .ok_or_else(AppError::prepared_turn_context_limit)?;
+            if text.len() != message_text_bytes as usize {
+                return Err(AppError::prepared_turn_context_limit());
+            }
+
+            Ok(PreparedTurnContextMessage {
+                sequence: decode_sequence(decode_i64(row, "seq")?)?,
+                author_type: decode_event_author_type(row, "author_type")?,
+                author_agent_user_id: decode_optional_agent_user_id(row, "author_agent_user_id")?,
+                text,
+            })
+        })
+        .collect()
 }
 
 /// Inserts a queued agent job in a caller-owned transaction.
@@ -2561,10 +2651,10 @@ mod tests {
             .expect("session should remain readable");
         assert_eq!(advanced.last_delivered_seq, message.seq);
         assert_eq!(
-            list_completed_chat_messages_after_delivery_cursor(&pool, &advanced)
+            list_prepared_turn_context_messages(&pool, &advanced, 32_000, 256 * 1024, 1_024)
                 .await
                 .expect("context messages should list"),
-            Vec::<ChannelEvent>::new(),
+            Vec::<PreparedTurnContextMessage>::new(),
             "the delivered message is not repeated after the cursor advances"
         );
     }
@@ -2925,11 +3015,17 @@ mod tests {
         assert_eq!(durable_session.provider_session_id, None);
         assert_eq!(durable_session.last_delivered_seq, 0);
         assert_eq!(
-            list_completed_chat_messages_after_delivery_cursor(&pool, &durable_session)
+            list_prepared_turn_context_messages(
+                &pool,
+                &durable_session,
+                32_000,
+                256 * 1024,
+                1_024,
+            )
                 .await
                 .expect("fresh context should load")
                 .iter()
-                .map(|event| event.seq)
+                .map(|message| message.sequence)
                 .collect::<Vec<_>>(),
             vec![history.seq, prompt.seq],
             "the new provider starts from all durable final messages"

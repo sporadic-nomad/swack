@@ -10,12 +10,13 @@ use sqlx::SqlitePool;
 use crate::{
     app_state::AppState,
     domain::{
-        AgentJobId, AgentSessionId, AppError, AppResult, ChannelEventId, ChannelEventPayload,
-        ChannelId, CreateChannelRequest, CreateChannelResponse, EventAuthorType,
-        GetAgentSessionRequest, GetAgentSessionResponse, InviteAgentToChannelRequest,
-        InviteAgentToChannelResponse, ListChannelEventsRequest, ListChannelEventsResponse,
-        ListChannelsRequest, ListChannelsResponse, MessageEventPayload, PostChannelMessageRequest,
-        PostChannelMessageResponse, RetryAgentJobRequest, RetryAgentJobResponse, Timestamp,
+        AgentJobId, AgentSessionId, AppError, AppResult, Channel, ChannelEventId,
+        ChannelEventPayload, ChannelId, CreateChannelRequest, CreateChannelResponse,
+        EventAuthorType, GetAgentSessionRequest, GetAgentSessionResponse,
+        InviteAgentToChannelRequest, InviteAgentToChannelResponse, ListChannelEventsRequest,
+        ListChannelEventsResponse, ListChannelsRequest, ListChannelsResponse, MessageEventPayload,
+        PostChannelMessageRequest, PostChannelMessageResponse, RetryAgentJobRequest,
+        RetryAgentJobResponse, Timestamp,
     },
     events::{
         AgentJobUpdatedEvent, AgentSessionUpdatedEvent, ChannelEventCreatedEvent,
@@ -65,6 +66,11 @@ impl WorkerNotifier for NoopWorkerNotifier {
 
 static NOOP_FRONTEND_EVENT_EMITTER: NoopFrontendEventEmitter = NoopFrontendEventEmitter;
 static NOOP_WORKER_NOTIFIER: NoopWorkerNotifier = NoopWorkerNotifier;
+
+/// Bounds display metadata before it is persisted and quoted in a provider prompt.
+pub(crate) const MAX_CHANNEL_NAME_LENGTH: usize = 160;
+/// Bounds an incoming path before filesystem canonicalization work begins.
+pub(crate) const MAX_WORKING_DIRECTORY_INPUT_LENGTH: usize = 32_000;
 
 /// Durable changes accumulated inside one service-owned transaction.
 ///
@@ -486,6 +492,10 @@ struct NewChannelInput {
 
 impl NewChannelInput {
     fn from_request(request: CreateChannelRequest) -> AppResult<Self> {
+        if request.working_directory.len() > MAX_WORKING_DIRECTORY_INPUT_LENGTH {
+            return Err(invalid_working_directory());
+        }
+
         Ok(Self {
             name: normalize_channel_name(request.name)?,
             working_directory: canonicalize_working_directory(PathBuf::from(
@@ -510,13 +520,45 @@ impl NewChannelInput {
 /// Trims only surrounding Unicode whitespace from the required channel name.
 fn normalize_channel_name(value: String) -> AppResult<String> {
     let value = value.trim();
-    if value.is_empty() {
+    validate_normalized_channel_name(value)?;
+
+    Ok(value.to_owned())
+}
+
+/// Revalidates durable channel data before it is quoted in a provider prompt.
+///
+/// Channel creation stores a trimmed name and a canonical, existing directory.
+/// A legacy or externally altered row must meet that full filesystem-backed
+/// contract before prompt assembly can interpolate it. The adapter retains its
+/// immediately-before-spawn check because the directory can still change after
+/// this read.
+pub(crate) fn validate_durable_channel(channel: &Channel) -> AppResult<()> {
+    validate_normalized_channel_name(&channel.name)?;
+    if channel.working_directory.len() > MAX_WORKING_DIRECTORY_INPUT_LENGTH {
+        return Err(invalid_working_directory());
+    }
+
+    let durable_path = Path::new(&channel.working_directory);
+    CanonicalWorkingDirectory::from_canonicalized_path(durable_path)?;
+    validate_existing_directory(durable_path)?;
+
+    let canonical_path = fs::canonicalize(durable_path).map_err(|_| invalid_working_directory())?;
+    validate_existing_directory(&canonical_path)?;
+    if canonical_path != durable_path {
+        return Err(invalid_working_directory());
+    }
+
+    Ok(())
+}
+
+fn validate_normalized_channel_name(value: &str) -> AppResult<()> {
+    if value.is_empty() || value.len() > MAX_CHANNEL_NAME_LENGTH || value != value.trim() {
         return Err(AppError::validation_with_message(
             "The channel name is invalid.",
         ));
     }
 
-    Ok(value.to_owned())
+    Ok(())
 }
 
 /// Validates an existing absolute directory and persists its canonical path.
@@ -685,6 +727,45 @@ mod tests {
                 "invalid channel input must not write a channel"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_channel_metadata_is_rejected_before_a_durable_write() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let service = ChannelService::new(&pool);
+
+        for (request, expected_error) in [
+            (
+                create_channel_request(&"n".repeat(MAX_CHANNEL_NAME_LENGTH + 1), &workspace),
+                "The channel name is invalid.",
+            ),
+            (
+                CreateChannelRequest {
+                    name: "Project".to_owned(),
+                    working_directory: format!(
+                        "/{}",
+                        "x".repeat(MAX_WORKING_DIRECTORY_INPUT_LENGTH)
+                    ),
+                },
+                "The working directory is invalid.",
+            ),
+        ] {
+            assert_eq!(
+                service
+                    .create_channel(&available_app_state(), request)
+                    .await
+                    .expect_err("oversized channel metadata must be rejected"),
+                AppError::validation_with_message(expected_error)
+            );
+        }
+
+        assert!(service
+            .list_channels(ListChannelsRequest {})
+            .await
+            .expect("rejected channel metadata must not create a channel")
+            .channels
+            .is_empty());
     }
 
     #[tokio::test]

@@ -56,7 +56,21 @@ or configuration errors as a rebuild signal.
 The adapter's typed event channel reserves normalized records for provider
 session establishment, text deltas, and tool lifecycle status. The runtime
 will decide which records are transient and which compact records become
-durable state; raw provider stdout and stderr do not cross this boundary.
+durable state; raw provider stdout and stderr do not cross this boundary. The
+handoff is a fixed-capacity channel. It validates every normalized string,
+limits each text delta to 32 KiB, and applies finite per-turn record, text,
+and tool-lifecycle budgets. The adapter must emit `PromptAccepted` before any
+normalized provider data or terminal marker, then terminate the stream with
+exactly one matching completion or failure marker. The runtime rejects a
+duplicate, out-of-order, or conflicting terminal sequence as sanitized
+`output_invalid`, reaps the supervised child, and does not persist a final
+message. Reaching a size or count boundary instead fails the turn with the
+sanitized `output_limit_exceeded` category. A pre-ack boundary failure creates
+no partial transcript row or frontend output event. The terminal marker must
+be followed promptly by its matching adapter completion; a closed stream or a
+hanging terminal attempt is cancelled and reaped. A newly established provider
+session is persisted only if that event and the result report exactly the same
+validated ID, so either one alone cannot alter durable session state.
 
 Before it takes the process pipes, the adapter registers the spawned child
 with the current runtime worker through a narrow, generation-bound supervisor

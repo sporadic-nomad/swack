@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
 };
 
 use tokio::{
@@ -39,7 +39,27 @@ const MAX_MODEL_LENGTH: usize = 256;
 const MAX_PROVIDER_SESSION_ID_LENGTH: usize = 512;
 const MAX_STDOUT_LINE_BYTES: usize = 64 * 1024;
 const MAX_STDOUT_TOTAL_BYTES: usize = 1024 * 1024;
-const MAX_TEXT_DELTA_BYTES: usize = 32 * 1024;
+/// The largest UTF-8 payload allowed in one provider-neutral live delta.
+///
+/// This mirrors the durable message size because an adapter implementation is
+/// not trusted to have passed through the JSONL normalizer first.
+pub(crate) const MAX_AGENT_TEXT_DELTA_BYTES: usize = 32 * 1024;
+/// The fixed number of normalized records that may wait for the runtime.
+pub(crate) const MAX_AGENT_EVENT_QUEUE_CAPACITY: usize = 128;
+/// The maximum normalized records an adapter may report for one attempt.
+pub(crate) const MAX_AGENT_EVENTS_PER_TURN: usize = 2_048;
+/// The maximum text records and aggregate text bytes for one attempt.
+pub(crate) const MAX_AGENT_TEXT_DELTAS_PER_TURN: usize = 512;
+pub(crate) const MAX_AGENT_TEXT_DELTA_BYTES_PER_TURN: usize = 256 * 1024;
+/// Tool records are compact transcript events, so their count is bounded too.
+pub(crate) const MAX_AGENT_TOOL_LIFECYCLE_EVENTS_PER_TURN: usize = 512;
+/// Before stdin acknowledgement, output must stay in a much smaller temporary
+/// buffer. These limits protect startup from a misbehaving adapter.
+pub(crate) const MAX_PRE_ACK_AGENT_EVENTS: usize = 64;
+pub(crate) const MAX_PRE_ACK_TEXT_DELTAS: usize = 16;
+pub(crate) const MAX_PRE_ACK_TEXT_DELTA_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_PRE_ACK_TOOL_LIFECYCLE_EVENTS: usize = 32;
+pub(crate) const MAX_COMPACT_TOOL_EVENT_TEXT_BYTES: usize = 160;
 const STDERR_READ_BUFFER_BYTES: usize = 4096;
 const SESSION_UNAVAILABLE_TOKEN_GAP: u8 = 6;
 
@@ -84,22 +104,248 @@ pub enum AgentEvent {
 /// is an internal runtime failure, never a provider diagnostic.
 #[derive(Clone, Debug)]
 pub struct AgentEventSink {
-    sender: mpsc::UnboundedSender<AgentEvent>,
+    sender: mpsc::Sender<AgentEvent>,
+    state: Arc<AgentEventSinkState>,
+}
+
+#[derive(Debug)]
+struct AgentEventSinkState {
+    budget: StdMutex<AgentEventBudget>,
+    failure: StdMutex<Option<AgentError>>,
+    failure_notifier: tokio::sync::Notify,
+}
+
+#[derive(Debug, Default)]
+struct AgentEventBudget {
+    prompt_accepted_emitted: bool,
+    event_count: usize,
+    text_delta_count: usize,
+    text_delta_bytes: usize,
+    tool_lifecycle_count: usize,
+    pre_ack_event_count: usize,
+    pre_ack_text_delta_count: usize,
+    pre_ack_text_delta_bytes: usize,
+    pre_ack_tool_lifecycle_count: usize,
+}
+
+/// Observes a sink failure without retaining a sender or keeping its channel
+/// open. The runtime uses this to cancel a nonconforming adapter that ignores
+/// a rejected `emit` call.
+#[derive(Clone, Debug)]
+pub struct AgentEventSinkMonitor {
+    state: Arc<AgentEventSinkState>,
 }
 
 impl AgentEventSink {
     /// Creates an in-memory typed adapter-event channel for one running turn.
-    pub fn channel() -> (Self, mpsc::UnboundedReceiver<AgentEvent>) {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        (Self { sender }, receiver)
+    pub fn channel() -> (Self, mpsc::Receiver<AgentEvent>) {
+        let (sender, receiver) = mpsc::channel(MAX_AGENT_EVENT_QUEUE_CAPACITY);
+        let state = Arc::new(AgentEventSinkState {
+            budget: StdMutex::new(AgentEventBudget::default()),
+            failure: StdMutex::new(None),
+            failure_notifier: tokio::sync::Notify::new(),
+        });
+        (Self { sender, state }, receiver)
     }
 
     /// Delivers one normalized event to the owning runtime.
     pub fn emit(&self, event: AgentEvent) -> Result<(), AgentError> {
-        self.sender
-            .send(event)
-            .map_err(|_| AgentError::EventSinkClosed)
+        if let Some(failure) = self.monitor().failure_code() {
+            return Err(failure);
+        }
+
+        let mut budget = self
+            .state
+            .budget
+            .lock()
+            .expect("agent event budget lock must not be poisoned");
+        if let Err(error) = validate_and_reserve_agent_event(&mut budget, &event) {
+            drop(budget);
+            self.record_failure(error);
+            return Err(error);
+        }
+        match self.sender.try_send(event) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                drop(budget);
+                self.record_failure(AgentError::OutputLimitExceeded);
+                Err(AgentError::OutputLimitExceeded)
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(AgentError::EventSinkClosed),
+        }
     }
+
+    /// Returns a sender-free handle for supervising a failed event boundary.
+    pub fn monitor(&self) -> AgentEventSinkMonitor {
+        AgentEventSinkMonitor {
+            state: self.state.clone(),
+        }
+    }
+
+    fn record_failure(&self, error: AgentError) {
+        let mut failure = self
+            .state
+            .failure
+            .lock()
+            .expect("agent event failure lock must not be poisoned");
+        if failure.is_none() {
+            *failure = Some(error);
+            self.state.failure_notifier.notify_waiters();
+        }
+    }
+}
+
+impl AgentEventSinkMonitor {
+    /// Returns the first finite boundary failure, if one has occurred.
+    pub fn failure_code(&self) -> Option<AgentError> {
+        *self
+            .state
+            .failure
+            .lock()
+            .expect("agent event failure lock must not be poisoned")
+    }
+
+    /// Resolves when the event boundary rejects malformed or excessive data.
+    pub async fn wait_for_failure(&self) -> AgentError {
+        loop {
+            let notified = self.state.failure_notifier.notified();
+            if let Some(failure) = self.failure_code() {
+                return failure;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Validates a provider-neutral event before the runtime stores or emits it.
+///
+/// The receiver repeats this check defensively, so a future adapter boundary
+/// change cannot turn a malformed in-memory event into transcript state.
+pub(crate) fn validate_agent_event(event: &AgentEvent) -> Result<(), AgentError> {
+    match event {
+        AgentEvent::SessionEstablished {
+            provider_session_id,
+        } => validate_event_provider_session_id(provider_session_id),
+        AgentEvent::TextDelta { text } => (text.len() <= MAX_AGENT_TEXT_DELTA_BYTES)
+            .then_some(())
+            .ok_or(AgentError::OutputLimitExceeded),
+        AgentEvent::ToolStarted { tool_name, label }
+        | AgentEvent::ToolFinished {
+            tool_name, label, ..
+        } => {
+            validate_compact_tool_event_text(tool_name)?;
+            validate_compact_tool_event_text(label)
+        }
+        AgentEvent::PromptAccepted | AgentEvent::TurnCompleted | AgentEvent::TurnFailed { .. } => {
+            Ok(())
+        }
+    }
+}
+
+fn validate_event_provider_session_id(value: &str) -> Result<(), AgentError> {
+    if value.len() > MAX_PROVIDER_SESSION_ID_LENGTH {
+        return Err(AgentError::OutputLimitExceeded);
+    }
+    if value.is_empty()
+        || value != value.trim()
+        || value.starts_with('-')
+        || value.chars().any(char::is_control)
+    {
+        return Err(AgentError::OutputInvalid);
+    }
+    Ok(())
+}
+
+fn validate_compact_tool_event_text(value: &str) -> Result<(), AgentError> {
+    if value.len() > MAX_COMPACT_TOOL_EVENT_TEXT_BYTES {
+        return Err(AgentError::OutputLimitExceeded);
+    }
+    if value.trim().is_empty() || value.chars().any(char::is_control) {
+        return Err(AgentError::OutputInvalid);
+    }
+    Ok(())
+}
+
+fn validate_and_reserve_agent_event(
+    budget: &mut AgentEventBudget,
+    event: &AgentEvent,
+) -> Result<(), AgentError> {
+    validate_agent_event(event)?;
+    if budget.event_count >= MAX_AGENT_EVENTS_PER_TURN {
+        return Err(AgentError::OutputLimitExceeded);
+    }
+    budget.event_count += 1;
+
+    let before_prompt_accepted = !budget.prompt_accepted_emitted;
+    if before_prompt_accepted && !matches!(event, AgentEvent::PromptAccepted) {
+        if budget.pre_ack_event_count >= MAX_PRE_ACK_AGENT_EVENTS {
+            return Err(AgentError::OutputLimitExceeded);
+        }
+        budget.pre_ack_event_count += 1;
+    }
+
+    match event {
+        AgentEvent::PromptAccepted => {
+            budget.prompt_accepted_emitted = true;
+        }
+        AgentEvent::TextDelta { text } => {
+            reserve_count_and_bytes(
+                &mut budget.text_delta_count,
+                &mut budget.text_delta_bytes,
+                text.len(),
+                MAX_AGENT_TEXT_DELTAS_PER_TURN,
+                MAX_AGENT_TEXT_DELTA_BYTES_PER_TURN,
+            )?;
+            if before_prompt_accepted {
+                reserve_count_and_bytes(
+                    &mut budget.pre_ack_text_delta_count,
+                    &mut budget.pre_ack_text_delta_bytes,
+                    text.len(),
+                    MAX_PRE_ACK_TEXT_DELTAS,
+                    MAX_PRE_ACK_TEXT_DELTA_BYTES,
+                )?;
+            }
+        }
+        AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. } => {
+            reserve_count(
+                &mut budget.tool_lifecycle_count,
+                MAX_AGENT_TOOL_LIFECYCLE_EVENTS_PER_TURN,
+            )?;
+            if before_prompt_accepted {
+                reserve_count(
+                    &mut budget.pre_ack_tool_lifecycle_count,
+                    MAX_PRE_ACK_TOOL_LIFECYCLE_EVENTS,
+                )?;
+            }
+        }
+        AgentEvent::SessionEstablished { .. }
+        | AgentEvent::TurnCompleted
+        | AgentEvent::TurnFailed { .. } => {}
+    }
+    Ok(())
+}
+
+fn reserve_count(count: &mut usize, maximum: usize) -> Result<(), AgentError> {
+    if *count >= maximum {
+        return Err(AgentError::OutputLimitExceeded);
+    }
+    *count += 1;
+    Ok(())
+}
+
+fn reserve_count_and_bytes(
+    count: &mut usize,
+    bytes: &mut usize,
+    additional_bytes: usize,
+    maximum_count: usize,
+    maximum_bytes: usize,
+) -> Result<(), AgentError> {
+    if *count >= maximum_count || additional_bytes > maximum_bytes.saturating_sub(*bytes) {
+        return Err(AgentError::OutputLimitExceeded);
+    }
+    *count += 1;
+    *bytes += additional_bytes;
+    Ok(())
 }
 
 /// A live provider process that can be stopped by the runtime which owns its turn.
@@ -669,7 +915,7 @@ fn normalize_item_event(
 
     if matches!(event_kind, ItemEventKind::Completed) && item_type == "agent_message" {
         let text = required_object_string(item, "text")?;
-        if text.len() > MAX_TEXT_DELTA_BYTES {
+        if text.len() > MAX_AGENT_TEXT_DELTA_BYTES {
             return Err(AgentError::OutputLimitExceeded);
         }
         let text = text.to_owned();

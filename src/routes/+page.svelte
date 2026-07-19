@@ -2,8 +2,10 @@
   import { onMount } from "svelte";
   import {
     listenToFrontendEvents,
+    MAX_AGENT_OUTPUT_DELTA_BYTES,
     tauriClient,
     toSafeAppError,
+    utf8ByteLength,
     type AgentSession,
     type AgentJob,
     type AgentJobStatus,
@@ -526,9 +528,11 @@
 
     if (event.name === "agent-output") {
       if (event.payload.channel_id !== selectedChannelId || !isKnownSelectedChannelSession(event.payload.agent_session_id)) return;
+      const currentOutput = agentOutput[event.payload.agent_session_id] ?? "";
+      if (utf8ByteLength(currentOutput) + utf8ByteLength(event.payload.delta) > MAX_AGENT_OUTPUT_DELTA_BYTES) return;
       agentOutput = {
         ...agentOutput,
-        [event.payload.agent_session_id]: `${agentOutput[event.payload.agent_session_id] ?? ""}${event.payload.delta}`
+        [event.payload.agent_session_id]: `${currentOutput}${event.payload.delta}`
       };
       return;
     }

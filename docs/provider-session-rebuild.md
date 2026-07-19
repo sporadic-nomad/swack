@@ -16,7 +16,10 @@ complete conversation record.
 ## Missing provider sessions
 
 Only the adapter's finite `SessionUnavailable` result from a resumed attempt,
-before a successful completion, permits recovery. While that same durable job
+before a successful completion, permits recovery. Once the prompt was
+acknowledged, that result must have exactly one matching `TurnFailed` marker
+and no conflicting or post-terminal adapter record; an invalid stream is an
+ordinary `output_invalid` failure, never a rebuild. While that same durable job
 and session are still `running`, one immediate SQLite transaction:
 
 1. appends a system `session_rebuilt` event containing the session, job, and

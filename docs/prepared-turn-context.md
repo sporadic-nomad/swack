@@ -28,6 +28,26 @@ loading the replacement turn. The ordinary message-only query then produces
 the complete canonical transcript for the fresh provider conversation; it
 still excludes the rebuild audit and every tool, failure, and system event.
 
+Before rendering, V1 asks SQLite for at most 1,025 ascending completed-message
+rows: 1,024 candidates plus one overflow row. SQLite measures each JSON text
+field as UTF-8 bytes before returning it to Rust and returns text only when the
+row is within the 32 KiB per-message and 256 KiB aggregate source budgets.
+This leaves room for escaped prompt markup while ensuring an undelivered
+backlog or legacy oversized row cannot allocate an unbounded stdin prompt. If
+the byte or row budget is exceeded, no Codex process is started; the runtime
+records the finite `input_limit_exceeded` turn failure instead of exposing the
+transcript data.
+
+The durable channel and agent profile are also revalidated against their
+creation rules immediately before prompt rendering. The channel directory must
+still exist, be a directory, and exactly equal its filesystem-canonical path;
+a legacy or externally altered value that is oversized, untrimmed,
+noncanonical, non-absolute, unavailable, or otherwise invalid is refused with
+the same finite `input_limit_exceeded` failure rather than being interpolated
+into a prompt. The adapter repeats this filesystem-backed canonical-directory
+check immediately before process creation because the directory may change
+after context loading.
+
 # Prompt boundary
 
 The renderer emits one prompt for an adapter's stdin path in this order:

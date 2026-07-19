@@ -12,6 +12,11 @@ use crate::{
     repositories,
 };
 
+/// Bound immutable fields before they reach SQLite or a rendered provider prompt.
+pub(crate) const MAX_AGENT_USER_DISPLAY_NAME_LENGTH: usize = 160;
+pub(crate) const MAX_AGENT_USER_MODEL_LENGTH: usize = 256;
+pub(crate) const MAX_AGENT_USER_INSTRUCTIONS_LENGTH: usize = 32_000;
+
 /// Application service for reusable, immutable V1 Codex agent users.
 ///
 /// The service owns request validation, server-assigned values, and the
@@ -66,11 +71,17 @@ impl NewAgentUser {
         Ok(Self {
             display_name: normalize_required_text(
                 request.display_name,
+                MAX_AGENT_USER_DISPLAY_NAME_LENGTH,
                 "The agent user display name is invalid.",
             )?,
-            model: normalize_required_text(request.model, "The agent user model is invalid.")?,
+            model: normalize_required_text(
+                request.model,
+                MAX_AGENT_USER_MODEL_LENGTH,
+                "The agent user model is invalid.",
+            )?,
             instructions: normalize_required_text(
                 request.instructions,
+                MAX_AGENT_USER_INSTRUCTIONS_LENGTH,
                 "The agent user instructions are invalid.",
             )?,
         })
@@ -81,7 +92,7 @@ impl NewAgentUser {
             id: AgentUserId::new(),
             display_name: self.display_name,
             provider: Provider::Codex,
-            model: self.model,
+            model: validate_model_identifier(&self.model)?,
             instructions: self.instructions,
             created_at: Timestamp::now()?,
         })
@@ -93,13 +104,66 @@ impl NewAgentUser {
 /// This recognizes values made entirely of whitespace while preserving every
 /// interior character, including intentional indentation and blank lines in
 /// agent instructions.
-fn normalize_required_text(value: String, error_message: &'static str) -> AppResult<String> {
+fn normalize_required_text(
+    value: String,
+    maximum_length: usize,
+    error_message: &'static str,
+) -> AppResult<String> {
     let value = value.trim();
-    if value.is_empty() {
-        return Err(AppError::validation_with_message(error_message));
+    validate_normalized_required_text(value, maximum_length, error_message)?;
+
+    Ok(value.to_owned())
+}
+
+/// Revalidates a durable profile before it can be quoted in a provider prompt.
+///
+/// Profile creation trims each field before it is stored. Requiring the same
+/// normalized representation here makes legacy or manually altered durable
+/// rows fail safely instead of reaching prompt rendering.
+pub(crate) fn validate_durable_agent_user(agent_user: &AgentUser) -> AppResult<()> {
+    validate_normalized_required_text(
+        &agent_user.display_name,
+        MAX_AGENT_USER_DISPLAY_NAME_LENGTH,
+        "The agent user display name is invalid.",
+    )?;
+    validate_model_identifier(&agent_user.model)?;
+    validate_normalized_required_text(
+        &agent_user.instructions,
+        MAX_AGENT_USER_INSTRUCTIONS_LENGTH,
+        "The agent user instructions are invalid.",
+    )
+}
+
+/// Applies the same model-token safety contract as the adapter command builder.
+///
+/// A model is quoted in the prepared prompt and later becomes a fixed-position
+/// Codex argument. Rejecting option-like and control-containing durable values
+/// before prompt rendering keeps both boundaries aligned.
+fn validate_model_identifier(value: &str) -> AppResult<String> {
+    validate_normalized_required_text(
+        value,
+        MAX_AGENT_USER_MODEL_LENGTH,
+        "The agent user model is invalid.",
+    )?;
+    if value.starts_with('-') || value.chars().any(char::is_control) {
+        return Err(AppError::validation_with_message(
+            "The agent user model is invalid.",
+        ));
     }
 
     Ok(value.to_owned())
+}
+
+fn validate_normalized_required_text(
+    value: &str,
+    maximum_length: usize,
+    error_message: &'static str,
+) -> AppResult<()> {
+    if value.is_empty() || value.len() > maximum_length || value != value.trim() {
+        return Err(AppError::validation_with_message(error_message));
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -120,6 +184,8 @@ mod tests {
         for request in [
             valid_request("   ", "gpt-5-codex", "Review the changes."),
             valid_request("Review agent", "\u{2003}\n\t", "Review the changes."),
+            valid_request("Review agent", "--unsafe-model", "Review the changes."),
+            valid_request("Review agent", "gpt-5\n-codex", "Review the changes."),
             valid_request("Review agent", "gpt-5-codex", " \n\u{2003}\t "),
         ] {
             let error = service
@@ -135,6 +201,53 @@ mod tests {
                 "invalid input must not insert an agent user"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_agent_user_fields_are_rejected_before_writing_or_prompt_rendering() {
+        let (_temporary_directory, pool) = open_test_database().await;
+        let service = AgentUserService::new(&pool);
+        let available_state = available_app_state();
+
+        for (request, expected_error) in [
+            (
+                valid_request(
+                    &"n".repeat(MAX_AGENT_USER_DISPLAY_NAME_LENGTH + 1),
+                    "gpt-5-codex",
+                    "Review the changes.",
+                ),
+                "The agent user display name is invalid.",
+            ),
+            (
+                valid_request(
+                    "Review agent",
+                    &"m".repeat(MAX_AGENT_USER_MODEL_LENGTH + 1),
+                    "Review the changes.",
+                ),
+                "The agent user model is invalid.",
+            ),
+            (
+                valid_request(
+                    "Review agent",
+                    "gpt-5-codex",
+                    &"i".repeat(MAX_AGENT_USER_INSTRUCTIONS_LENGTH + 1),
+                ),
+                "The agent user instructions are invalid.",
+            ),
+        ] {
+            assert_eq!(
+                service
+                    .create_agent_user(&available_state, request)
+                    .await
+                    .expect_err("oversized profile data must not be persisted"),
+                AppError::validation_with_message(expected_error)
+            );
+        }
+
+        assert!(repositories::list_agent_users(&pool)
+            .await
+            .expect("the rejected profiles must not be stored")
+            .is_empty());
     }
 
     #[tokio::test]

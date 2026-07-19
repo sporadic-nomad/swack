@@ -23,12 +23,37 @@ The acknowledgement is intentionally not provider output and is not a channel
 event. It makes durable context delivery restart-safe without claiming that a
 provider response has succeeded.
 
+## Adapter protocol
+
+For an adapter attempt that reaches the event stream, the runtime enforces a
+small state machine: `PromptAccepted` must be first, normalized provider data
+may follow it, and exactly one `TurnCompleted` or `TurnFailed` marker ends the
+stream. No acknowledgement may repeat and no event may follow a terminal
+marker. A successful `TurnResult` is accepted only with `TurnCompleted`; an
+acknowledged adapter error is accepted only with one matching finite
+`TurnFailed` category. A provider session ID is durable only when the
+normalized `SessionEstablished` event and the successful `TurnResult` both
+contain the same value; an event-only, result-only, or mismatched ID is an
+`output_invalid` turn and is never saved.
+
+After a terminal marker, the adapter has a short bounded interval to return
+its matching result. A stream that closes first or a terminal adapter that
+continues to hang is cancelled, has its supervised child reaped, and records
+one finite `output_invalid` outcome. The built-in Codex adapter emits its
+terminal success marker only after its child and readers have already exited.
+
+An adapter that cannot spawn or write its prompt may return its finite error
+without opening an event stream. This pre-ack failure leaves the delivery
+cursor unchanged. Every malformed or conflicting event stream is instead an
+`output_invalid` failure: the runtime cancels and reaps its supervised child,
+does not write a final message, and never enters provider-session rebuild.
+
 ## Live and durable output
 
 `TextDelta` values are forwarded only through the transient `agent-output`
-event after prompt acknowledgement. They are never written to SQLite; startup
-text from a prompt that is never acknowledged is discarded, and a failed turn
-has no durable partial text.
+event after prompt acknowledgement. They are never written to SQLite; a
+provider-derived record before acknowledgement is a protocol failure, and a
+failed turn has no durable partial text.
 
 Normalized tool lifecycle records contain only static tool names, labels, and
 finite outcomes. While the job and session are still running, each one commits
@@ -51,6 +76,12 @@ A process, parse, provider, or runtime failure instead commits one system
 session `failed`. Later jobs remain durable `queued` rows but cannot be claimed
 until an explicit retry requeues the failed or interrupted oldest job. This
 preserves per-session FIFO order.
+
+The finite `input_limit_exceeded` category records a pre-process refusal when
+the newly delivered message backlog cannot fit Swack's bounded prompt-context
+budget, or when a legacy durable value fails pre-render validation (including a
+missing, non-directory, or noncanonical channel working directory). It contains
+no transcript excerpt or provider diagnostic.
 
 A missing saved provider session is not a terminal job failure. While an
 authorized job is still running, Swack records `session_rebuilt`, clears only

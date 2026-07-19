@@ -44,7 +44,12 @@ is shown only as a temporary live delta when both its channel and session match
 the selected channel's known invited session. It is cleared on reconnect or a
 channel switch, and terminal events remove only the output for their own
 session; ordinary canonical reloads preserve concurrent sessions' live output.
-It is never merged into a persisted message.
+It is never merged into a persisted message. The client measures UTF-8 bytes,
+accepts at most 32 KiB per delta, and caps each session's accumulated visible
+live output at the same 32 KiB byte limit. If its WebView cannot provide the
+standard `TextEncoder` byte encoder, it rejects dynamic output rather than
+falling back to UTF-16 code-unit counting. Malformed or repeated notifications
+therefore cannot grow UI state without bound.
 
 # Dispatch and availability
 
@@ -59,7 +64,9 @@ When Codex is unavailable, history and member browsing remain enabled. The
 composer and target controls are disabled, and the page exposes a recheck
 control that calls only `recheck_codex_availability`. Safe backend command
 errors are rendered without exposing raw Tauri, SQLite, filesystem, or process
-diagnostics.
+diagnostics. The client accepts command errors and persisted failure messages
+only when their finite code and application-owned fixed message match; any
+other error envelope falls back to generic safe copy.
 
 # V1 workspace and turn controls
 

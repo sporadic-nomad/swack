@@ -41,7 +41,7 @@ implementation contract remains [BACKEND_IMPLEMENTATION_PLAN.md](./BACKEND_IMPLE
 | [021](./backend-implementation-tasks/021.md) | complete | Codex | Commit `4bc044b`; full Rust and frontend validation passed. |
 | [022](./backend-implementation-tasks/022.md) | complete | Codex | Commit `9353fd5`; full Rust, frontend, desktop, and browser validation passed. |
 | [023](./backend-implementation-tasks/023.md) | complete | Codex | Commit `e401b7a`; full Rust, frontend, desktop, and browser validation passed. |
-| [024](./backend-implementation-tasks/024.md) | not_started | — | — |
+| [024](./backend-implementation-tasks/024.md) | in_progress | Codex | Static audit hardened bounded command/profile/channel inputs, prepared-turn backlog, transient output, and frontend-safe error/failure decoding. Automated evidence (2026-07-19): `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo test --manifest-path src-tauri/Cargo.toml` (96 unit + 12 database integration tests), `cargo check --manifest-path src-tauri/Cargo.toml`, `npm run check`, `npm run build`, and `npm run tauri build` passed. Manual desktop scenarios remain for parent recording: unavailable/recheck, concurrent targeted agents, FIFO later turn, restart during turn, and saved-session rebuild. |
 
 ## Update procedure
 
