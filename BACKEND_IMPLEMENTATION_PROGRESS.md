@@ -19,7 +19,7 @@ implementation contract remains [BACKEND_IMPLEMENTATION_PLAN.md](./BACKEND_IMPLE
 | Task | Status | Owner | Completion evidence / notes |
 | --- | --- | --- | --- |
 | [001](./backend-implementation-tasks/001.md) | complete | Codex | Commit `381583d`; `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` and `cargo check --manifest-path src-tauri/Cargo.toml` passed. |
-| [002](./backend-implementation-tasks/002.md) | in_progress | Codex | Domain DTOs, status enums, and safe error boundary are being implemented. |
+| [002](./backend-implementation-tasks/002.md) | complete | Codex | Commit `2a48926`; `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo test --manifest-path src-tauri/Cargo.toml`, and `cargo check --manifest-path src-tauri/Cargo.toml` passed. |
 | [003](./backend-implementation-tasks/003.md) | not_started | — | — |
 | [004](./backend-implementation-tasks/004.md) | not_started | — | — |
 | [005](./backend-implementation-tasks/005.md) | not_started | — | — |
