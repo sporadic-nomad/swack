@@ -32,7 +32,14 @@ pub fn run() {
             let database =
                 tauri::async_runtime::block_on(database::open_app_database(app.handle()))
                     .expect("failed to initialize Swack's local database");
+            let app_state = tauri::async_runtime::block_on(app_state::AppState::initialize());
+            let runtime_manager = runtime::RuntimeManager::new();
+            let codex_adapter = codex_adapter::CodexAdapter::new();
+
             app.manage(database);
+            app.manage(app_state);
+            app.manage(runtime_manager);
+            app.manage(codex_adapter);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![greet])
