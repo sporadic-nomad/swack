@@ -56,7 +56,8 @@
   let knownJobs = $state<Record<string, JobDisplay>>({});
   let retryingJobIds = $state<string[]>([]);
   let showMembers = $state(true);
-  let showWorkspaceSetup = $state(true);
+  let showWorkspaceSetup = $state(false);
+  let workspaceSetupDialog = $state<HTMLDialogElement | null>(null);
   let isLoadingWorkspace = $state(true);
   let isLoadingTranscript = $state(false);
   let isLoadingEarlierTranscript = $state(false);
@@ -508,6 +509,10 @@
     inviteError = null;
   }
 
+  function closeWorkspaceSetup() {
+    showWorkspaceSetup = false;
+  }
+
   function handleKeydown(event: KeyboardEvent) {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
@@ -587,6 +592,14 @@
       if (reconcileTimer) clearTimeout(reconcileTimer);
       unlisten?.();
     };
+  });
+
+  $effect(() => {
+    const dialog = workspaceSetupDialog;
+    if (!dialog) return;
+
+    if (showWorkspaceSetup && !dialog.open) dialog.showModal();
+    else if (!showWorkspaceSetup && dialog.open) dialog.close();
   });
 </script>
 
@@ -684,10 +697,10 @@
       <div class="header-actions">
         <button
           class="setup-control"
-          onclick={() => showWorkspaceSetup = !showWorkspaceSetup}
-          aria-expanded={showWorkspaceSetup}
+          onclick={() => showWorkspaceSetup = true}
+          aria-haspopup="dialog"
           aria-controls="workspace-setup"
-        >{showWorkspaceSetup ? "Hide setup" : "Set up"}</button>
+        >Set up</button>
         {#if availability?.state === "unavailable"}
           <button class="availability-control" onclick={() => void recheckAvailability()} disabled={isRechecking}>
             {isRechecking ? "Checking…" : "Codex unavailable · Recheck"}
@@ -720,73 +733,6 @@
           <strong>Codex is unavailable.</strong> Durable channels and history remain available, but sending and dispatch are disabled until a recheck succeeds.
           <button onclick={() => void recheckAvailability()} disabled={isRechecking}>{isRechecking ? "Checking…" : "Recheck Codex"}</button>
         </div>
-      {/if}
-      {#if showWorkspaceSetup}
-        <section class="workspace-setup" id="workspace-setup" aria-labelledby="workspace-setup-title">
-          <div class="setup-heading">
-            <div>
-              <h2 id="workspace-setup-title">Set up your workspace</h2>
-              <p>Create reusable Codex agents, then create a durable channel and invite them.</p>
-            </div>
-            {#if !codexAvailable}<span class="setup-read-only">Read-only until Codex is available</span>{/if}
-          </div>
-          <div class="setup-grid">
-            <form class="setup-form" onsubmit={(event) => { event.preventDefault(); void createAgentUser(); }}>
-              <h3>Create immutable agent user</h3>
-              <p class="form-copy">Agent users cannot be edited or deleted in V1. Create a new agent to change its profile.</p>
-              <label for="agent-display-name">Display name</label>
-              <input id="agent-display-name" bind:value={agentDisplayName} oninput={clearCreateAgentError} disabled={!codexAvailable || isCreatingAgent} autocomplete="off" required />
-              <label for="agent-model">Model</label>
-              <input id="agent-model" bind:value={agentModel} oninput={clearCreateAgentError} disabled={!codexAvailable || isCreatingAgent} autocomplete="off" required />
-              <label for="agent-instructions">Instructions</label>
-              <textarea id="agent-instructions" class="form-textarea" bind:value={agentInstructions} oninput={clearCreateAgentError} disabled={!codexAvailable || isCreatingAgent} required></textarea>
-              {#if createAgentError}<p class="form-error" role="alert">{createAgentError.message}</p>{/if}
-              <button class="form-submit" type="submit" disabled={!codexAvailable || isCreatingAgent}>
-                {isCreatingAgent ? "Creating agent…" : "Create agent"}
-              </button>
-            </form>
-
-            <form class="setup-form" onsubmit={(event) => { event.preventDefault(); void createChannel(); }}>
-              <h3>Create channel</h3>
-              <label for="channel-name">Channel name</label>
-              <input id="channel-name" bind:value={channelName} oninput={clearCreateChannelError} disabled={!codexAvailable || isCreatingChannel} autocomplete="off" required />
-              <label for="channel-working-directory">Working directory</label>
-              <input
-                id="channel-working-directory"
-                bind:value={channelWorkingDirectory}
-                oninput={clearCreateChannelError}
-                disabled={!codexAvailable || isCreatingChannel}
-                placeholder="/absolute/path/to/project"
-                autocomplete="off"
-                aria-describedby="working-directory-note"
-                required
-              />
-              <p class="form-copy" id="working-directory-note">Enter an existing absolute directory. It is Codex's working context, not a sandbox or security boundary.</p>
-              {#if createChannelError}<p class="form-error" role="alert">{createChannelError.message}</p>{/if}
-              <button class="form-submit" type="submit" disabled={!codexAvailable || isCreatingChannel}>
-                {isCreatingChannel ? "Creating channel…" : "Create channel"}
-              </button>
-            </form>
-
-            {#if selectedChannel}
-              <form class="setup-form invite-form" onsubmit={(event) => { event.preventDefault(); void inviteAgentToSelectedChannel(); }}>
-                <h3>Invite agent to #{selectedChannel.channel.name}</h3>
-                <label for="channel-invitee">Existing agent user</label>
-                <select id="channel-invitee" bind:value={inviteAgentUserId} onchange={clearInviteError} disabled={!codexAvailable || isInvitingAgent || availableInvitees.length === 0}>
-                  <option value="">{availableInvitees.length === 0 ? "No agents available to invite" : "Choose an agent"}</option>
-                  {#each availableInvitees as agentUser (agentUser.id)}
-                    <option value={agentUser.id}>{agentUser.display_name} · {agentUser.model}</option>
-                  {/each}
-                </select>
-                <p class="form-copy">Inviting creates this agent's durable channel session. It does not start a turn.</p>
-                {#if inviteError}<p class="form-error" role="alert">{inviteError.message}</p>{/if}
-                <button class="form-submit" type="submit" disabled={!codexAvailable || isInvitingAgent || !inviteAgentUserId}>
-                  {isInvitingAgent ? "Inviting agent…" : "Invite agent"}
-                </button>
-              </form>
-            {/if}
-          </div>
-        </section>
       {/if}
       <div class="welcome-block">
         <div class="channel-symbol">#</div>
@@ -928,6 +874,81 @@
   {/if}
 </main>
 
+<dialog
+  id="workspace-setup"
+  class="workspace-setup-dialog"
+  bind:this={workspaceSetupDialog}
+  aria-labelledby="workspace-setup-title"
+  onclose={closeWorkspaceSetup}
+>
+  <div class="setup-heading">
+    <div>
+      <h2 id="workspace-setup-title">Set up your workspace</h2>
+      <p>Create reusable Codex agents, then create a durable channel and invite them.</p>
+    </div>
+    <div class="setup-heading-actions">
+      {#if !codexAvailable}<span class="setup-read-only">Read-only until Codex is available</span>{/if}
+      <button class="close-setup" type="button" onclick={closeWorkspaceSetup} aria-label="Close workspace setup">×</button>
+    </div>
+  </div>
+  <div class="setup-grid">
+    <form class="setup-form" onsubmit={(event) => { event.preventDefault(); void createAgentUser(); }}>
+      <h3>Create immutable agent user</h3>
+      <p class="form-copy">Agent users cannot be edited or deleted in V1. Create a new agent to change its profile.</p>
+      <label for="agent-display-name">Display name</label>
+      <input id="agent-display-name" bind:value={agentDisplayName} oninput={clearCreateAgentError} disabled={!codexAvailable || isCreatingAgent} autocomplete="off" required />
+      <label for="agent-model">Model</label>
+      <input id="agent-model" bind:value={agentModel} oninput={clearCreateAgentError} disabled={!codexAvailable || isCreatingAgent} autocomplete="off" required />
+      <label for="agent-instructions">Instructions</label>
+      <textarea id="agent-instructions" class="form-textarea" bind:value={agentInstructions} oninput={clearCreateAgentError} disabled={!codexAvailable || isCreatingAgent} required></textarea>
+      {#if createAgentError}<p class="form-error" role="alert">{createAgentError.message}</p>{/if}
+      <button class="form-submit" type="submit" disabled={!codexAvailable || isCreatingAgent}>
+        {isCreatingAgent ? "Creating agent…" : "Create agent"}
+      </button>
+    </form>
+
+    <form class="setup-form" onsubmit={(event) => { event.preventDefault(); void createChannel(); }}>
+      <h3>Create channel</h3>
+      <label for="channel-name">Channel name</label>
+      <input id="channel-name" bind:value={channelName} oninput={clearCreateChannelError} disabled={!codexAvailable || isCreatingChannel} autocomplete="off" required />
+      <label for="channel-working-directory">Working directory</label>
+      <input
+        id="channel-working-directory"
+        bind:value={channelWorkingDirectory}
+        oninput={clearCreateChannelError}
+        disabled={!codexAvailable || isCreatingChannel}
+        placeholder="/absolute/path/to/project"
+        autocomplete="off"
+        aria-describedby="working-directory-note"
+        required
+      />
+      <p class="form-copy" id="working-directory-note">Enter an existing absolute directory. It is Codex's working context, not a sandbox or security boundary.</p>
+      {#if createChannelError}<p class="form-error" role="alert">{createChannelError.message}</p>{/if}
+      <button class="form-submit" type="submit" disabled={!codexAvailable || isCreatingChannel}>
+        {isCreatingChannel ? "Creating channel…" : "Create channel"}
+      </button>
+    </form>
+
+    {#if selectedChannel}
+      <form class="setup-form invite-form" onsubmit={(event) => { event.preventDefault(); void inviteAgentToSelectedChannel(); }}>
+        <h3>Invite agent to #{selectedChannel.channel.name}</h3>
+        <label for="channel-invitee">Existing agent user</label>
+        <select id="channel-invitee" bind:value={inviteAgentUserId} onchange={clearInviteError} disabled={!codexAvailable || isInvitingAgent || availableInvitees.length === 0}>
+          <option value="">{availableInvitees.length === 0 ? "No agents available to invite" : "Choose an agent"}</option>
+          {#each availableInvitees as agentUser (agentUser.id)}
+            <option value={agentUser.id}>{agentUser.display_name} · {agentUser.model}</option>
+          {/each}
+        </select>
+        <p class="form-copy">Inviting creates this agent's durable channel session. It does not start a turn.</p>
+        {#if inviteError}<p class="form-error" role="alert">{inviteError.message}</p>{/if}
+        <button class="form-submit" type="submit" disabled={!codexAvailable || isInvitingAgent || !inviteAgentUserId}>
+          {isInvitingAgent ? "Inviting agent…" : "Invite agent"}
+        </button>
+      </form>
+    {/if}
+  </div>
+</dialog>
+
 <style>
   :global(*) { box-sizing: border-box; }
   :global(html, body) { margin: 0; min-width: 320px; min-height: 100%; }
@@ -1010,11 +1031,15 @@
   .app-error { border: 1px solid #f1c5c6; color: #933b41; background: #fff4f4; }
   .availability-banner { border: 1px solid #f0d4b4; color: #815932; background: #fff8ee; }
   .availability-banner button { margin-left: 8px; border-radius: 4px; padding: 3px 6px; color: #815932; background: #f6dfc3; font-size: 11px; font-weight: 700; }
-  .workspace-setup { max-width: 920px; margin: 0 0 24px; border: 1px solid #e4dce8; border-radius: 9px; padding: 16px; background: #fcfbfd; }
+  .workspace-setup-dialog { width: min(920px, calc(100vw - 40px)); max-height: calc(100dvh - 48px); margin: auto; overflow: auto; border: 1px solid #e4dce8; border-radius: 10px; padding: 20px; color: #24232b; background: #fcfbfd; box-shadow: 0 18px 60px rgba(31, 18, 41, .26); }
+  .workspace-setup-dialog::backdrop { background: rgba(34, 21, 43, .48); }
   .setup-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .setup-heading-actions { display: flex; flex: none; align-items: center; gap: 8px; }
   .setup-heading h2 { margin: 0 0 3px; color: #302a35; font-size: 15px; }
   .setup-heading p, .form-copy { margin: 0; color: #77717c; font-size: 11px; line-height: 1.45; }
   .setup-read-only { flex: none; border-radius: 4px; padding: 4px 6px; color: #8a6237; background: #fff0dc; font-size: 10px; font-weight: 700; }
+  .close-setup { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 5px; color: #716b76; background: transparent; font-size: 22px; font-weight: 300; line-height: 1; }
+  .close-setup:hover { color: #3e3742; background: #eee9f1; }
   .setup-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .setup-form { display: grid; gap: 7px; align-content: start; border: 1px solid #e7e1e9; border-radius: 7px; padding: 12px; background: #fff; }
   .setup-form.invite-form { grid-column: span 2; }
@@ -1092,5 +1117,5 @@
   .retrying-job { color: #77717d; font-size: 10px; }
 
   @media (max-width: 1000px) { .app-shell { grid-template-columns: 225px minmax(0, 1fr); }.members-panel { position: absolute; z-index: 4; right: 0; top: 0; width: 268px; box-shadow: -8px 0 28px rgba(33,20,42,.12); }.messages-area { padding-right: 34px; padding-left: 34px; }.day-divider { margin-right: -34px; margin-left: -34px; } }
-  @media (max-width: 680px) { .app-shell { grid-template-columns: 64px minmax(0, 1fr); }.sidebar { padding: 15px 8px; }.workspace-heading { justify-content: center; padding: 0 0 17px; }.workspace-button > span:not(.workspace-mark), .workspace-button svg, .new-message, .nav-item { display: none; }.primary-nav { display: block; }.sidebar-divider { margin: 0 -8px 16px; }.section-heading { justify-content: center; padding: 0 0 6px; }.section-title { font-size: 0; }.section-title svg { width: 15px; height: 15px; }.add-button { display: none; }.channel, .dm { justify-content: center; padding: 5px; font-size: 0; }.channel .hash { font-size: 20px; }.unread, .presence { display: none; }.direct-section { padding-top: 4px; }.prototype-note { display: none; }.profile-row { padding-top: 9px; }.profile-button { justify-content: center; padding: 6px 0; }.profile-copy, .profile-button svg { display: none; }.channel-header { min-height: 68px; padding: 0 17px; }.channel-title p, .header-rule, .icon-button:nth-of-type(n+2) { display: none; }.channel-title h1 { font-size: 15px; }.messages-area { padding: 30px 19px 15px; }.day-divider { margin: 0 -19px 19px; }.welcome-block h2 { font-size: 19px; }.workspace-setup { padding: 12px; }.setup-grid { grid-template-columns: 1fr; }.setup-form.invite-form { grid-column: auto; }.setup-heading { display: grid; }.composer-wrap { padding: 8px 14px 12px; }.format-tools button:nth-of-type(n+3), .toolbar-line { display: none; }.member-stack .mini-avatar:not(:first-child) { display: none; }.members-panel { position: fixed; width: calc(100vw - 64px); } }
+  @media (max-width: 680px) { .app-shell { grid-template-columns: 64px minmax(0, 1fr); }.sidebar { padding: 15px 8px; }.workspace-heading { justify-content: center; padding: 0 0 17px; }.workspace-button > span:not(.workspace-mark), .workspace-button svg, .new-message, .nav-item { display: none; }.primary-nav { display: block; }.sidebar-divider { margin: 0 -8px 16px; }.section-heading { justify-content: center; padding: 0 0 6px; }.section-title { font-size: 0; }.section-title svg { width: 15px; height: 15px; }.add-button { display: none; }.channel, .dm { justify-content: center; padding: 5px; font-size: 0; }.channel .hash { font-size: 20px; }.unread, .presence { display: none; }.direct-section { padding-top: 4px; }.prototype-note { display: none; }.profile-row { padding-top: 9px; }.profile-button { justify-content: center; padding: 6px 0; }.profile-copy, .profile-button svg { display: none; }.channel-header { min-height: 68px; padding: 0 17px; }.channel-title p, .header-rule, .icon-button:nth-of-type(n+2) { display: none; }.channel-title h1 { font-size: 15px; }.messages-area { padding: 30px 19px 15px; }.day-divider { margin: 0 -19px 19px; }.welcome-block h2 { font-size: 19px; }.workspace-setup-dialog { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); padding: 14px; }.setup-grid { grid-template-columns: 1fr; }.setup-form.invite-form { grid-column: auto; }.composer-wrap { padding: 8px 14px 12px; }.format-tools button:nth-of-type(n+3), .toolbar-line { display: none; }.member-stack .mini-avatar:not(:first-child) { display: none; }.members-panel { position: fixed; width: calc(100vw - 64px); } }
 </style>
