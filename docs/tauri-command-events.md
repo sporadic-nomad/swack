@@ -83,18 +83,20 @@ rename, deletion, or agent-removal command.
 ## Message-post command
 
 `post_channel_message` accepts only a typed `channel_id`, `text`, and explicit
-`target_agent_user_ids`. It checks Codex availability before any other
-validation. The service removes surrounding Unicode whitespace from text,
-preserves interior text, and rejects an empty result. Duplicate target IDs are
-rejected rather than silently normalized, so the audit record always reflects
-the accepted request exactly.
+`target_agent_user_ids`. The frontend resolves composer `@Display name`
+mentions into that ID list before dispatch; the service treats the typed list
+as authoritative and never parses message text. It checks Codex availability
+before any other validation. The service removes surrounding Unicode whitespace
+from text, preserves interior text, and rejects an empty result. Duplicate
+target IDs are rejected rather than silently normalized, so the audit record
+always reflects the accepted request exactly.
 
 In one SQLite transaction it validates the channel and every target invitation,
 appends a `local_user` `message` event containing the typed target-ID list, and
 inserts one `queued` job for every target's session. An empty target list is a
 valid human-only message and creates no job. Unknown or non-invited targets
-roll back the whole request; Swack never infers targets from message text or
-enqueues work in response to an agent message.
+roll back the whole request; the service never infers targets from message
+text or enqueues work in response to an agent message.
 
 After that transaction commits, the channel service's post-commit collector
 best-effort emits the durable channel-event and job-update envelopes and
