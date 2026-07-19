@@ -54,6 +54,28 @@ Both requests reject unknown fields, so the frontend cannot inject provider,
 identity, or timestamp values. V1 intentionally exposes no agent-user edit or
 delete command.
 
+## Channel commands
+
+The V1 channel command surface has exactly these operations:
+
+- `create_channel` accepts a nonblank `name` and an existing absolute
+  `working_directory`. Rust verifies it is a directory, canonicalizes the
+  selected path, assigns the channel UUID and timestamps, and persists the
+  canonical directory. It requires Codex availability before its write.
+- `list_channels` accepts an empty request and returns each persisted channel
+  with every invited agent's identity and current durable session summary. It
+  remains readable while Codex is unavailable.
+- `invite_agent_to_channel` accepts typed channel and agent-user UUIDs. It
+  atomically creates the membership and one idle agent session, rejects unknown
+  IDs and duplicate invitations through stable errors, and requires Codex
+  availability before writing. It does not start Codex.
+
+The frontend must describe the selected working directory as **Codex's working
+context, not a sandbox or security boundary**. Codex is launched with the
+desktop user's configured full access, so choosing a channel directory does not
+confine what the agent can read or change. V1 intentionally has no channel
+rename, deletion, or agent-removal command.
+
 # Live events
 
 `src-tauri/src/events.rs` is the single Rust source of truth for these names
@@ -85,5 +107,7 @@ any prior `agent-output` deltas.
 
 - [Launch-scoped Codex availability](./codex-availability.md) - Fixed CLI
   discovery and the recheck state managed by the initial commands.
+- [SQLite repository layer](./repository-layer.md) - Atomic channel invitation
+  and idle-session persistence semantics.
 - [Backend implementation plan](../BACKEND_IMPLEMENTATION_PLAN.md) - V1
   command responsibilities and event semantics.

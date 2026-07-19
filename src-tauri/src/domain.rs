@@ -676,6 +676,7 @@ pub struct ListAgentUsersResponse {
 
 /// Request to create a durable channel with a user-selected Codex working directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateChannelRequest {
     pub name: String,
     pub working_directory: String,
@@ -689,6 +690,7 @@ pub struct CreateChannelResponse {
 
 /// Typed empty input for listing channels and their member summaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListChannelsRequest {}
 
 /// Response containing channels and invited-agent summaries.
@@ -699,6 +701,7 @@ pub struct ListChannelsResponse {
 
 /// Request to invite one reusable agent user to one existing channel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InviteAgentToChannelRequest {
     pub channel_id: ChannelId,
     pub agent_user_id: AgentUserId,

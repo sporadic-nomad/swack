@@ -28,7 +28,7 @@ implementation contract remains [BACKEND_IMPLEMENTATION_PLAN.md](./BACKEND_IMPLE
 | [008](./backend-implementation-tasks/008.md) | complete | Codex | Commit `f03b4e9`; `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo test --manifest-path src-tauri/Cargo.toml`, `cargo check --manifest-path src-tauri/Cargo.toml`, `npm run check`, and `npm run build` passed. |
 | [009](./backend-implementation-tasks/009.md) | complete | Codex | Commit `0cb49b0`; `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo test --manifest-path src-tauri/Cargo.toml`, `cargo check --manifest-path src-tauri/Cargo.toml`, `npm run check`, and `npm run build` passed. |
 | [010](./backend-implementation-tasks/010.md) | complete | Codex | Commit `e7b0bf4`; `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo test --manifest-path src-tauri/Cargo.toml`, `cargo check --manifest-path src-tauri/Cargo.toml`, `npm run check`, and `npm run build` passed. |
-| [011](./backend-implementation-tasks/011.md) | not_started | — | — |
+| [011](./backend-implementation-tasks/011.md) | in_progress | Codex | Implementing channel creation, listing, and invitations. |
 | [012](./backend-implementation-tasks/012.md) | not_started | — | — |
 | [013](./backend-implementation-tasks/013.md) | not_started | — | — |
 | [014](./backend-implementation-tasks/014.md) | not_started | — | — |

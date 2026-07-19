@@ -1,16 +1,20 @@
 //! Thin, typed Tauri command handlers that delegate backend work to managed state.
 
 use sqlx::SqlitePool;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::{
     agent_user_service::AgentUserService,
     app_state::AppState,
+    channel_service::ChannelService,
     domain::{
-        AppError, CreateAgentUserRequest, CreateAgentUserResponse, GetCodexAvailabilityRequest,
-        GetCodexAvailabilityResponse, ListAgentUsersRequest, ListAgentUsersResponse,
+        AppError, CreateAgentUserRequest, CreateAgentUserResponse, CreateChannelRequest,
+        CreateChannelResponse, GetCodexAvailabilityRequest, GetCodexAvailabilityResponse,
+        InviteAgentToChannelRequest, InviteAgentToChannelResponse, ListAgentUsersRequest,
+        ListAgentUsersResponse, ListChannelsRequest, ListChannelsResponse,
         RecheckCodexAvailabilityRequest, RecheckCodexAvailabilityResponse,
     },
+    events::{emit_agent_session_updated_after_commit, AgentSessionUpdatedEvent},
 };
 
 /// The only result convention for Tauri commands.
@@ -61,12 +65,58 @@ pub async fn list_agent_users(
         .await
 }
 
+/// Creates one durable channel with a validated canonical Codex working directory.
+#[tauri::command]
+pub async fn create_channel(
+    request: CreateChannelRequest,
+    app_state: State<'_, AppState>,
+    database: State<'_, SqlitePool>,
+) -> CommandResult<CreateChannelResponse> {
+    ChannelService::new(database.inner())
+        .create_channel(app_state.inner(), request)
+        .await
+}
+
+/// Lists durable channels with their invited-agent summaries.
+#[tauri::command]
+pub async fn list_channels(
+    request: ListChannelsRequest,
+    database: State<'_, SqlitePool>,
+) -> CommandResult<ListChannelsResponse> {
+    ChannelService::new(database.inner())
+        .list_channels(request)
+        .await
+}
+
+/// Invites one reusable agent user and emits its committed idle session state.
+#[tauri::command]
+pub async fn invite_agent_to_channel(
+    request: InviteAgentToChannelRequest,
+    app: AppHandle,
+    app_state: State<'_, AppState>,
+    database: State<'_, SqlitePool>,
+) -> CommandResult<InviteAgentToChannelResponse> {
+    let response = ChannelService::new(database.inner())
+        .invite_agent_to_channel(app_state.inner(), request)
+        .await?;
+
+    let _ = emit_agent_session_updated_after_commit(
+        &app,
+        AgentSessionUpdatedEvent {
+            session: response.session.clone(),
+        },
+    );
+
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use crate::domain::{
-        AppError, CreateAgentUserRequest, GetCodexAvailabilityRequest, ListAgentUsersRequest,
+        AppError, CreateAgentUserRequest, CreateChannelRequest, GetCodexAvailabilityRequest,
+        InviteAgentToChannelRequest, ListAgentUsersRequest, ListChannelsRequest,
         RecheckCodexAvailabilityRequest,
     };
 
@@ -135,6 +185,56 @@ mod tests {
         assert!(serde_json::from_value::<ListAgentUsersRequest>(json!({})).is_ok());
         assert!(serde_json::from_value::<ListAgentUsersRequest>(json!({
             "provider": "codex"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn channel_request_dtos_accept_only_typed_client_fields() {
+        assert!(serde_json::from_value::<CreateChannelRequest>(json!({
+            "name": "Project alpha",
+            "working_directory": "/projects/alpha"
+        }))
+        .is_ok());
+        assert!(serde_json::from_value::<CreateChannelRequest>(json!({
+            "name": "Project alpha",
+            "working_directory": "/projects/alpha",
+            "id": "00000000-0000-4000-8000-000000000001"
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<CreateChannelRequest>(json!({
+            "name": "Project alpha",
+            "working_directory": "/projects/alpha",
+            "created_at": "2026-07-19T00:00:00Z"
+        }))
+        .is_err());
+
+        assert!(
+            serde_json::from_value::<InviteAgentToChannelRequest>(json!({
+                "channel_id": "00000000-0000-4000-8000-000000000001",
+                "agent_user_id": "00000000-0000-4000-8000-000000000002"
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<InviteAgentToChannelRequest>(json!({
+                "channel_id": "not-a-uuid",
+                "agent_user_id": "00000000-0000-4000-8000-000000000002"
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<InviteAgentToChannelRequest>(json!({
+                "channel_id": "00000000-0000-4000-8000-000000000001",
+                "agent_user_id": "00000000-0000-4000-8000-000000000002",
+                "session_id": "00000000-0000-4000-8000-000000000003"
+            }))
+            .is_err()
+        );
+
+        assert!(serde_json::from_value::<ListChannelsRequest>(json!({})).is_ok());
+        assert!(serde_json::from_value::<ListChannelsRequest>(json!({
+            "limit": 10
         }))
         .is_err());
     }

@@ -41,7 +41,10 @@ pub fn run() {
             commands::get_codex_availability,
             commands::recheck_codex_availability,
             commands::create_agent_user,
-            commands::list_agent_users
+            commands::list_agent_users,
+            commands::create_channel,
+            commands::list_channels,
+            commands::invite_agent_to_channel
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
