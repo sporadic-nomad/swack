@@ -23,7 +23,7 @@ implementation contract remains [BACKEND_IMPLEMENTATION_PLAN.md](./BACKEND_IMPLE
 | [003](./backend-implementation-tasks/003.md) | complete | Codex | Commit `b8d6e9d`; `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo test --manifest-path src-tauri/Cargo.toml`, and `cargo check --manifest-path src-tauri/Cargo.toml` passed. |
 | [004](./backend-implementation-tasks/004.md) | complete | Codex | Commit `2c6bcb3`; `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo test --manifest-path src-tauri/Cargo.toml`, `cargo check --manifest-path src-tauri/Cargo.toml`, and `npm run check` passed. |
 | [005](./backend-implementation-tasks/005.md) | complete | Codex | Commit `acccbc5`; `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo test --manifest-path src-tauri/Cargo.toml`, `cargo check --manifest-path src-tauri/Cargo.toml`, and `npm run check` passed. |
-| [006](./backend-implementation-tasks/006.md) | in_progress | Codex | Repository implementation underway. |
+| [006](./backend-implementation-tasks/006.md) | complete | Codex | Commit `38d4e3b`; `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo test --manifest-path src-tauri/Cargo.toml`, `cargo check --manifest-path src-tauri/Cargo.toml`, and `npm run check` passed. |
 | [007](./backend-implementation-tasks/007.md) | not_started | — | — |
 | [008](./backend-implementation-tasks/008.md) | not_started | — | — |
 | [009](./backend-implementation-tasks/009.md) | not_started | — | — |
