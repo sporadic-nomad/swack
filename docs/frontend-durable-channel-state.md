@@ -41,24 +41,65 @@ transcript and sessions instead of treating notification ordering as history.
 
 `agent-output` remains intentionally separate from the durable transcript. It
 is shown only as a temporary live delta when both its channel and session match
-the selected channel's known invited session. It is cleared on reconnect,
-canonical transcript reload, or channel switch. It is never merged into a
-persisted message.
+the selected channel's known invited session. It is cleared on reconnect or a
+channel switch, and terminal events remove only the output for their own
+session; ordinary canonical reloads preserve concurrent sessions' live output.
+It is never merged into a persisted message.
 
 # Dispatch and availability
 
 Posting a message always sends an explicit list of selected invited agent IDs.
-The UI defaults that list to the selected channel's invitations and lets the
-user remove or restore each target; refreshed membership automatically adds
-new invitations and drops removed ones while retaining the user's exclusions.
-An empty list deliberately creates a human-only message according to the typed
-command contract.
+The list begins empty whenever a channel is selected, and an invitation never
+adds an agent to it. Checkbox selections are retained only while the same
+active channel is refreshed, and a refresh drops targets that are no longer
+members. An empty list deliberately creates a human-only message according to
+the typed command contract.
 
 When Codex is unavailable, history and member browsing remain enabled. The
 composer and target controls are disabled, and the page exposes a recheck
 control that calls only `recheck_codex_availability`. Safe backend command
 errors are rendered without exposing raw Tauri, SQLite, filesystem, or process
 diagnostics.
+
+# V1 workspace and turn controls
+
+The page exposes three typed, availability-gated setup forms:
+
+- an immutable agent-user form for a display name, model, and instructions;
+- a channel form for a name and an existing absolute working-directory path;
+  the UI explicitly calls that directory Codex's **working context**, not a
+  sandbox or security boundary; and
+- an invitation form that selects an existing, not-yet-invited agent for the
+  currently selected channel.
+
+Each form renders the backend's safe validation error beside the control that
+caused it. The UI does not provide V1 actions for direct messages, calls,
+attachments, editing, or deletion.
+
+The composer uses checkbox-style explicit multi-selection for invited agent
+targets. It posts precisely that ID list; message text (including `@` text)
+never adds, removes, or infers a target. An empty selection is an intentional
+human-only message.
+
+Posting captures both the selected channel and the submitted draft before its
+asynchronous command begins. The response clears the draft and reloads the
+canonical transcript only when that same channel remains selected and the user
+has not changed the draft in the meantime; a late response can therefore never
+overwrite another channel's composer. In-flight posting is likewise scoped to
+the requested channel rather than disabling a newly selected channel.
+
+The member panel shows durable session state and recent job state. Live job
+notifications update the in-memory status immediately, while transcript
+lifecycle events provide a compact historical fallback. A retry control is
+shown only when the job is `failed` or `interrupted` **and** its durable session
+is `failed`; this prevents the UI from offering retries for queued, starting,
+running, or completed jobs. A successful retry replaces the remembered job and
+session states with the command response, clears that session's transient
+output, and reconciles the canonical transcript. Terminal lifecycle/job events
+also discard any transient partial output for their session. Routine
+same-channel transcript reconciliations retain live output for other active
+sessions, while switching channels, reconnecting, and loading a new workspace
+context clear all transient output.
 
 # Related documents
 

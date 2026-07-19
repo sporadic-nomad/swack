@@ -37,5 +37,5 @@ decisions that should remain discoverable across implementation work.
   acknowledgement plus atomic durable success, tool lifecycle, and failure
   transitions.
 * [Durable frontend channel state](./frontend-durable-channel-state.md) -
-  Typed Tauri client boundaries, canonical transcript reconciliation, and
-  availability-aware dispatch behavior.
+  Typed Tauri client boundaries, availability-aware setup and dispatch, and
+  canonical transcript/live-turn reconciliation.

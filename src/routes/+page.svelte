@@ -5,18 +5,30 @@
     tauriClient,
     toSafeAppError,
     type AgentSession,
+    type AgentJob,
+    type AgentJobStatus,
     type AgentUser,
     type ChannelEvent,
     type ChannelMemberSummary,
     type ChannelSummary,
     type CodexAvailability,
     type FrontendEvent,
-    type AppError
+    type AppError,
+    type SanitizedFailure
   } from "$lib/tauri-client";
 
   const selectedChannelStorageKey = "swack.selected-channel-id";
   const avatarColors = ["#f2b25f", "#a77af4", "#f3847e", "#70b6c4", "#dc82aa", "#89a971"];
   const transcriptPageSize = 100;
+
+  type JobDisplay = {
+    id: string;
+    agentSessionId: string;
+    triggerEventSeq: number;
+    status: AgentJobStatus;
+    failure: SanitizedFailure | null;
+    attemptCount: number | null;
+  };
 
   let channels = $state<ChannelSummary[]>([]);
   let agentUsers = $state<AgentUser[]>([]);
@@ -27,15 +39,30 @@
   let agentOutput = $state<Record<string, string>>({});
   let availability = $state<CodexAvailability | null>(null);
   let appError = $state<AppError | null>(null);
+  let createAgentError = $state<AppError | null>(null);
+  let createChannelError = $state<AppError | null>(null);
+  let inviteError = $state<AppError | null>(null);
+  let retryErrors = $state<Record<string, AppError>>({});
   let draft = $state("");
   let targetAgentUserIds = $state<string[]>([]);
-  let excludedTargetAgentUserIds = $state<string[]>([]);
+  let agentDisplayName = $state("");
+  let agentModel = $state("");
+  let agentInstructions = $state("");
+  let channelName = $state("");
+  let channelWorkingDirectory = $state("");
+  let inviteAgentUserId = $state("");
+  let knownJobs = $state<Record<string, JobDisplay>>({});
+  let retryingJobIds = $state<string[]>([]);
   let showMembers = $state(true);
+  let showWorkspaceSetup = $state(true);
   let isLoadingWorkspace = $state(true);
   let isLoadingTranscript = $state(false);
   let isLoadingEarlierTranscript = $state(false);
-  let isPosting = $state(false);
+  let postingChannelIds = $state<string[]>([]);
   let isRechecking = $state(false);
+  let isCreatingAgent = $state(false);
+  let isCreatingChannel = $state(false);
+  let isInvitingAgent = $state(false);
   let hasLoadedChannelDetails = $state(false);
   let olderTranscriptCursor = $state<number | null>(null);
   let hasOlderTranscriptEvents = $state(false);
@@ -48,8 +75,17 @@
   let activeMembers = $derived(hasLoadedChannelDetails ? transcriptMembers : selectedChannel?.members ?? []);
   let activeChannelName = $derived(selectedChannel?.channel.name ?? "channel");
   let codexAvailable = $derived(availability?.state === "available");
+  let isPosting = $derived(Boolean(selectedChannelId && postingChannelIds.includes(selectedChannelId)));
   let canDispatch = $derived(Boolean(selectedChannel && codexAvailable && !isPosting));
   let visibleAgentOutput = $derived(Object.entries(agentOutput).filter(([, delta]) => delta.length > 0));
+  let availableInvitees = $derived(agentUsers.filter((agentUser) => !activeMembers.some(
+    ({ agent_user }) => agent_user.id === agentUser.id
+  )));
+  let visibleJobs = $derived(
+    Object.values({ ...jobsFromTranscript(transcript), ...knownJobs })
+      .filter((job) => activeMembers.some(({ agent_session_id }) => agent_session_id === job.agentSessionId))
+      .sort((left, right) => right.triggerEventSeq - left.triggerEventSeq)
+  );
 
   function initials(name: string): string {
     return name.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "AI";
@@ -102,6 +138,86 @@
     return sessions[member.agent_session_id]?.status ?? member.session_status;
   }
 
+  function statusLabel(status: string): string {
+    return status.replaceAll("_", " ");
+  }
+
+  function jobDisplayFromJob(job: AgentJob): JobDisplay {
+    return {
+      id: job.id,
+      agentSessionId: job.agent_session_id,
+      triggerEventSeq: job.trigger_event_seq,
+      status: job.status,
+      failure: job.failure,
+      attemptCount: job.attempt_count
+    };
+  }
+
+  function jobDisplayFromEvent(event: ChannelEvent): JobDisplay | null {
+    if (event.type === "message") return null;
+
+    const base = {
+      id: event.agent_job_id,
+      agentSessionId: event.agent_session_id,
+      triggerEventSeq: "trigger_event_seq" in event ? event.trigger_event_seq : event.seq,
+      status: "running" as AgentJobStatus,
+      failure: null,
+      attemptCount: null
+    };
+    switch (event.type) {
+      case "turn_finished":
+        return { ...base, status: "completed" };
+      case "turn_failed":
+        return { ...base, status: "failed", failure: event.failure };
+      case "turn_interrupted":
+        return {
+          ...base,
+          status: "interrupted",
+          failure: { code: "interrupted", message: "The turn was interrupted." }
+        };
+      default:
+        return base;
+    }
+  }
+
+  function jobsFromTranscript(events: ChannelEvent[]): Record<string, JobDisplay> {
+    const jobs: Record<string, JobDisplay> = {};
+    for (const event of events) {
+      const job = jobDisplayFromEvent(event);
+      if (job) jobs[job.id] = job;
+    }
+    return jobs;
+  }
+
+  function jobName(job: JobDisplay): string {
+    return sessionName(job.agentSessionId);
+  }
+
+  function canRetryJob(job: JobDisplay): boolean {
+    const session = sessions[job.agentSessionId];
+    return codexAvailable
+      && session?.status === "failed"
+      && (job.status === "failed" || job.status === "interrupted")
+      && !retryingJobIds.includes(job.id);
+  }
+
+  function clearAgentOutputForSession(sessionId: string) {
+    if (!(sessionId in agentOutput)) return;
+    const { [sessionId]: _discarded, ...remainingOutput } = agentOutput;
+    agentOutput = remainingOutput;
+  }
+
+  function terminalSessionId(event: ChannelEvent): string | null {
+    switch (event.type) {
+      case "turn_finished":
+      case "turn_failed":
+      case "turn_interrupted":
+        return event.agent_session_id;
+      default:
+        return null;
+    }
+  }
+
   function mergeTranscriptEvents(existingEvents: ChannelEvent[], incomingEvents: ChannelEvent[]): ChannelEvent[] {
     const eventsById = new Map(existingEvents.map((event) => [event.id, event]));
     for (const event of incomingEvents) eventsById.set(event.id, event);
@@ -109,11 +225,10 @@
   }
 
   function reconcileDispatchTargets(members: ChannelMemberSummary[]) {
-    const memberIds = members.map(({ agent_user }) => agent_user.id);
-    const currentMemberIds = new Set(memberIds);
-    excludedTargetAgentUserIds = excludedTargetAgentUserIds.filter((agentUserId) => currentMemberIds.has(agentUserId));
-    const excludedIds = new Set(excludedTargetAgentUserIds);
-    targetAgentUserIds = memberIds.filter((agentUserId) => !excludedIds.has(agentUserId));
+    const currentMemberIds = new Set(members.map(({ agent_user }) => agent_user.id));
+    // Membership refreshes may remove an explicitly selected agent, but they
+    // must never silently target a newly invited agent.
+    targetAgentUserIds = targetAgentUserIds.filter((agentUserId) => currentMemberIds.has(agentUserId));
   }
 
   function isKnownSelectedChannelSession(sessionId: string): boolean {
@@ -130,7 +245,6 @@
     { cursor = null, append = false }: { cursor?: number | null; append?: boolean } = {}
   ) {
     const generation = ++transcriptLoadGeneration;
-    agentOutput = {};
     if (append) isLoadingEarlierTranscript = true;
     else {
       isLoadingTranscript = true;
@@ -177,25 +291,33 @@
   async function selectChannel(channelId: string) {
     const channel = channels.find(({ channel: candidate }) => candidate.id === channelId);
     if (!channel) return;
+    if (channelId === selectedChannelId) {
+      await loadActiveChannel(channelId);
+      return;
+    }
 
     selectedChannelId = channelId;
     transcript = [];
     transcriptMembers = [];
     sessions = {};
     agentOutput = {};
+    knownJobs = {};
+    retryErrors = {};
+    retryingJobIds = [];
+    inviteError = null;
+    inviteAgentUserId = "";
     hasLoadedChannelDetails = false;
     olderTranscriptCursor = null;
     hasOlderTranscriptEvents = false;
-    excludedTargetAgentUserIds = [];
-    reconcileDispatchTargets(channel.members);
+    targetAgentUserIds = [];
     persistSelectedChannel(channelId);
     await loadActiveChannel(channelId);
   }
 
-  async function loadWorkspace() {
+  async function loadWorkspace({ resetAgentOutput = true }: { resetAgentOutput?: boolean } = {}) {
     const generation = ++workspaceLoadGeneration;
     isLoadingWorkspace = true;
-    agentOutput = {};
+    if (resetAgentOutput) agentOutput = {};
 
     try {
       const [availabilityResponse, channelResponse, agentUserResponse] = await Promise.all([
@@ -221,10 +343,15 @@
         transcript = [];
         transcriptMembers = [];
         sessions = {};
+        agentOutput = {};
+        knownJobs = {};
+        retryErrors = {};
+        retryingJobIds = [];
+        inviteError = null;
+        inviteAgentUserId = "";
         hasLoadedChannelDetails = false;
         olderTranscriptCursor = null;
         hasOlderTranscriptEvents = false;
-        excludedTargetAgentUserIds = [];
         targetAgentUserIds = [];
       }
     } catch (error) {
@@ -246,34 +373,137 @@
     }
   }
 
-  async function sendMessage() {
-    const text = draft.trim();
-    if (!selectedChannel || !text || !canDispatch) return;
+  async function createAgentUser() {
+    if (!codexAvailable || isCreatingAgent) return;
 
-    isPosting = true;
+    isCreatingAgent = true;
+    createAgentError = null;
     try {
-      await tauriClient.postChannelMessage({
-        channel_id: selectedChannel.channel.id,
-        text,
-        target_agent_user_ids: targetAgentUserIds
+      const response = await tauriClient.createAgentUser({
+        display_name: agentDisplayName,
+        model: agentModel,
+        instructions: agentInstructions
       });
-      draft = "";
-      await loadActiveChannel(selectedChannel.channel.id);
+      agentUsers = [...agentUsers, response.agent_user];
+      agentDisplayName = "";
+      agentModel = "";
+      agentInstructions = "";
     } catch (error) {
-      appError = toSafeAppError(error);
+      createAgentError = toSafeAppError(error);
     } finally {
-      isPosting = false;
+      isCreatingAgent = false;
+    }
+  }
+
+  async function createChannel() {
+    if (!codexAvailable || isCreatingChannel) return;
+
+    isCreatingChannel = true;
+    createChannelError = null;
+    try {
+      const response = await tauriClient.createChannel({
+        name: channelName,
+        working_directory: channelWorkingDirectory
+      });
+      channelName = "";
+      channelWorkingDirectory = "";
+      await loadWorkspace({ resetAgentOutput: false });
+      await selectChannel(response.channel.id);
+    } catch (error) {
+      createChannelError = toSafeAppError(error);
+    } finally {
+      isCreatingChannel = false;
+    }
+  }
+
+  async function inviteAgentToSelectedChannel() {
+    const channelId = selectedChannel?.channel.id;
+    if (!channelId || !inviteAgentUserId || !codexAvailable || isInvitingAgent) return;
+
+    isInvitingAgent = true;
+    inviteError = null;
+    try {
+      const response = await tauriClient.inviteAgentToChannel({
+        channel_id: channelId,
+        agent_user_id: inviteAgentUserId
+      });
+      sessions = { ...sessions, [response.session.id]: response.session };
+      inviteAgentUserId = "";
+      await loadWorkspace({ resetAgentOutput: false });
+    } catch (error) {
+      inviteError = toSafeAppError(error);
+    } finally {
+      isInvitingAgent = false;
+    }
+  }
+
+  async function sendMessage() {
+    const requestChannelId = selectedChannelId;
+    const submittedDraft = draft;
+    const text = submittedDraft.trim();
+    const submittedTargetAgentUserIds = [...targetAgentUserIds];
+    if (!requestChannelId || !selectedChannel || selectedChannel.channel.id !== requestChannelId || !text || !canDispatch) return;
+
+    postingChannelIds = [...postingChannelIds, requestChannelId];
+    try {
+      const response = await tauriClient.postChannelMessage({
+        channel_id: requestChannelId,
+        text,
+        target_agent_user_ids: submittedTargetAgentUserIds
+      });
+      if (selectedChannelId !== requestChannelId) return;
+
+      knownJobs = {
+        ...knownJobs,
+        ...Object.fromEntries(response.jobs.map((job) => [job.id, jobDisplayFromJob(job)]))
+      };
+      if (draft !== submittedDraft) return;
+
+      draft = "";
+      await loadActiveChannel(requestChannelId);
+    } catch (error) {
+      if (selectedChannelId === requestChannelId) appError = toSafeAppError(error);
+    } finally {
+      postingChannelIds = postingChannelIds.filter((channelId) => channelId !== requestChannelId);
+    }
+  }
+
+  async function retryAgentJob(job: JobDisplay) {
+    if (!canRetryJob(job)) return;
+
+    retryingJobIds = [...retryingJobIds, job.id];
+    retryErrors = Object.fromEntries(Object.entries(retryErrors).filter(([jobId]) => jobId !== job.id));
+    try {
+      const response = await tauriClient.retryAgentJob({ job_id: job.id });
+      knownJobs = { ...knownJobs, [response.job.id]: jobDisplayFromJob(response.job) };
+      sessions = { ...sessions, [response.session.id]: response.session };
+      clearAgentOutputForSession(response.session.id);
+      if (selectedChannelId === response.session.channel_id) await loadActiveChannel(response.session.channel_id);
+    } catch (error) {
+      retryErrors = { ...retryErrors, [job.id]: toSafeAppError(error) };
+    } finally {
+      retryingJobIds = retryingJobIds.filter((jobId) => jobId !== job.id);
     }
   }
 
   function toggleTarget(agentUserId: string) {
     if (targetAgentUserIds.includes(agentUserId)) {
       targetAgentUserIds = targetAgentUserIds.filter((targetId) => targetId !== agentUserId);
-      excludedTargetAgentUserIds = [...excludedTargetAgentUserIds, agentUserId];
     } else {
       targetAgentUserIds = [...targetAgentUserIds, agentUserId];
-      excludedTargetAgentUserIds = excludedTargetAgentUserIds.filter((excludedId) => excludedId !== agentUserId);
     }
+  }
+
+  function clearCreateAgentError() {
+    createAgentError = null;
+  }
+
+  function clearCreateChannelError() {
+    createChannelError = null;
+  }
+
+  function clearInviteError() {
+    inviteError = null;
   }
 
   function handleKeydown(event: KeyboardEvent) {
@@ -308,7 +538,21 @@
       : event.name === "agent-job-updated"
         ? event.payload.channel_id
         : event.payload.session.channel_id;
-    if (eventChannelId === selectedChannelId) scheduleReconciliation();
+    if (eventChannelId !== selectedChannelId) return;
+
+    if (event.name === "channel-event-created") {
+      const completedSessionId = terminalSessionId(event.payload.event);
+      if (completedSessionId) clearAgentOutputForSession(completedSessionId);
+    } else if (event.name === "agent-job-updated") {
+      const job = jobDisplayFromJob(event.payload.job);
+      knownJobs = { ...knownJobs, [job.id]: job };
+      if (job.status === "completed" || job.status === "failed" || job.status === "interrupted") {
+        clearAgentOutputForSession(job.agentSessionId);
+      }
+    } else {
+      sessions = { ...sessions, [event.payload.session.id]: event.payload.session };
+    }
+    scheduleReconciliation();
   }
 
   onMount(() => {
@@ -411,6 +655,7 @@
           <span class:online={activeMembers.some(({ agent_user }) => agent_user.id === agentUser.id)} class="presence"></span>
         </div>
       {/each}
+      <p class="prototype-note">Direct messages and calls are not available in this V1 prototype.</p>
     </section>
 
     <div class="profile-row">
@@ -431,6 +676,12 @@
         </div>
       </div>
       <div class="header-actions">
+        <button
+          class="setup-control"
+          onclick={() => showWorkspaceSetup = !showWorkspaceSetup}
+          aria-expanded={showWorkspaceSetup}
+          aria-controls="workspace-setup"
+        >{showWorkspaceSetup ? "Hide setup" : "Set up"}</button>
         {#if availability?.state === "unavailable"}
           <button class="availability-control" onclick={() => void recheckAvailability()} disabled={isRechecking}>
             {isRechecking ? "Checking…" : "Codex unavailable · Recheck"}
@@ -464,6 +715,73 @@
           <button onclick={() => void recheckAvailability()} disabled={isRechecking}>{isRechecking ? "Checking…" : "Recheck Codex"}</button>
         </div>
       {/if}
+      {#if showWorkspaceSetup}
+        <section class="workspace-setup" id="workspace-setup" aria-labelledby="workspace-setup-title">
+          <div class="setup-heading">
+            <div>
+              <h2 id="workspace-setup-title">Set up your workspace</h2>
+              <p>Create reusable Codex agents, then create a durable channel and invite them.</p>
+            </div>
+            {#if !codexAvailable}<span class="setup-read-only">Read-only until Codex is available</span>{/if}
+          </div>
+          <div class="setup-grid">
+            <form class="setup-form" onsubmit={(event) => { event.preventDefault(); void createAgentUser(); }}>
+              <h3>Create immutable agent user</h3>
+              <p class="form-copy">Agent users cannot be edited or deleted in V1. Create a new agent to change its profile.</p>
+              <label for="agent-display-name">Display name</label>
+              <input id="agent-display-name" bind:value={agentDisplayName} oninput={clearCreateAgentError} disabled={!codexAvailable || isCreatingAgent} autocomplete="off" required />
+              <label for="agent-model">Model</label>
+              <input id="agent-model" bind:value={agentModel} oninput={clearCreateAgentError} disabled={!codexAvailable || isCreatingAgent} autocomplete="off" required />
+              <label for="agent-instructions">Instructions</label>
+              <textarea id="agent-instructions" class="form-textarea" bind:value={agentInstructions} oninput={clearCreateAgentError} disabled={!codexAvailable || isCreatingAgent} required></textarea>
+              {#if createAgentError}<p class="form-error" role="alert">{createAgentError.message}</p>{/if}
+              <button class="form-submit" type="submit" disabled={!codexAvailable || isCreatingAgent}>
+                {isCreatingAgent ? "Creating agent…" : "Create agent"}
+              </button>
+            </form>
+
+            <form class="setup-form" onsubmit={(event) => { event.preventDefault(); void createChannel(); }}>
+              <h3>Create channel</h3>
+              <label for="channel-name">Channel name</label>
+              <input id="channel-name" bind:value={channelName} oninput={clearCreateChannelError} disabled={!codexAvailable || isCreatingChannel} autocomplete="off" required />
+              <label for="channel-working-directory">Working directory</label>
+              <input
+                id="channel-working-directory"
+                bind:value={channelWorkingDirectory}
+                oninput={clearCreateChannelError}
+                disabled={!codexAvailable || isCreatingChannel}
+                placeholder="/absolute/path/to/project"
+                autocomplete="off"
+                aria-describedby="working-directory-note"
+                required
+              />
+              <p class="form-copy" id="working-directory-note">Enter an existing absolute directory. It is Codex's working context, not a sandbox or security boundary.</p>
+              {#if createChannelError}<p class="form-error" role="alert">{createChannelError.message}</p>{/if}
+              <button class="form-submit" type="submit" disabled={!codexAvailable || isCreatingChannel}>
+                {isCreatingChannel ? "Creating channel…" : "Create channel"}
+              </button>
+            </form>
+
+            {#if selectedChannel}
+              <form class="setup-form invite-form" onsubmit={(event) => { event.preventDefault(); void inviteAgentToSelectedChannel(); }}>
+                <h3>Invite agent to #{selectedChannel.channel.name}</h3>
+                <label for="channel-invitee">Existing agent user</label>
+                <select id="channel-invitee" bind:value={inviteAgentUserId} onchange={clearInviteError} disabled={!codexAvailable || isInvitingAgent || availableInvitees.length === 0}>
+                  <option value="">{availableInvitees.length === 0 ? "No agents available to invite" : "Choose an agent"}</option>
+                  {#each availableInvitees as agentUser (agentUser.id)}
+                    <option value={agentUser.id}>{agentUser.display_name} · {agentUser.model}</option>
+                  {/each}
+                </select>
+                <p class="form-copy">Inviting creates this agent's durable channel session. It does not start a turn.</p>
+                {#if inviteError}<p class="form-error" role="alert">{inviteError.message}</p>{/if}
+                <button class="form-submit" type="submit" disabled={!codexAvailable || isInvitingAgent || !inviteAgentUserId}>
+                  {isInvitingAgent ? "Inviting agent…" : "Invite agent"}
+                </button>
+              </form>
+            {/if}
+          </div>
+        </section>
+      {/if}
       <div class="welcome-block">
         <div class="channel-symbol">#</div>
         <h2>{selectedChannel ? `Welcome to #${activeChannelName}!` : "Welcome to Swack"}</h2>
@@ -488,7 +806,7 @@
             >{isLoadingEarlierTranscript ? "Loading earlier messages…" : "Load earlier messages"}</button>
           {/if}
           {#each transcript as event (event.id)}
-            <article class:system-message={event.type !== "message"} class="message">
+            <article class:system-message={event.type !== "message"} class="message" aria-label={event.type === "message" ? undefined : "System lifecycle event"}>
               <span class="avatar message-avatar" style={`--avatar: ${colorFor(avatarIdentity(event))}`}>{initials(displayAuthor(event))}</span>
               <div class="message-content">
                 <div class="message-meta"><strong>{displayAuthor(event)}</strong><time>{formatTime(event.created_at)}</time></div>
@@ -511,17 +829,25 @@
 
     <div class="composer-wrap">
       {#if selectedChannel && activeMembers.length > 0}
-        <div class="target-picker" aria-label="Agent dispatch targets">
-          <span>Dispatch to:</span>
+        <fieldset class="target-picker" disabled={!codexAvailable}>
+          <legend>Agent targets</legend>
+          <p>
+            {targetAgentUserIds.length === 0
+              ? "No agents selected — this sends a human-only message."
+              : `${targetAgentUserIds.length} agent${targetAgentUserIds.length === 1 ? "" : "s"} selected for this message.`}
+            @ text never changes targets.
+          </p>
           {#each activeMembers as member (member.agent_user.id)}
-            <button
-              class:targeted={targetAgentUserIds.includes(member.agent_user.id)}
-              onclick={() => toggleTarget(member.agent_user.id)}
-              disabled={!codexAvailable}
-              aria-pressed={targetAgentUserIds.includes(member.agent_user.id)}
-            >{member.agent_user.display_name}</button>
+            <label class:targeted={targetAgentUserIds.includes(member.agent_user.id)} class="target-option">
+              <input
+                type="checkbox"
+                checked={targetAgentUserIds.includes(member.agent_user.id)}
+                onchange={() => toggleTarget(member.agent_user.id)}
+              />
+              {member.agent_user.display_name}
+            </label>
           {/each}
-        </div>
+        </fieldset>
       {/if}
       <div class="composer" class:disabled={!canDispatch}>
         <textarea
@@ -533,10 +859,10 @@
         ></textarea>
         <div class="composer-toolbar">
           <div class="format-tools">
-            <button aria-label="Add attachment" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg></button>
+            <button aria-label="Attachments are unavailable in this V1 prototype" title="Attachments are unavailable in this V1 prototype" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg></button>
             <span class="toolbar-line"></span>
-            <button class="format-bold" aria-label="Bold" disabled>B</button>
-            <button class="format-italic" aria-label="Italic" disabled>I</button>
+            <button class="format-bold" aria-label="Rich-text editing is unavailable in this V1 prototype" title="Rich-text editing is unavailable in this V1 prototype" disabled>B</button>
+            <button class="format-italic" aria-label="Rich-text editing is unavailable in this V1 prototype" title="Rich-text editing is unavailable in this V1 prototype" disabled>I</button>
           </div>
           <div class="send-tools">
             <button aria-label="Emoji" disabled>☺</button>
@@ -548,7 +874,7 @@
       </div>
       <p class="compose-hint">
         {#if codexAvailable}
-          Press <kbd>Enter</kbd> to send · <kbd>Shift + Enter</kbd> for a new line
+          Press <kbd>Enter</kbd> to send · <kbd>Shift + Enter</kbd> for a new line · editing and deleting messages are unavailable in V1
         {:else}
           Read-only while Codex is unavailable. Recheck Codex to enable dispatch.
         {/if}
@@ -570,6 +896,26 @@
           </div>
         {:else}
           <p class="empty-transcript">No agents invited.</p>
+        {/each}
+      </div>
+      <p class="members-label">RECENT JOBS — {visibleJobs.length}</p>
+      <div class="job-list" aria-label="Recent agent job statuses">
+        {#each visibleJobs as job (job.id)}
+          <div class="job-row">
+            <div>
+              <strong>{jobName(job)}</strong>
+              <small>Job {statusLabel(job.status)}{job.attemptCount === null ? "" : ` · attempt ${job.attemptCount}`}</small>
+              {#if job.failure}<small class="job-failure">{job.failure.message}</small>{/if}
+              {#if retryErrors[job.id]}<small class="job-failure" role="alert">{retryErrors[job.id].message}</small>{/if}
+            </div>
+            {#if canRetryJob(job)}
+              <button class="retry-job" onclick={() => void retryAgentJob(job)}>Retry</button>
+            {:else if retryingJobIds.includes(job.id)}
+              <span class="retrying-job">Retrying…</span>
+            {/if}
+          </div>
+        {:else}
+          <p class="empty-transcript">No recent jobs for this channel.</p>
         {/each}
       </div>
     </aside>
@@ -616,6 +962,7 @@
   .dm { color: #d1c3d6; padding-left: 12px; }
   .dm.current { color: #fff; font-weight: 600; }
   .sidebar-empty { margin: 4px 12px; color: #c5b3cb; font-size: 11px; line-height: 1.4; }
+  .prototype-note { margin: 7px 12px 0; color: #c5b3cb; font-size: 10px; line-height: 1.4; }
 
   .avatar { position: relative; flex: none; display: inline-grid; place-items: center; border-radius: 7px; background: var(--avatar); color: white; font-size: 9px; font-weight: 750; letter-spacing: -.03em; }
   .avatar.tiny { width: 20px; height: 20px; border-radius: 5px; font-size: 7px; }
@@ -636,7 +983,9 @@
   .channel-title h1 span { color: #6a6770; font-size: 21px; font-weight: 400; }
   .channel-title p { margin: 0; color: #77737e; font-size: 12px; }
   .header-actions { display: flex; align-items: center; gap: 10px; color: #77737d; }
-  .availability-control, .availability-ready { border-radius: 5px; padding: 5px 7px; color: #936133; background: #fff4e6; font-size: 11px; font-weight: 700; }
+  .setup-control, .availability-control, .availability-ready { border-radius: 5px; padding: 5px 7px; color: #936133; background: #fff4e6; font-size: 11px; font-weight: 700; }
+  .setup-control { color: #5b4267; background: #f1eaf4; }
+  .setup-control:hover { background: #e7dbea; }
   .availability-control:hover { background: #ffe7cb; }
   .availability-ready { color: #34764a; background: #eaf7ed; }
   .member-stack { display: flex; align-items: center; padding: 3px 4px 3px 0; color: #68656e; background: transparent; font-size: 12px; font-weight: 650; }
@@ -653,6 +1002,24 @@
   .app-error { border: 1px solid #f1c5c6; color: #933b41; background: #fff4f4; }
   .availability-banner { border: 1px solid #f0d4b4; color: #815932; background: #fff8ee; }
   .availability-banner button { margin-left: 8px; border-radius: 4px; padding: 3px 6px; color: #815932; background: #f6dfc3; font-size: 11px; font-weight: 700; }
+  .workspace-setup { max-width: 920px; margin: 0 0 24px; border: 1px solid #e4dce8; border-radius: 9px; padding: 16px; background: #fcfbfd; }
+  .setup-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .setup-heading h2 { margin: 0 0 3px; color: #302a35; font-size: 15px; }
+  .setup-heading p, .form-copy { margin: 0; color: #77717c; font-size: 11px; line-height: 1.45; }
+  .setup-read-only { flex: none; border-radius: 4px; padding: 4px 6px; color: #8a6237; background: #fff0dc; font-size: 10px; font-weight: 700; }
+  .setup-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .setup-form { display: grid; gap: 7px; align-content: start; border: 1px solid #e7e1e9; border-radius: 7px; padding: 12px; background: #fff; }
+  .setup-form.invite-form { grid-column: span 2; }
+  .setup-form h3 { margin: 0; color: #423947; font-size: 13px; }
+  .setup-form label { color: #5c5562; font-size: 11px; font-weight: 700; }
+  .setup-form input, .setup-form select, .form-textarea { width: 100%; border: 1px solid #dcd6e0; border-radius: 5px; padding: 7px 8px; color: #39333d; background: #fff; font-size: 12px; }
+  .setup-form input:focus, .setup-form select:focus, .form-textarea:focus { outline: 2px solid rgba(111,72,135,.2); border-color: #8c6c9c; }
+  .setup-form input:disabled, .setup-form select:disabled, .form-textarea:disabled { cursor: not-allowed; color: #98929c; background: #f7f5f8; }
+  .form-textarea { min-height: 72px; height: 72px; resize: vertical; }
+  .form-error { margin: 0; color: #a23d43; font-size: 11px; line-height: 1.4; }
+  .form-submit { justify-self: start; border-radius: 5px; padding: 6px 9px; color: #fff; background: #4a895c; font-size: 11px; font-weight: 700; }
+  .form-submit:hover:not(:disabled) { background: #39764c; }
+  .form-submit:disabled { cursor: default; opacity: .55; }
   .welcome-block { padding: 0 0 27px; }
   .channel-symbol { display: grid; place-items: center; width: 47px; height: 47px; margin-bottom: 12px; border-radius: 11px; background: #f2eef5; color: #5d5363; font-size: 31px; font-weight: 340; }
   .welcome-block h2 { margin: 0 0 5px; color: #272530; font-size: 22px; letter-spacing: -.035em; }
@@ -676,10 +1043,13 @@
   .load-earlier:disabled { cursor: default; opacity: .7; }
 
   .composer-wrap { padding: 9px 37px 14px; }
-  .target-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 0 0 7px 2px; color: #88838d; font-size: 10px; }
-  .target-picker button { border: 1px solid #dfdbe2; border-radius: 10px; padding: 3px 7px; color: #77717d; background: #faf9fb; font-size: 10px; }
-  .target-picker button.targeted { border-color: #a58bb4; color: #553469; background: #f2eaf6; }
-  .target-picker button:disabled { cursor: default; opacity: .65; }
+  .target-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; margin: 0 0 7px; padding: 0; border: 0; color: #88838d; font-size: 10px; }
+  .target-picker legend { margin: 0 7px 0 2px; color: #68616c; font-size: 11px; font-weight: 700; }
+  .target-picker p { width: 100%; margin: 0 0 1px 2px; color: #8d8791; font-size: 10px; }
+  .target-option { display: flex; align-items: center; gap: 4px; border: 1px solid #dfdbe2; border-radius: 10px; padding: 3px 7px; color: #77717d; background: #faf9fb; font-size: 10px; }
+  .target-option.targeted { border-color: #a58bb4; color: #553469; background: #f2eaf6; }
+  .target-option input { width: 11px; height: 11px; margin: 0; accent-color: #6e4b80; }
+  .target-picker:disabled .target-option { cursor: default; opacity: .65; }
   .composer { overflow: hidden; border: 1px solid #dcd8e0; border-radius: 8px; box-shadow: 0 1px 2px rgba(25,15,32,.03); transition: border-color .15s, box-shadow .15s; }
   .composer.disabled { background: #f8f7f9; }
   .composer:focus-within { border-color: #7d608d; box-shadow: 0 0 0 2px rgba(111,72,135,.1); }
@@ -703,7 +1073,16 @@
   .members-panel header { display: flex; align-items: center; justify-content: space-between; margin: 0 5px 22px; }.members-panel h2 { margin: 0; font-size: 15px; letter-spacing: -.01em; }.members-panel header button { width: 23px; height: 23px; color: #79757e; background: transparent; font-size: 23px; font-weight: 300; line-height: 20px; }.members-panel header button:hover { color: #292630; }
   .member-search { display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 9px; border: 1px solid #dedbe2; border-radius: 6px; color: #94909a; }.member-search svg { width: 15px; height: 15px; }.member-search input { width: 100%; border: 0; outline: 0; color: #49454f; font-size: 12px; }.member-search input::placeholder { color: #a29ea6; }
   .members-label { margin: 25px 5px 10px; color: #98949d; font-size: 10px; font-weight: 750; letter-spacing: .04em; }.people-list { display: grid; gap: 3px; }.person { display: flex; align-items: center; width: 100%; min-height: 44px; padding: 5px; border-radius: 6px; background: transparent; text-align: left; }.person:hover { background: #f7f5f8; }.person-avatar { width: 31px; height: 31px; margin-right: 9px; font-size: 8px; }.person-copy { display: grid; gap: 2px; }.person-copy strong { color: #3a3740; font-size: 12px; font-weight: 700; }.person-copy small { color: #98949d; font-size: 10px; }.person .presence { border-color: #fff; }.person:hover .presence { border-color: #f7f5f8; }
+  .job-list { display: grid; gap: 6px; }
+  .job-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; border-radius: 6px; padding: 7px; background: #faf9fb; }
+  .job-row > div { display: grid; gap: 2px; min-width: 0; }
+  .job-row strong { color: #49414f; font-size: 11px; }
+  .job-row small { color: #8a8490; font-size: 10px; line-height: 1.35; }
+  .job-row .job-failure { color: #9c4a4f; }
+  .retry-job { flex: none; border-radius: 4px; padding: 4px 6px; color: #633f77; background: #eee3f3; font-size: 10px; font-weight: 700; }
+  .retry-job:hover { background: #e2d1ea; }
+  .retrying-job { color: #77717d; font-size: 10px; }
 
   @media (max-width: 1000px) { .app-shell { grid-template-columns: 225px minmax(0, 1fr); }.members-panel { position: absolute; z-index: 4; right: 0; top: 0; width: 268px; box-shadow: -8px 0 28px rgba(33,20,42,.12); }.messages-area { padding-right: 34px; padding-left: 34px; }.day-divider { margin-right: -34px; margin-left: -34px; } }
-  @media (max-width: 680px) { .app-shell { grid-template-columns: 64px minmax(0, 1fr); }.sidebar { padding: 15px 8px; }.workspace-heading { justify-content: center; padding: 0 0 17px; }.workspace-button > span:not(.workspace-mark), .workspace-button svg, .new-message, .nav-item { display: none; }.primary-nav { display: block; }.sidebar-divider { margin: 0 -8px 16px; }.section-heading { justify-content: center; padding: 0 0 6px; }.section-title { font-size: 0; }.section-title svg { width: 15px; height: 15px; }.add-button { display: none; }.channel, .dm { justify-content: center; padding: 5px; font-size: 0; }.channel .hash { font-size: 20px; }.unread, .presence { display: none; }.direct-section { padding-top: 4px; }.profile-row { padding-top: 9px; }.profile-button { justify-content: center; padding: 6px 0; }.profile-copy, .profile-button svg { display: none; }.channel-header { min-height: 68px; padding: 0 17px; }.channel-title p, .header-rule, .icon-button:nth-of-type(n+2) { display: none; }.channel-title h1 { font-size: 15px; }.messages-area { padding: 30px 19px 15px; }.day-divider { margin: 0 -19px 19px; }.welcome-block h2 { font-size: 19px; }.composer-wrap { padding: 8px 14px 12px; }.format-tools button:nth-of-type(n+3), .toolbar-line { display: none; }.member-stack .mini-avatar:not(:first-child) { display: none; }.members-panel { position: fixed; width: calc(100vw - 64px); } }
+  @media (max-width: 680px) { .app-shell { grid-template-columns: 64px minmax(0, 1fr); }.sidebar { padding: 15px 8px; }.workspace-heading { justify-content: center; padding: 0 0 17px; }.workspace-button > span:not(.workspace-mark), .workspace-button svg, .new-message, .nav-item { display: none; }.primary-nav { display: block; }.sidebar-divider { margin: 0 -8px 16px; }.section-heading { justify-content: center; padding: 0 0 6px; }.section-title { font-size: 0; }.section-title svg { width: 15px; height: 15px; }.add-button { display: none; }.channel, .dm { justify-content: center; padding: 5px; font-size: 0; }.channel .hash { font-size: 20px; }.unread, .presence { display: none; }.direct-section { padding-top: 4px; }.prototype-note { display: none; }.profile-row { padding-top: 9px; }.profile-button { justify-content: center; padding: 6px 0; }.profile-copy, .profile-button svg { display: none; }.channel-header { min-height: 68px; padding: 0 17px; }.channel-title p, .header-rule, .icon-button:nth-of-type(n+2) { display: none; }.channel-title h1 { font-size: 15px; }.messages-area { padding: 30px 19px 15px; }.day-divider { margin: 0 -19px 19px; }.welcome-block h2 { font-size: 19px; }.workspace-setup { padding: 12px; }.setup-grid { grid-template-columns: 1fr; }.setup-form.invite-form { grid-column: auto; }.setup-heading { display: grid; }.composer-wrap { padding: 8px 14px 12px; }.format-tools button:nth-of-type(n+3), .toolbar-line { display: none; }.member-stack .mini-avatar:not(:first-child) { display: none; }.members-panel { position: fixed; width: calc(100vw - 64px); } }
 </style>
