@@ -85,6 +85,14 @@ typed values. Delivery-cursor advancement is a separate guarded update: the
 target must be a later, existing `message` event in that session's channel, so
 callers cannot advance a cursor to a tool or lifecycle event.
 
+For a running turn, the repository also owns three guarded immediate
+transactions: prompt-acceptance cursor advancement, compact normalized tool
+lifecycle appends, and terminal success or failure. Terminal success inserts
+the final agent message before `turn_finished`, then commits job completion and
+an idle session together. Terminal failure inserts only `turn_failed` with a
+fixed `SanitizedFailure`, then commits failed job and session states; it never
+receives live delta text or provider diagnostics.
+
 # Related documents
 
 - [Embedded SQLite migrations](./database-migrations.md) - The schema and

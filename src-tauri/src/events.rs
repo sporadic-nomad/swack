@@ -92,6 +92,15 @@ pub trait FrontendEventEmitter: Send + Sync {
     /// Emits one agent-job state that has already committed.
     fn emit_agent_job_updated(&self, payload: AgentJobUpdatedEvent) -> FrontendEventEmission;
 
+    /// Emits a non-durable text delta while a running agent turn produces it.
+    ///
+    /// Implementations that only observe durable state can retain the default
+    /// dropped receipt. Runtime-owned emitters override this to forward the
+    /// value without inserting it into the canonical transcript.
+    fn emit_agent_output(&self, _payload: AgentOutputEvent) -> FrontendEventEmission {
+        FrontendEventEmission::Dropped
+    }
+
     /// Emits one agent-session state that has already committed.
     fn emit_agent_session_updated(
         &self,
@@ -109,6 +118,10 @@ impl<R: Runtime> FrontendEventEmitter for AppHandle<R> {
 
     fn emit_agent_job_updated(&self, payload: AgentJobUpdatedEvent) -> FrontendEventEmission {
         emit_agent_job_updated_after_commit(self, payload)
+    }
+
+    fn emit_agent_output(&self, payload: AgentOutputEvent) -> FrontendEventEmission {
+        emit_agent_output(self, payload)
     }
 
     fn emit_agent_session_updated(

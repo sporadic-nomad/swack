@@ -51,8 +51,8 @@ registration is RAII-scoped to the adapter turn and is rejected when shutdown
 or a worker replacement has already occurred. Application shutdown first
 stops new wakes, then cancels worker tasks and kills/reaps all registered
 children. This cleanup intentionally does not write a terminal job outcome;
-durable startup recovery remains the authority for interrupted work until the
-terminal lifecycle task exists.
+durable startup recovery remains the authority for work interrupted by process
+shutdown.
 
 ## Related concepts
 
@@ -62,3 +62,5 @@ terminal lifecycle task exists.
   Service notifications occur only after queued jobs commit.
 - [Codex adapter process boundary](./codex-adapter-process-boundary.md) - The
   narrow, fakeable provider invocation boundary used by a running worker.
+- [Durable agent turn outcomes](./agent-turn-outcomes.md) - Prompt acceptance,
+  transient output, and the terminal transactions a worker commits.

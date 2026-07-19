@@ -49,6 +49,13 @@ const SESSION_UNAVAILABLE_TOKEN_GAP: u8 = 6;
 /// form keeps provider stdout out of service and frontend boundaries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentEvent {
+    /// The adapter has successfully written and closed the prepared prompt.
+    ///
+    /// This is an internal runtime acknowledgement rather than provider
+    /// output. The runtime advances its durable delivery cursor only after
+    /// receiving it, so spawn and stdin failures cannot acknowledge context
+    /// that Codex never accepted.
+    PromptAccepted,
     SessionEstablished {
         provider_session_id: String,
     },
@@ -323,6 +330,7 @@ impl CodingAgentAdapter for CodexAdapter {
                 return Err(stderr_diagnostic.prefer_session_unavailable(error));
             }
             drop(stdin);
+            sink.emit(AgentEvent::PromptAccepted)?;
 
             let normalized_output = match await_reader_task(stdout_task).await {
                 Ok(normalized_output) => normalized_output,

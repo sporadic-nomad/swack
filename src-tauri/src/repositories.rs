@@ -14,7 +14,9 @@ use crate::domain::{
     AgentUser, AgentUserId, AgentUserSummary, AppError, AppResult, Channel, ChannelEvent,
     ChannelEventId, ChannelEventPage, ChannelEventPayload, ChannelId, ChannelMember,
     ChannelMemberSummary, ChannelSummary, EventAuthorType, EventPageDirection, EventPageRequest,
-    Provider, SanitizedFailure, Timestamp, TurnInterruptedEventPayload,
+    MessageEventPayload, Provider, SanitizedFailure, Timestamp, ToolFinishedEventPayload,
+    ToolOutcome, ToolStartedEventPayload, TurnFailedEventPayload, TurnFinishedEventPayload,
+    TurnInterruptedEventPayload,
 };
 
 /// A channel directory already canonicalized and approved by the channel service.
@@ -185,6 +187,50 @@ pub struct ClaimedAgentJob {
     pub session: AgentSession,
 }
 
+/// The records committed when a running turn accepts its prepared prompt.
+///
+/// A delivery cursor has meaning only after the adapter has successfully
+/// written and closed stdin. This result is emitted after its transaction has
+/// committed, never as evidence that the provider completed the turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptedTurnInput {
+    pub session: AgentSession,
+}
+
+/// A compact, already-normalized tool event emitted by a running adapter.
+///
+/// The repository owns the translation to a canonical system event so callers
+/// cannot accidentally persist provider command text, arguments, or output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentToolLifecycle {
+    Started {
+        tool_name: String,
+        label: String,
+    },
+    Finished {
+        tool_name: String,
+        label: String,
+        outcome: ToolOutcome,
+    },
+}
+
+/// The durable records committed when a running turn completes successfully.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedAgentTurn {
+    pub message: ChannelEvent,
+    pub turn_finished: ChannelEvent,
+    pub job: AgentJob,
+    pub session: AgentSession,
+}
+
+/// The durable records committed when a running turn fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedAgentTurn {
+    pub turn_failed: ChannelEvent,
+    pub job: AgentJob,
+    pub session: AgentSession,
+}
+
 /// Durable records changed by one startup interruption recovery action.
 ///
 /// The database initializer performs every recovery action in one transaction,
@@ -200,14 +246,17 @@ pub struct StartupRecoveryRecord {
 
 impl AgentSessionTransition {
     fn validate(&self) -> AppResult<()> {
-        if self
-            .provider_session_id
-            .as_deref()
-            .is_some_and(|provider_session_id| provider_session_id.trim().is_empty())
-        {
-            return Err(AppError::validation_with_message(
-                "The provider session ID is invalid.",
-            ));
+        if let Some(provider_session_id) = &self.provider_session_id {
+            if provider_session_id.is_empty()
+                || provider_session_id.len() > 512
+                || provider_session_id != provider_session_id.trim()
+                || provider_session_id.starts_with('-')
+                || provider_session_id.chars().any(char::is_control)
+            {
+                return Err(AppError::validation_with_message(
+                    "The provider session ID is invalid.",
+                ));
+            }
         }
 
         Ok(())
@@ -1052,6 +1101,335 @@ pub async fn mark_claimed_agent_job_running(
     }))
 }
 
+/// Records that a running adapter accepted its complete prepared prompt.
+///
+/// The worker supplies only values derived from its durable prepared turn. A
+/// guarded immediate transaction confirms that the same job and session still
+/// own the running slot before moving the message-only delivery cursor. When
+/// the prepared turn has no new messages, there is intentionally no cursor
+/// write or frontend notification to make.
+pub async fn accept_running_agent_turn_input(
+    pool: &SqlitePool,
+    claim: &ClaimedAgentJob,
+    expected_last_delivered_seq: u64,
+    delivered_through_seq: Option<u64>,
+    accepted_at: Timestamp,
+) -> AppResult<Option<AcceptedTurnInput>> {
+    let Some(delivered_through_seq) = delivered_through_seq else {
+        return Ok(None);
+    };
+
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+    let job = get_agent_job_in_transaction(&mut transaction, claim.job.id).await?;
+    let session =
+        get_agent_session_by_id_in_transaction(&mut transaction, claim.session.id).await?;
+    ensure_running_claim(&job, &session, claim)?;
+    if session.last_delivered_seq != expected_last_delivered_seq {
+        return Err(AppError::conflict());
+    }
+
+    let advanced = advance_agent_session_delivery_cursor(
+        &mut transaction,
+        session.id,
+        expected_last_delivered_seq,
+        delivered_through_seq,
+        &accepted_at,
+    )
+    .await?;
+    if !advanced {
+        return Err(AppError::conflict());
+    }
+
+    let accepted_session = AgentSession {
+        last_delivered_seq: delivered_through_seq,
+        updated_at: accepted_at,
+        ..session
+    };
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(Some(AcceptedTurnInput {
+        session: accepted_session,
+    }))
+}
+
+/// Persists one compact normalized tool lifecycle event for a running turn.
+///
+/// The adapter never supplies a canonical payload directly. The repository
+/// attaches the durable session and job identities, uses a system author, and
+/// rejects a stale worker after the turn is no longer running.
+pub async fn append_running_agent_tool_lifecycle(
+    pool: &SqlitePool,
+    claim: &ClaimedAgentJob,
+    lifecycle: AgentToolLifecycle,
+    occurred_at: Timestamp,
+) -> AppResult<ChannelEvent> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+    let job = get_agent_job_in_transaction(&mut transaction, claim.job.id).await?;
+    let session =
+        get_agent_session_by_id_in_transaction(&mut transaction, claim.session.id).await?;
+    ensure_running_claim(&job, &session, claim)?;
+
+    let payload = match lifecycle {
+        AgentToolLifecycle::Started { tool_name, label } => {
+            ChannelEventPayload::ToolStarted(ToolStartedEventPayload {
+                agent_session_id: session.id,
+                agent_job_id: job.id,
+                tool_name,
+                label,
+            })
+        }
+        AgentToolLifecycle::Finished {
+            tool_name,
+            label,
+            outcome,
+        } => ChannelEventPayload::ToolFinished(ToolFinishedEventPayload {
+            agent_session_id: session.id,
+            agent_job_id: job.id,
+            tool_name,
+            label,
+            outcome,
+        }),
+    };
+    let event = append_channel_event(
+        &mut transaction,
+        &NewChannelEvent {
+            id: ChannelEventId::new(),
+            channel_id: session.channel_id,
+            author_type: EventAuthorType::System,
+            author_agent_user_id: None,
+            payload,
+            created_at: occurred_at,
+        },
+    )
+    .await?;
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(event)
+}
+
+/// Atomically records the final durable outcome of a successful running turn.
+///
+/// The final agent message is inserted exactly once, followed by the matching
+/// system lifecycle event. Job completion and the session's idle state commit
+/// with those events, so frontend notifications can never expose a partially
+/// completed turn.
+pub async fn complete_running_agent_turn(
+    pool: &SqlitePool,
+    claim: &ClaimedAgentJob,
+    final_text: String,
+    newly_reported_provider_session_id: Option<String>,
+    completed_at: Timestamp,
+) -> AppResult<CompletedAgentTurn> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+    let job = get_agent_job_in_transaction(&mut transaction, claim.job.id).await?;
+    let session =
+        get_agent_session_by_id_in_transaction(&mut transaction, claim.session.id).await?;
+    ensure_running_claim(&job, &session, claim)?;
+
+    let message = append_channel_event(
+        &mut transaction,
+        &NewChannelEvent {
+            id: ChannelEventId::new(),
+            channel_id: session.channel_id,
+            author_type: EventAuthorType::AgentUser,
+            author_agent_user_id: Some(session.agent_user_id),
+            payload: ChannelEventPayload::Message(MessageEventPayload {
+                text: final_text,
+                target_agent_user_ids: Vec::new(),
+            }),
+            created_at: completed_at.clone(),
+        },
+    )
+    .await?;
+    let turn_finished = append_channel_event(
+        &mut transaction,
+        &NewChannelEvent {
+            id: ChannelEventId::new(),
+            channel_id: session.channel_id,
+            author_type: EventAuthorType::System,
+            author_agent_user_id: None,
+            payload: ChannelEventPayload::TurnFinished(TurnFinishedEventPayload {
+                agent_session_id: session.id,
+                agent_job_id: job.id,
+                trigger_event_seq: job.trigger_event_seq,
+            }),
+            created_at: completed_at.clone(),
+        },
+    )
+    .await?;
+    let job_changed = transition_agent_job(
+        &mut transaction,
+        job.id,
+        &AgentJobTransition {
+            expected_status: AgentJobStatus::Running,
+            next_status: AgentJobStatus::Completed,
+            attempt_count: job.attempt_count,
+            failure: None,
+            started_at: job.started_at.clone(),
+            finished_at: Some(completed_at.clone()),
+        },
+    )
+    .await?;
+    if !job_changed {
+        return Err(AppError::conflict());
+    }
+
+    let provider_session_id =
+        newly_reported_provider_session_id.or(session.provider_session_id.clone());
+    let session_changed = transition_agent_session(
+        &mut transaction,
+        session.id,
+        &AgentSessionTransition {
+            expected_status: AgentSessionStatus::Running,
+            next_status: AgentSessionStatus::Idle,
+            provider_session_id: provider_session_id.clone(),
+            last_completed_turn_seq: Some(job.trigger_event_seq),
+            updated_at: completed_at.clone(),
+        },
+    )
+    .await?;
+    if !session_changed {
+        return Err(AppError::conflict());
+    }
+
+    let completed_job = AgentJob {
+        status: AgentJobStatus::Completed,
+        failure: None,
+        finished_at: Some(completed_at.clone()),
+        ..job
+    };
+    let completed_session = AgentSession {
+        provider_session_id,
+        status: AgentSessionStatus::Idle,
+        last_completed_turn_seq: Some(completed_job.trigger_event_seq),
+        updated_at: completed_at,
+        ..session
+    };
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(CompletedAgentTurn {
+        message,
+        turn_finished,
+        job: completed_job,
+        session: completed_session,
+    })
+}
+
+/// Atomically records the finite, sanitized failure of a running turn.
+///
+/// No text delta or provider diagnostic enters this transaction. Later queued
+/// jobs remain queued because the session changes to `failed`, which makes the
+/// FIFO claim query refuse dispatch until explicit retry returns it to queued.
+pub async fn fail_running_agent_turn(
+    pool: &SqlitePool,
+    claim: &ClaimedAgentJob,
+    failure: SanitizedFailure,
+    failed_at: Timestamp,
+) -> AppResult<FailedAgentTurn> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+    let job = get_agent_job_in_transaction(&mut transaction, claim.job.id).await?;
+    let session =
+        get_agent_session_by_id_in_transaction(&mut transaction, claim.session.id).await?;
+    ensure_running_claim(&job, &session, claim)?;
+
+    let turn_failed = append_channel_event(
+        &mut transaction,
+        &NewChannelEvent {
+            id: ChannelEventId::new(),
+            channel_id: session.channel_id,
+            author_type: EventAuthorType::System,
+            author_agent_user_id: None,
+            payload: ChannelEventPayload::TurnFailed(TurnFailedEventPayload {
+                agent_session_id: session.id,
+                agent_job_id: job.id,
+                trigger_event_seq: job.trigger_event_seq,
+                failure: failure.clone(),
+            }),
+            created_at: failed_at.clone(),
+        },
+    )
+    .await?;
+    let job_changed = transition_agent_job(
+        &mut transaction,
+        job.id,
+        &AgentJobTransition {
+            expected_status: AgentJobStatus::Running,
+            next_status: AgentJobStatus::Failed,
+            attempt_count: job.attempt_count,
+            failure: Some(failure.clone()),
+            started_at: job.started_at.clone(),
+            finished_at: Some(failed_at.clone()),
+        },
+    )
+    .await?;
+    if !job_changed {
+        return Err(AppError::conflict());
+    }
+    let session_changed = transition_agent_session(
+        &mut transaction,
+        session.id,
+        &AgentSessionTransition {
+            expected_status: AgentSessionStatus::Running,
+            next_status: AgentSessionStatus::Failed,
+            provider_session_id: session.provider_session_id.clone(),
+            last_completed_turn_seq: session.last_completed_turn_seq,
+            updated_at: failed_at.clone(),
+        },
+    )
+    .await?;
+    if !session_changed {
+        return Err(AppError::conflict());
+    }
+
+    let failed_job = AgentJob {
+        status: AgentJobStatus::Failed,
+        failure: Some(failure),
+        finished_at: Some(failed_at.clone()),
+        ..job
+    };
+    let failed_session = AgentSession {
+        status: AgentSessionStatus::Failed,
+        updated_at: failed_at,
+        ..session
+    };
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(FailedAgentTurn {
+        turn_failed,
+        job: failed_job,
+        session: failed_session,
+    })
+}
+
+fn ensure_running_claim(
+    job: &AgentJob,
+    session: &AgentSession,
+    claim: &ClaimedAgentJob,
+) -> AppResult<()> {
+    if job.id != claim.job.id
+        || job.agent_session_id != session.id
+        || session.id != claim.session.id
+        || job.status != AgentJobStatus::Running
+        || session.status != AgentSessionStatus::Running
+    {
+        return Err(AppError::conflict());
+    }
+
+    Ok(())
+}
+
 /// Reads completed chat messages after a session's durable delivery cursor.
 ///
 /// Lifecycle, tool, failure, and system payloads are intentionally omitted.
@@ -1675,7 +2053,37 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::domain::{AgentFailureCode, MessageEventPayload, TurnStartedEventPayload};
+    use crate::domain::{
+        AgentFailureCode, ChannelEventType, MessageEventPayload, TurnStartedEventPayload,
+    };
+
+    #[test]
+    fn session_transitions_reject_provider_session_ids_codex_cannot_resume() {
+        for provider_session_id in [" provider-session", "provider-session ", "-option"] {
+            assert!(
+                AgentSessionTransition {
+                    expected_status: AgentSessionStatus::Running,
+                    next_status: AgentSessionStatus::Idle,
+                    provider_session_id: Some(provider_session_id.to_owned()),
+                    last_completed_turn_seq: Some(1),
+                    updated_at: timestamp(1),
+                }
+                .validate()
+                .is_err(),
+                "{provider_session_id:?} must not become durable provider state"
+            );
+        }
+
+        assert!(AgentSessionTransition {
+            expected_status: AgentSessionStatus::Running,
+            next_status: AgentSessionStatus::Idle,
+            provider_session_id: Some("provider-session".to_owned()),
+            last_completed_turn_seq: Some(1),
+            updated_at: timestamp(1),
+        }
+        .validate()
+        .is_ok());
+    }
 
     #[tokio::test]
     async fn agent_users_insert_and_list_with_uuid_tie_breaking() {
@@ -2221,6 +2629,110 @@ mod tests {
                 .id,
             first_session.id
         );
+    }
+
+    #[tokio::test]
+    async fn accepted_and_completed_running_turn_commits_cursor_message_lifecycle_and_state_together(
+    ) {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, agent, session) = create_invited_session(&pool).await;
+        let prompt_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "Please implement this.", 3),
+        )
+        .await
+        .expect("prompt message should persist");
+        let queued_job = insert_queued_job(&pool, session.id, prompt_message.seq, 4).await;
+        let claim = claim_oldest_queued_agent_job(&pool, session.id, timestamp(5))
+            .await
+            .expect("job claim should succeed")
+            .expect("queued job should be claimed");
+        let running = mark_claimed_agent_job_running(&pool, claim, timestamp(6))
+            .await
+            .expect("running transition should succeed")
+            .expect("claimed job should become running");
+
+        let accepted = accept_running_agent_turn_input(
+            &pool,
+            &running,
+            0,
+            Some(prompt_message.seq),
+            timestamp(7),
+        )
+        .await
+        .expect("accepted prompt should move the message cursor")
+        .expect("the prepared turn contained one message");
+        assert_eq!(accepted.session.last_delivered_seq, prompt_message.seq);
+        let tool_event = append_running_agent_tool_lifecycle(
+            &pool,
+            &running,
+            AgentToolLifecycle::Started {
+                tool_name: "command".to_owned(),
+                label: "Running command".to_owned(),
+            },
+            timestamp(8),
+        )
+        .await
+        .expect("normalized tool lifecycle should persist");
+        assert!(matches!(
+            tool_event.payload,
+            ChannelEventPayload::ToolStarted(_)
+        ));
+
+        let completed = complete_running_agent_turn(
+            &pool,
+            &running,
+            "Implemented it.".to_owned(),
+            Some("safe-provider-session".to_owned()),
+            timestamp(9),
+        )
+        .await
+        .expect("terminal success should commit atomically");
+        assert_eq!(completed.job.id, queued_job.id);
+        assert_eq!(completed.job.status, AgentJobStatus::Completed);
+        assert_eq!(completed.session.status, AgentSessionStatus::Idle);
+        assert_eq!(
+            completed.session.last_completed_turn_seq,
+            Some(prompt_message.seq)
+        );
+        assert_eq!(
+            completed.session.provider_session_id.as_deref(),
+            Some("safe-provider-session")
+        );
+
+        let page = list_channel_event_page(
+            &pool,
+            channel.id,
+            &EventPageRequest {
+                cursor: None,
+                direction: EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .expect("committed turn events should list");
+        assert_eq!(
+            page.events
+                .iter()
+                .map(ChannelEvent::event_type)
+                .collect::<Vec<_>>(),
+            vec![
+                ChannelEventType::Message,
+                ChannelEventType::ToolStarted,
+                ChannelEventType::Message,
+                ChannelEventType::TurnFinished,
+            ],
+            "final message precedes its terminal lifecycle record"
+        );
+        assert!(matches!(
+            &page.events[2],
+            ChannelEvent {
+                author_type: EventAuthorType::AgentUser,
+                author_agent_user_id: Some(author_id),
+                payload: ChannelEventPayload::Message(MessageEventPayload { text, target_agent_user_ids }),
+                ..
+            } if *author_id == agent.id && text == "Implemented it." && target_agent_user_ids.is_empty()
+        ));
     }
 
     async fn open_repository_test_database() -> (TempDir, SqlitePool) {

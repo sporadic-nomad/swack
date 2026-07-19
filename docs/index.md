@@ -30,3 +30,6 @@ decisions that should remain discoverable across implementation work.
 * [Per-session runtime worker ownership](./runtime-worker-ownership.md) -
   In-memory worker wake coalescing with SQLite-backed FIFO job claims and
   independent session concurrency.
+* [Durable agent turn outcomes](./agent-turn-outcomes.md) - Prompt-delivery
+  acknowledgement plus atomic durable success, tool lifecycle, and failure
+  transitions.
