@@ -1,0 +1,11 @@
+{"type":"thread.started","thread_id":"0197e716-6578-74a0-b1d1-17f5f961ed3a"}
+{"type":"item.started","item":{"id":"command-1","type":"command_execution","command":"provider command is never forwarded","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"command-1","type":"command_execution","command":"provider command is never forwarded","aggregated_output":"provider output is never forwarded","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"file-1","type":"file_change","changes":[{"path":"private-path","kind":"update"}],"status":"failed"}}
+{"type":"item.started","item":{"id":"mcp-1","type":"mcp_tool_call","server":"provider-server","tool":"provider-tool","arguments":{"private":"never-forwarded"},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"mcp-1","type":"mcp_tool_call","server":"provider-server","tool":"provider-tool","arguments":{"private":"never-forwarded"},"result":{"content":[{"type":"text","text":"never-forwarded"}],"_meta":null,"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.started","item":{"id":"collab-1","type":"collab_tool_call","tool":"spawn_agent","sender_thread_id":"sender-thread","receiver_thread_ids":["receiver-thread"],"prompt":"never-forwarded","agents_states":{},"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"collab-1","type":"collab_tool_call","tool":"spawn_agent","sender_thread_id":"sender-thread","receiver_thread_ids":["receiver-thread"],"prompt":"never-forwarded","agents_states":{"receiver-thread":{"status":"completed","message":null}},"status":"completed"}}
+{"type":"item.started","item":{"id":"web-1","type":"web_search","query":"private query","action":{"type":"other"}}}
+{"type":"item.completed","item":{"id":"web-1","type":"web_search","query":"private query","action":{"type":"search","query":"private query","queries":["private query"]}}}
+{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":2,"output_tokens":3,"reasoning_output_tokens":1}}

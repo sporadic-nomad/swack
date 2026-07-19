@@ -53,6 +53,40 @@ session establishment, text deltas, and tool lifecycle status. The runtime
 will decide which records are transient and which compact records become
 durable state; raw provider stdout and stderr do not cross this boundary.
 
+# Bounded JSONL output
+
+The adapter starts separate stdout and stderr drains before writing and closing
+the stdin prompt, so provider startup output cannot fill a pipe and block the
+prompt write. Stdout is read incrementally as JSONL with a 64 KiB line limit
+and a 1 MiB total limit.
+Malformed JSON, a malformed known event, or either limit becomes the finite
+`OutputInvalid` or `OutputLimitExceeded` adapter error; raw lines are discarded
+immediately after parsing.
+
+The installed `codex-cli 0.144.5` protocol supplies `thread.started`,
+`item.*`, `turn.completed`, `turn.failed`, and `error` records. The adapter
+keeps only the bounded session ID and final agent message. It emits text solely
+as transient `TextDelta` records, maps supported tool item types to static
+compact labels, and emits finite completion/failure categories. It never reads
+command text, aggregated tool output, MCP arguments/results, or other
+provider-only fields into normalized events. Unknown well-formed event types
+are debug-logged and ignored so a compatible newer CLI event cannot fail an
+otherwise healthy turn.
+
+Stderr is consumed in fixed-size chunks. It produces only a fixed diagnostic
+summary for debug logging and a finite error category; no stderr excerpt,
+normalized tail, or arbitrary token is kept, persisted, or sent to the
+frontend. For an `exec resume` invocation only, a finite-state matcher
+recognizes a nearby missing saved session, thread, or conversation pattern
+(rather than generic resume, authentication, or configuration errors) and
+returns `SessionUnavailable`, allowing the runtime to rebuild the provider
+session on the next task. The same provider text from a new `exec` invocation
+remains `ProcessFailed`.
+
+# Citations
+
+- [Codex exec JSONL event schema for version 0.144.5](https://github.com/openai/codex/blob/rust-v0.144.5/codex-rs/exec/src/exec_events.rs)
+
 # Related documents
 
 - [Launch-scoped Codex availability](./codex-availability.md) - Trusted

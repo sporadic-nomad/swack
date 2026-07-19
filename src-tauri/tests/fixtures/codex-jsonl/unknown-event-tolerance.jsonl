@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"0197e716-6578-74a0-b1d1-17f5f961ed3a"}
+{"type":"future.event","opaque_provider_field":{"nested":"ignored"}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Healthy after an unknown event."}}
+{"type":"turn.completed","usage":{"input_tokens":5,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}

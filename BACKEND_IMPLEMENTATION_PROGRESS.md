@@ -35,7 +35,7 @@ implementation contract remains [BACKEND_IMPLEMENTATION_PLAN.md](./BACKEND_IMPLE
 | [015](./backend-implementation-tasks/015.md) | complete | Codex | Commit `3046c18`; full Rust and frontend validation passed. |
 | [016](./backend-implementation-tasks/016.md) | complete | Codex | Commit `b1fd9d2`; full Rust and frontend validation passed. |
 | [017](./backend-implementation-tasks/017.md) | complete | Codex | Commit `1436681`; full Rust and frontend validation passed. |
-| [018](./backend-implementation-tasks/018.md) | not_started | — | — |
+| [018](./backend-implementation-tasks/018.md) | in_progress | Codex | Implementing bounded JSONL normalization and adapter process diagnostics. |
 | [019](./backend-implementation-tasks/019.md) | not_started | — | — |
 | [020](./backend-implementation-tasks/020.md) | not_started | — | — |
 | [021](./backend-implementation-tasks/021.md) | not_started | — | — |

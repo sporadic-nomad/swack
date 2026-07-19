@@ -1,0 +1,2 @@
+{"type":"thread.started","thread_id":"0197e716-6578-74a0-b1d1-17f5f961ed3a"}
+{"type":"turn.failed","error":{"message":"Could not resume the saved session: session not found."}}

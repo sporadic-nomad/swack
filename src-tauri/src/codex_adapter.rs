@@ -13,7 +13,7 @@ use std::{
 };
 
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     sync::mpsc,
 };
@@ -36,6 +36,11 @@ const CODEX_DIRECTORY_ARGUMENT: &str = "--cd";
 const STDIN_PROMPT_ARGUMENT: &str = "-";
 const MAX_MODEL_LENGTH: usize = 256;
 const MAX_PROVIDER_SESSION_ID_LENGTH: usize = 512;
+const MAX_STDOUT_LINE_BYTES: usize = 64 * 1024;
+const MAX_STDOUT_TOTAL_BYTES: usize = 1024 * 1024;
+const MAX_TEXT_DELTA_BYTES: usize = 32 * 1024;
+const STDERR_READ_BUFFER_BYTES: usize = 4096;
+const SESSION_UNAVAILABLE_TOKEN_GAP: u8 = 6;
 
 /// The provider-neutral stream records an adapter can publish while a turn runs.
 ///
@@ -57,6 +62,10 @@ pub enum AgentEvent {
         tool_name: String,
         label: String,
         outcome: ToolOutcome,
+    },
+    TurnCompleted,
+    TurnFailed {
+        failure_code: AgentFailureCode,
     },
 }
 
@@ -126,11 +135,11 @@ impl AgentError {
     }
 }
 
-/// The terminal provider data a runtime needs to finalize one successful turn.
+/// The bounded terminal provider data a runtime needs to finalize one successful turn.
 ///
-/// The fixed process boundary returns an empty value until task 018 adds the
-/// bounded JSONL normalizer that extracts the final response and provider
-/// session identifier.
+/// `final_text` is extracted only from a bounded `agent_message` JSONL item;
+/// it is not raw stdout. The runtime remains solely responsible for deciding
+/// whether that text becomes a canonical message in a later task.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TurnResult {
     pub provider_session_id: Option<String>,
@@ -189,10 +198,8 @@ impl CodexAdapter {
         let mut command = command_spec.into_command();
         command
             .stdin(Stdio::piped())
-            // Task 018 replaces these null sinks with bounded, separately
-            // parsed stdout/stderr pipes before runtime dispatch is enabled.
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         command.spawn().map_err(|_| AgentError::ProcessStartFailed)
@@ -204,29 +211,934 @@ impl CodingAgentAdapter for CodexAdapter {
         &'a self,
         session: &'a AgentSession,
         turn: PreparedTurn,
-        _sink: AgentEventSink,
+        sink: AgentEventSink,
     ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
         Box::pin(async move {
             let prompt = render_prepared_turn_prompt(&turn);
+            let is_resumed_session = session.provider_session_id.is_some();
             let mut child = self.spawn_turn(session, &turn).await?;
+            // Begin draining both output pipes before writing stdin. Codex can
+            // report startup diagnostics before it has consumed the prompt;
+            // delaying either drain could fill a pipe and deadlock the write.
+            let Some(stdout) = child.stdout.take() else {
+                terminate_child(&mut child).await;
+                return Err(AgentError::ProcessFailed);
+            };
+            let Some(stderr) = child.stderr.take() else {
+                drop(stdout);
+                terminate_child(&mut child).await;
+                return Err(AgentError::ProcessFailed);
+            };
+            // Completion is deliberately retained by the stdout normalizer
+            // until both readers and the process itself have succeeded.
+            // Other live events can continue to use the cloned sink.
+            let stdout_task = tokio::spawn(consume_codex_stdout(
+                stdout,
+                sink.clone(),
+                is_resumed_session,
+            ));
+            let stderr_task = tokio::spawn(consume_codex_stderr(stderr, is_resumed_session));
+
             let Some(mut stdin) = child.stdin.take() else {
-                return Err(AgentError::PromptWriteFailed);
+                let stderr_diagnostic =
+                    abort_child_and_join_readers(&mut child, stdout_task, stderr_task).await;
+                stderr_diagnostic.log_failure_summary();
+                return Err(
+                    stderr_diagnostic.prefer_session_unavailable(AgentError::PromptWriteFailed)
+                );
             };
 
             if let Err(error) = write_and_close_prompt(&mut stdin, &prompt).await {
-                let _ = child.kill().await;
-                return Err(error);
+                drop(stdin);
+                let stderr_diagnostic =
+                    abort_child_and_join_readers(&mut child, stdout_task, stderr_task).await;
+                stderr_diagnostic.log_failure_summary();
+                return Err(stderr_diagnostic.prefer_session_unavailable(error));
             }
             drop(stdin);
 
-            let exit_status = child.wait().await.map_err(|_| AgentError::ProcessFailed)?;
-            if !exit_status.success() {
-                return Err(AgentError::ProcessFailed);
-            }
+            let normalized_output = match await_reader_task(stdout_task).await {
+                Ok(normalized_output) => normalized_output,
+                Err(error) => {
+                    let stderr_diagnostic =
+                        abort_child_and_join_stderr(&mut child, stderr_task).await;
+                    stderr_diagnostic.log_failure_summary();
+                    return Err(stderr_diagnostic.prefer_session_unavailable(error));
+                }
+            };
 
-            Ok(TurnResult::default())
+            let stderr_diagnostic = match await_reader_task(stderr_task).await {
+                Ok(stderr_diagnostic) => stderr_diagnostic,
+                Err(error) => {
+                    terminate_child(&mut child).await;
+                    return Err(error);
+                }
+            };
+            let exit_status = match child.wait().await {
+                Ok(exit_status) => exit_status,
+                Err(_) => {
+                    terminate_child(&mut child).await;
+                    return Err(AgentError::ProcessFailed);
+                }
+            };
+            finalize_turn_after_process_exit(
+                normalized_output,
+                stderr_diagnostic,
+                exit_status.success(),
+                &sink,
+            )
         })
     }
+}
+
+/// Terminates and reaps a child after an adapter error.
+///
+/// `kill_on_drop` covers future cancellation; explicit error paths use this
+/// helper so that both output drains see EOF before their tasks are joined.
+async fn terminate_child(child: &mut Child) {
+    if child.try_wait().ok().flatten().is_none() {
+        let _ = child.kill().await;
+    }
+    let _ = child.wait().await;
+}
+
+/// Stops a child before joining both output readers, preventing either pipe
+/// from holding the process open after a prompt-write failure.
+async fn abort_child_and_join_readers(
+    child: &mut Child,
+    stdout_task: tokio::task::JoinHandle<Result<NormalizedTurnOutput, AgentError>>,
+    stderr_task: tokio::task::JoinHandle<Result<StderrDiagnostic, AgentError>>,
+) -> StderrDiagnostic {
+    terminate_child(child).await;
+    let _ = await_reader_task(stdout_task).await;
+    await_reader_task(stderr_task).await.unwrap_or_default()
+}
+
+/// Stops a child before joining its remaining stderr reader after stdout has
+/// already failed and stopped consuming input.
+async fn abort_child_and_join_stderr(
+    child: &mut Child,
+    stderr_task: tokio::task::JoinHandle<Result<StderrDiagnostic, AgentError>>,
+) -> StderrDiagnostic {
+    terminate_child(child).await;
+    await_reader_task(stderr_task).await.unwrap_or_default()
+}
+
+/// Reads Codex's stdout as a bounded JSONL stream and emits only normalized data.
+///
+/// The reader owns a fixed-size read buffer, one bounded line, and one bounded
+/// terminal result. Raw lines are parsed and immediately discarded.
+async fn consume_codex_stdout<R>(
+    mut reader: R,
+    sink: AgentEventSink,
+    is_resumed_session: bool,
+) -> Result<NormalizedTurnOutput, AgentError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut read_buffer = [0_u8; STDERR_READ_BUFFER_BYTES];
+    let mut line = Vec::new();
+    let mut total_bytes = 0_usize;
+    let mut output = NormalizedTurnOutput::default();
+
+    loop {
+        let read = reader
+            .read(&mut read_buffer)
+            .await
+            .map_err(|_| AgentError::ProcessFailed)?;
+        if read == 0 {
+            break;
+        }
+
+        for byte in &read_buffer[..read] {
+            total_bytes = total_bytes.saturating_add(1);
+            if total_bytes > MAX_STDOUT_TOTAL_BYTES {
+                return Err(AgentError::OutputLimitExceeded);
+            }
+
+            if *byte == b'\n' {
+                normalize_stdout_line(&line, &mut output, &sink, is_resumed_session)?;
+                line.clear();
+                continue;
+            }
+
+            if line.len() >= MAX_STDOUT_LINE_BYTES {
+                return Err(AgentError::OutputLimitExceeded);
+            }
+            line.push(*byte);
+        }
+    }
+
+    if !line.is_empty() {
+        normalize_stdout_line(&line, &mut output, &sink, is_resumed_session)?;
+    }
+
+    if !output.completed {
+        return Err(AgentError::OutputInvalid);
+    }
+
+    Ok(output)
+}
+
+/// Holds the only bounded data retained from parsed stdout for a successful turn.
+#[derive(Default)]
+struct NormalizedTurnOutput {
+    provider_session_id: Option<String>,
+    final_text: String,
+    completed: bool,
+}
+
+impl NormalizedTurnOutput {
+    fn into_turn_result(self) -> Result<TurnResult, AgentError> {
+        if !self.completed {
+            return Err(AgentError::OutputInvalid);
+        }
+
+        Ok(TurnResult {
+            provider_session_id: self.provider_session_id,
+            final_text: self.final_text,
+        })
+    }
+}
+
+/// Emits terminal completion only after every process success condition holds.
+///
+/// The stdout reader retains the parsed `turn.completed` state but does not
+/// publish it. This final barrier runs only after stdout and stderr readers
+/// have completed and after the child has been reaped, preventing a terminal
+/// success event from contradicting malformed trailing JSONL or a nonzero
+/// process exit.
+fn finalize_turn_after_process_exit(
+    output: NormalizedTurnOutput,
+    stderr_diagnostic: StderrDiagnostic,
+    process_succeeded: bool,
+    sink: &AgentEventSink,
+) -> Result<TurnResult, AgentError> {
+    if !process_succeeded {
+        stderr_diagnostic.log_failure_summary();
+        return Err(stderr_diagnostic.failure_error());
+    }
+
+    let turn_result = output.into_turn_result()?;
+    sink.emit(AgentEvent::TurnCompleted)?;
+    Ok(turn_result)
+}
+
+/// Parses one complete JSONL line, dropping the parsed provider record after normalization.
+fn normalize_stdout_line(
+    line: &[u8],
+    output: &mut NormalizedTurnOutput,
+    sink: &AgentEventSink,
+    is_resumed_session: bool,
+) -> Result<(), AgentError> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if line.is_empty() {
+        return Err(AgentError::OutputInvalid);
+    }
+
+    let event: serde_json::Value =
+        serde_json::from_slice(line).map_err(|_| AgentError::OutputInvalid)?;
+    normalize_codex_event(&event, output, sink, is_resumed_session)
+}
+
+/// Normalizes a known Codex JSONL event without retaining provider-only fields.
+fn normalize_codex_event(
+    event: &serde_json::Value,
+    output: &mut NormalizedTurnOutput,
+    sink: &AgentEventSink,
+    is_resumed_session: bool,
+) -> Result<(), AgentError> {
+    let event_type = required_string(event, "type")?;
+
+    match event_type {
+        "thread.started" => {
+            let provider_session_id = required_string(event, "thread_id")?;
+            validate_provider_session_id(provider_session_id)
+                .map_err(|_| AgentError::OutputInvalid)?;
+            let provider_session_id = provider_session_id.to_owned();
+
+            if let Some(existing) = &output.provider_session_id {
+                if existing != &provider_session_id {
+                    return Err(AgentError::OutputInvalid);
+                }
+                return Ok(());
+            }
+
+            sink.emit(AgentEvent::SessionEstablished {
+                provider_session_id: provider_session_id.clone(),
+            })?;
+            output.provider_session_id = Some(provider_session_id);
+        }
+        "turn.started" => {}
+        "turn.completed" => {
+            validate_turn_completed_event(event)?;
+            if output.completed {
+                return Err(AgentError::OutputInvalid);
+            }
+            output.completed = true;
+        }
+        "turn.failed" | "error" => {
+            let failure = codex_failure_from_event(event, event_type, is_resumed_session)?;
+            sink.emit(AgentEvent::TurnFailed {
+                failure_code: failure.failure_code(),
+            })?;
+            return Err(failure);
+        }
+        "item.started" => normalize_item_event(event, output, sink, ItemEventKind::Started)?,
+        "item.completed" => normalize_item_event(event, output, sink, ItemEventKind::Completed)?,
+        // Version 0.144.5 uses this for todo-list changes. It contains no
+        // assistant text or durable lifecycle state that Swack needs.
+        "item.updated" => normalize_item_event(event, output, sink, ItemEventKind::Updated)?,
+        _ => tracing::debug!("Ignoring an unknown Codex JSONL event."),
+    }
+
+    Ok(())
+}
+
+/// Extracts a safe failure category without exposing a provider error message.
+fn codex_failure_from_event(
+    event: &serde_json::Value,
+    event_type: &str,
+    is_resumed_session: bool,
+) -> Result<AgentError, AgentError> {
+    let message = match event_type {
+        "turn.failed" => event
+            .get("error")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|error| error.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or(AgentError::OutputInvalid)?,
+        "error" => required_string(event, "message")?,
+        _ => return Err(AgentError::OutputInvalid),
+    };
+
+    Ok(
+        if is_resumed_session && identifies_session_unavailable(message) {
+            AgentError::SessionUnavailable
+        } else {
+            AgentError::ProcessFailed
+        },
+    )
+}
+
+/// The known item event variants emitted by `codex exec --json`.
+#[derive(Clone, Copy)]
+enum ItemEventKind {
+    Started,
+    Updated,
+    Completed,
+}
+
+/// Validates a known item and forwards only the compact fields Swack uses.
+///
+/// Validation deliberately happens before normalization. That means a malformed
+/// `item.updated` cannot be mistaken for a harmless future event, while an
+/// entirely unknown item type remains forward-compatible and is ignored.
+fn normalize_item_event(
+    event: &serde_json::Value,
+    output: &mut NormalizedTurnOutput,
+    sink: &AgentEventSink,
+    event_kind: ItemEventKind,
+) -> Result<(), AgentError> {
+    let item = required_object(event, "item")?;
+    validate_item(item)?;
+    let item_type = required_object_string(item, "type")?;
+
+    if matches!(event_kind, ItemEventKind::Updated) {
+        return Ok(());
+    }
+
+    if matches!(event_kind, ItemEventKind::Completed) && item_type == "agent_message" {
+        let text = required_object_string(item, "text")?;
+        if text.len() > MAX_TEXT_DELTA_BYTES {
+            return Err(AgentError::OutputLimitExceeded);
+        }
+        let text = text.to_owned();
+        sink.emit(AgentEvent::TextDelta { text: text.clone() })?;
+        output.final_text = text;
+        return Ok(());
+    }
+
+    normalize_tool_item(item, sink, event_kind)
+}
+
+/// Maps known tool item types to static, safe labels and never forwards tool
+/// input, command text, paths, arguments, results, or output fields.
+fn normalize_tool_item(
+    item: &serde_json::Map<String, serde_json::Value>,
+    sink: &AgentEventSink,
+    event_kind: ItemEventKind,
+) -> Result<(), AgentError> {
+    let item_type = required_object_string(item, "type")?;
+    let Some((tool_name, label)) = compact_tool_details(item_type) else {
+        return Ok(());
+    };
+
+    match event_kind {
+        ItemEventKind::Started => {
+            validate_started_tool_status(item_type, item)?;
+            sink.emit(AgentEvent::ToolStarted {
+                tool_name: tool_name.to_owned(),
+                label: label.to_owned(),
+            })
+        }
+        ItemEventKind::Completed => sink.emit(AgentEvent::ToolFinished {
+            tool_name: tool_name.to_owned(),
+            label: label.to_owned(),
+            outcome: completed_tool_outcome(item_type, item)?,
+        }),
+        ItemEventKind::Updated => Ok(()),
+    }
+}
+
+/// Returns a trusted compact tool name and label for each supported JSONL tool item.
+fn compact_tool_details(item_type: &str) -> Option<(&'static str, &'static str)> {
+    match item_type {
+        "command_execution" => Some(("command", "Running command")),
+        "file_change" => Some(("file_change", "Changing files")),
+        "mcp_tool_call" => Some(("mcp_tool", "Calling MCP tool")),
+        "collab_tool_call" => Some(("collaboration", "Running collaboration task")),
+        "web_search" => Some(("web_search", "Searching the web")),
+        _ => None,
+    }
+}
+
+/// Requires the in-progress state the CLI emits when a stateful tool starts.
+fn validate_started_tool_status(
+    item_type: &str,
+    item: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), AgentError> {
+    if item_type == "web_search" {
+        return Ok(());
+    }
+
+    matches!(required_object_string(item, "status")?, "in_progress")
+        .then_some(())
+        .ok_or(AgentError::OutputInvalid)
+}
+
+/// Converts only terminal provider tool statuses to finite lifecycle outcomes.
+fn completed_tool_outcome(
+    item_type: &str,
+    item: &serde_json::Map<String, serde_json::Value>,
+) -> Result<ToolOutcome, AgentError> {
+    if item_type == "web_search" {
+        return Ok(ToolOutcome::Completed);
+    }
+
+    match required_object_string(item, "status")? {
+        "completed" => Ok(ToolOutcome::Completed),
+        "failed" | "declined" => Ok(ToolOutcome::Failed),
+        _ => Err(AgentError::OutputInvalid),
+    }
+}
+
+/// Checks the required terminal usage record even though Swack does not retain it.
+fn validate_turn_completed_event(event: &serde_json::Value) -> Result<(), AgentError> {
+    let usage = required_object(event, "usage")?;
+    for field in [
+        "input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "reasoning_output_tokens",
+    ] {
+        required_object_i64(usage, field)?;
+    }
+    Ok(())
+}
+
+/// Validates the v0.144.5 item shape without copying provider fields into a
+/// normalized event. Unknown item types are intentionally ignored after their
+/// universally required `id` and `type` are structurally checked.
+fn validate_item(item: &serde_json::Map<String, serde_json::Value>) -> Result<(), AgentError> {
+    required_object_string(item, "id")?;
+    let item_type = required_object_string(item, "type")?;
+
+    match item_type {
+        "agent_message" | "reasoning" => {
+            required_object_string(item, "text")?;
+        }
+        "error" => {
+            required_object_string(item, "message")?;
+        }
+        "command_execution" => {
+            required_object_string(item, "command")?;
+            required_object_string(item, "aggregated_output")?;
+            optional_object_i64(item, "exit_code")?;
+            require_enum(
+                required_object_string(item, "status")?,
+                &["in_progress", "completed", "failed", "declined"],
+            )?;
+        }
+        "file_change" => {
+            let changes = required_object_array(item, "changes")?;
+            for change in changes {
+                let change = change.as_object().ok_or(AgentError::OutputInvalid)?;
+                required_object_string(change, "path")?;
+                require_enum(
+                    required_object_string(change, "kind")?,
+                    &["add", "delete", "update"],
+                )?;
+            }
+            require_enum(
+                required_object_string(item, "status")?,
+                &["in_progress", "completed", "failed"],
+            )?;
+        }
+        "mcp_tool_call" => validate_mcp_tool_call_item(item)?,
+        "collab_tool_call" => validate_collab_tool_call_item(item)?,
+        "web_search" => validate_web_search_item(item)?,
+        "todo_list" => {
+            for todo in required_object_array(item, "items")? {
+                let todo = todo.as_object().ok_or(AgentError::OutputInvalid)?;
+                required_object_string(todo, "text")?;
+                todo.get("completed")
+                    .filter(|value| value.is_boolean())
+                    .ok_or(AgentError::OutputInvalid)?;
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn validate_mcp_tool_call_item(
+    item: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), AgentError> {
+    required_object_string(item, "server")?;
+    required_object_string(item, "tool")?;
+    require_enum(
+        required_object_string(item, "status")?,
+        &["in_progress", "completed", "failed"],
+    )?;
+
+    if let Some(result) = optional_object(item, "result")? {
+        required_object_array(result, "content")?;
+    }
+    if let Some(error) = optional_object(item, "error")? {
+        required_object_string(error, "message")?;
+    }
+    // `arguments` has `#[serde(default)]` in the CLI schema, so any valid JSON
+    // value or an omitted field is structurally valid and intentionally unused.
+    Ok(())
+}
+
+fn validate_collab_tool_call_item(
+    item: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), AgentError> {
+    require_enum(
+        required_object_string(item, "tool")?,
+        &["spawn_agent", "send_input", "wait", "close_agent"],
+    )?;
+    required_object_string(item, "sender_thread_id")?;
+    for receiver_thread_id in required_object_array(item, "receiver_thread_ids")? {
+        receiver_thread_id
+            .as_str()
+            .ok_or(AgentError::OutputInvalid)?;
+    }
+    optional_object_string(item, "prompt")?;
+
+    let agent_states = required_object_object(item, "agents_states")?;
+    for state in agent_states.values() {
+        let state = state.as_object().ok_or(AgentError::OutputInvalid)?;
+        require_enum(
+            required_object_string(state, "status")?,
+            &[
+                "pending_init",
+                "running",
+                "interrupted",
+                "completed",
+                "errored",
+                "shutdown",
+                "not_found",
+            ],
+        )?;
+        optional_object_string(state, "message")?;
+    }
+    require_enum(
+        required_object_string(item, "status")?,
+        &["in_progress", "completed", "failed"],
+    )
+}
+
+fn validate_web_search_item(
+    item: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), AgentError> {
+    required_object_string(item, "id")?;
+    required_object_string(item, "query")?;
+    let action = required_object_object(item, "action")?;
+    // `WebSearchAction` deliberately accepts future action tags as `Other`.
+    // Its discriminator is still required to be a string in a JSON object.
+    required_object_string(action, "type")?;
+    Ok(())
+}
+
+fn require_enum(value: &str, allowed: &[&str]) -> Result<(), AgentError> {
+    allowed
+        .contains(&value)
+        .then_some(())
+        .ok_or(AgentError::OutputInvalid)
+}
+
+fn required_object<'a>(
+    value: &'a serde_json::Value,
+    key: &str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>, AgentError> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_object)
+        .ok_or(AgentError::OutputInvalid)
+}
+
+fn required_string<'a>(value: &'a serde_json::Value, key: &str) -> Result<&'a str, AgentError> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .ok_or(AgentError::OutputInvalid)
+}
+
+fn required_object_string<'a>(
+    value: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<&'a str, AgentError> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .ok_or(AgentError::OutputInvalid)
+}
+
+fn required_object_i64(
+    value: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<i64, AgentError> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_i64)
+        .ok_or(AgentError::OutputInvalid)
+}
+
+fn required_object_array<'a>(
+    value: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<&'a [serde_json::Value], AgentError> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or(AgentError::OutputInvalid)
+}
+
+fn required_object_object<'a>(
+    value: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>, AgentError> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_object)
+        .ok_or(AgentError::OutputInvalid)
+}
+
+/// Returns an absent or JSON-null optional object as `None`.
+fn optional_object<'a>(
+    value: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>, AgentError> {
+    match value.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value.as_object().map(Some).ok_or(AgentError::OutputInvalid),
+    }
+}
+
+fn optional_object_i64(
+    value: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<(), AgentError> {
+    match value.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(value) if value.as_i64().is_some() => Ok(()),
+        Some(_) => Err(AgentError::OutputInvalid),
+    }
+}
+
+fn optional_object_string(
+    value: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<(), AgentError> {
+    match value.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(value) if value.as_str().is_some() => Ok(()),
+        Some(_) => Err(AgentError::OutputInvalid),
+    }
+}
+
+/// Reads stderr without retaining it. The resulting diagnostic has fixed, redacted summaries only.
+async fn consume_codex_stderr<R>(
+    mut reader: R,
+    is_resumed_session: bool,
+) -> Result<StderrDiagnostic, AgentError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut read_buffer = [0_u8; STDERR_READ_BUFFER_BYTES];
+    let mut diagnostic = StderrDiagnostic::default();
+    let mut session_detector = SessionUnavailableDetector::default();
+
+    loop {
+        let read = reader
+            .read(&mut read_buffer)
+            .await
+            .map_err(|_| AgentError::ProcessFailed)?;
+        if read == 0 {
+            break;
+        }
+
+        diagnostic.saw_output = true;
+        session_detector.consume(&read_buffer[..read]);
+    }
+
+    session_detector.finish();
+    diagnostic.session_unavailable = is_resumed_session && session_detector.session_unavailable;
+    Ok(diagnostic)
+}
+
+/// A redacted, in-memory-only stderr observation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StderrDiagnostic {
+    saw_output: bool,
+    session_unavailable: bool,
+}
+
+impl StderrDiagnostic {
+    /// Returns a fixed safe summary, deliberately never a provider stderr excerpt.
+    const fn summary(self) -> Option<&'static str> {
+        if self.saw_output {
+            Some("Codex wrote diagnostic output.")
+        } else {
+            None
+        }
+    }
+
+    fn log_failure_summary(self) {
+        if let Some(summary) = self.summary() {
+            tracing::debug!(
+                diagnostic_summary = summary,
+                "Codex process wrote diagnostic output."
+            );
+        }
+    }
+
+    const fn failure_error(self) -> AgentError {
+        if self.session_unavailable {
+            AgentError::SessionUnavailable
+        } else {
+            AgentError::ProcessFailed
+        }
+    }
+
+    const fn prefer_session_unavailable(self, fallback: AgentError) -> AgentError {
+        if self.session_unavailable {
+            AgentError::SessionUnavailable
+        } else {
+            fallback
+        }
+    }
+}
+
+/// Bounded scanner used only to recognize a missing saved session, thread, or
+/// conversation in stderr. It never saves a normalized stderr tail, token, or
+/// substring: the matcher retains only finite keyword and distance state.
+#[derive(Debug, Default)]
+struct SessionUnavailableDetector {
+    token_matcher: KeywordMatcher,
+    target_age: Option<u8>,
+    unavailable_age: Option<u8>,
+    pending_not_age: Option<u8>,
+    pending_does_age: Option<u8>,
+    pending_does_not_age: Option<u8>,
+    pending_no_age: Option<u8>,
+    session_unavailable: bool,
+}
+
+impl SessionUnavailableDetector {
+    fn consume(&mut self, bytes: &[u8]) {
+        if self.session_unavailable {
+            return;
+        }
+
+        for byte in bytes {
+            if byte.is_ascii_alphanumeric() {
+                self.token_matcher.consume(*byte);
+            } else if let Some(keyword) = self.token_matcher.finish_token() {
+                self.observe(keyword);
+            } else {
+                self.observe(Keyword::Other);
+            }
+
+            if self.session_unavailable {
+                return;
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.session_unavailable {
+            return;
+        }
+        if let Some(keyword) = self.token_matcher.finish_token() {
+            self.observe(keyword);
+        }
+    }
+
+    fn observe(&mut self, keyword: Keyword) {
+        advance_age(&mut self.target_age);
+        advance_age(&mut self.unavailable_age);
+        advance_age(&mut self.pending_not_age);
+        advance_age(&mut self.pending_does_age);
+        advance_age(&mut self.pending_does_not_age);
+        advance_age(&mut self.pending_no_age);
+
+        let unavailable = matches!(
+            keyword,
+            Keyword::Missing | Keyword::Unavailable | Keyword::Expired
+        ) || (matches!(keyword, Keyword::Found)
+            && self.pending_not_age.is_some())
+            || (matches!(keyword, Keyword::Exist) && self.pending_does_not_age.is_some())
+            || (matches!(keyword, Keyword::Such) && self.pending_no_age.is_some());
+
+        if matches!(keyword, Keyword::Target) {
+            self.target_age = Some(0);
+            if self.unavailable_age.is_some() {
+                self.session_unavailable = true;
+            }
+        }
+        if unavailable {
+            self.unavailable_age = Some(0);
+            if self.target_age.is_some() {
+                self.session_unavailable = true;
+            }
+        }
+
+        self.pending_not_age = matches!(keyword, Keyword::Not).then_some(0);
+        self.pending_does_not_age = matches!(keyword, Keyword::Not).then(|| {
+            self.pending_does_age
+                .unwrap_or(SESSION_UNAVAILABLE_TOKEN_GAP)
+        });
+        self.pending_does_age = matches!(keyword, Keyword::Does).then_some(0);
+        self.pending_no_age = matches!(keyword, Keyword::No).then_some(0);
+    }
+}
+
+/// Increments a bounded word-distance marker, clearing it once a phrase is too
+/// far apart to describe the same saved-session failure.
+fn advance_age(age: &mut Option<u8>) {
+    *age = age.and_then(|value| {
+        let next = value.saturating_add(1);
+        (next <= SESSION_UNAVAILABLE_TOKEN_GAP).then_some(next)
+    });
+}
+
+/// The only words the detector can identify. `Other` is deliberately the
+/// default for every arbitrary provider token.
+#[derive(Clone, Copy, Debug)]
+enum Keyword {
+    Target,
+    Missing,
+    Unavailable,
+    Expired,
+    Not,
+    Found,
+    Does,
+    Exist,
+    No,
+    Such,
+    Other,
+}
+
+const KEYWORD_LITERALS: &[(&str, Keyword)] = &[
+    ("session", Keyword::Target),
+    ("thread", Keyword::Target),
+    ("conversation", Keyword::Target),
+    ("missing", Keyword::Missing),
+    ("unavailable", Keyword::Unavailable),
+    ("expired", Keyword::Expired),
+    ("not", Keyword::Not),
+    ("found", Keyword::Found),
+    ("does", Keyword::Does),
+    ("exist", Keyword::Exist),
+    ("no", Keyword::No),
+    ("such", Keyword::Such),
+];
+
+/// Recognizes one fixed keyword without retaining the token currently being
+/// scanned. The candidate bitset and length are independent of provider data.
+#[derive(Debug)]
+struct KeywordMatcher {
+    candidates: u16,
+    length: u8,
+    active: bool,
+}
+
+impl Default for KeywordMatcher {
+    fn default() -> Self {
+        Self {
+            candidates: (1_u16 << KEYWORD_LITERALS.len()) - 1,
+            length: 0,
+            active: false,
+        }
+    }
+}
+
+impl KeywordMatcher {
+    fn consume(&mut self, byte: u8) {
+        let byte = byte.to_ascii_lowercase();
+        let mut candidates = 0_u16;
+        for (index, (literal, _)) in KEYWORD_LITERALS.iter().enumerate() {
+            let candidate = 1_u16 << index;
+            if self.candidates & candidate != 0
+                && literal.as_bytes().get(usize::from(self.length)) == Some(&byte)
+            {
+                candidates |= candidate;
+            }
+        }
+        self.candidates = candidates;
+        self.length = self.length.saturating_add(1);
+        self.active = true;
+    }
+
+    fn finish_token(&mut self) -> Option<Keyword> {
+        if !self.active {
+            return None;
+        }
+
+        let mut keyword = Keyword::Other;
+        for (index, (literal, value)) in KEYWORD_LITERALS.iter().enumerate() {
+            let candidate = 1_u16 << index;
+            if self.candidates & candidate != 0 && literal.len() == usize::from(self.length) {
+                keyword = *value;
+                break;
+            }
+        }
+        *self = Self::default();
+        Some(keyword)
+    }
+}
+
+/// Identifies the finite provider condition that requires a new provider
+/// session. Generic resume, authentication, or configuration failures lack a
+/// nearby saved-session/thread/conversation absence pattern and remain process
+/// failures.
+fn identifies_session_unavailable(message: &str) -> bool {
+    let mut detector = SessionUnavailableDetector::default();
+    detector.consume(message.as_bytes());
+    detector.finish();
+    detector.session_unavailable
+}
+
+async fn await_reader_task<T>(
+    task: tokio::task::JoinHandle<Result<T, AgentError>>,
+) -> Result<T, AgentError> {
+    task.await.map_err(|_| AgentError::ProcessFailed)?
 }
 
 /// The pre-spawn, fixed Codex process description.
@@ -370,7 +1282,7 @@ where
 mod tests {
     use std::path::Path;
 
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
     use crate::{
@@ -517,6 +1429,314 @@ mod tests {
         assert_eq!(received, "stdin-only prompt");
     }
 
+    #[tokio::test]
+    async fn known_jsonl_fixture_extracts_only_bounded_safe_runtime_events() {
+        let fixture = include_bytes!("../tests/fixtures/codex-jsonl/successful-turn.jsonl");
+        let (result, events) = consume_jsonl_fixture(fixture, false).await;
+
+        assert_eq!(
+            result.expect("the known successful fixture should normalize"),
+            TurnResult {
+                provider_session_id: Some("0197e716-6578-74a0-b1d1-17f5f961ed3a".to_owned()),
+                final_text: "Implemented the requested change.".to_owned(),
+            }
+        );
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::SessionEstablished {
+                    provider_session_id: "0197e716-6578-74a0-b1d1-17f5f961ed3a".to_owned(),
+                },
+                AgentEvent::ToolStarted {
+                    tool_name: "command".to_owned(),
+                    label: "Running command".to_owned(),
+                },
+                AgentEvent::ToolFinished {
+                    tool_name: "command".to_owned(),
+                    label: "Running command".to_owned(),
+                    outcome: ToolOutcome::Completed,
+                },
+                AgentEvent::TextDelta {
+                    text: "Implemented the requested change.".to_owned(),
+                },
+                AgentEvent::TurnCompleted,
+            ]
+        );
+
+        let normalized = format!("{events:?}");
+        assert!(!normalized.contains("aggregated_output"));
+        assert!(!normalized.contains("<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn mapped_tool_fixture_uses_correct_start_and_terminal_statuses() {
+        let fixture = include_bytes!("../tests/fixtures/codex-jsonl/mapped-tool-lifecycle.jsonl");
+        let (result, events) = consume_jsonl_fixture(fixture, false).await;
+
+        assert_eq!(
+            result.expect("the mapped tool fixture should normalize"),
+            TurnResult {
+                provider_session_id: Some("0197e716-6578-74a0-b1d1-17f5f961ed3a".to_owned()),
+                final_text: String::new(),
+            }
+        );
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::SessionEstablished {
+                    provider_session_id: "0197e716-6578-74a0-b1d1-17f5f961ed3a".to_owned(),
+                },
+                AgentEvent::ToolStarted {
+                    tool_name: "command".to_owned(),
+                    label: "Running command".to_owned(),
+                },
+                AgentEvent::ToolFinished {
+                    tool_name: "command".to_owned(),
+                    label: "Running command".to_owned(),
+                    outcome: ToolOutcome::Completed,
+                },
+                AgentEvent::ToolFinished {
+                    tool_name: "file_change".to_owned(),
+                    label: "Changing files".to_owned(),
+                    outcome: ToolOutcome::Failed,
+                },
+                AgentEvent::ToolStarted {
+                    tool_name: "mcp_tool".to_owned(),
+                    label: "Calling MCP tool".to_owned(),
+                },
+                AgentEvent::ToolFinished {
+                    tool_name: "mcp_tool".to_owned(),
+                    label: "Calling MCP tool".to_owned(),
+                    outcome: ToolOutcome::Completed,
+                },
+                AgentEvent::ToolStarted {
+                    tool_name: "collaboration".to_owned(),
+                    label: "Running collaboration task".to_owned(),
+                },
+                AgentEvent::ToolFinished {
+                    tool_name: "collaboration".to_owned(),
+                    label: "Running collaboration task".to_owned(),
+                    outcome: ToolOutcome::Completed,
+                },
+                AgentEvent::ToolStarted {
+                    tool_name: "web_search".to_owned(),
+                    label: "Searching the web".to_owned(),
+                },
+                AgentEvent::ToolFinished {
+                    tool_name: "web_search".to_owned(),
+                    label: "Searching the web".to_owned(),
+                    outcome: ToolOutcome::Completed,
+                },
+                AgentEvent::TurnCompleted,
+            ]
+        );
+
+        let normalized = format!("{events:?}");
+        for provider_only_value in [
+            "provider command is never forwarded",
+            "provider output is never forwarded",
+            "never-forwarded",
+            "private query",
+            "private-path",
+        ] {
+            assert!(!normalized.contains(provider_only_value));
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_well_formed_jsonl_events_do_not_fail_a_healthy_turn() {
+        let fixture = include_bytes!("../tests/fixtures/codex-jsonl/unknown-event-tolerance.jsonl");
+        let (result, events) = consume_jsonl_fixture(fixture, false).await;
+
+        assert_eq!(
+            result.expect("unknown events should be ignored"),
+            TurnResult {
+                provider_session_id: Some("0197e716-6578-74a0-b1d1-17f5f961ed3a".to_owned()),
+                final_text: "Healthy after an unknown event.".to_owned(),
+            }
+        );
+        assert_eq!(events.len(), 3);
+        assert!(matches!(events[2], AgentEvent::TurnCompleted));
+    }
+
+    #[tokio::test]
+    async fn malformed_jsonl_is_categorized_without_emitting_provider_data() {
+        let (result, events) = consume_jsonl_fixture(b"{not-valid-json}\n", false).await;
+
+        assert_eq!(result, Err(AgentError::OutputInvalid));
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn completed_record_followed_by_malformed_jsonl_does_not_emit_completion() {
+        let fixture =
+            include_bytes!("../tests/fixtures/codex-jsonl/completed-then-malformed.jsonl");
+        let (result, events) = consume_jsonl_fixture(fixture, false).await;
+
+        assert_eq!(result, Err(AgentError::OutputInvalid));
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn completed_record_followed_by_provider_failure_does_not_emit_completion() {
+        let fixture = include_bytes!("../tests/fixtures/codex-jsonl/completed-then-failed.jsonl");
+        let (result, events) = consume_jsonl_fixture(fixture, false).await;
+
+        assert_eq!(result, Err(AgentError::ProcessFailed));
+        assert_eq!(
+            events,
+            vec![AgentEvent::TurnFailed {
+                failure_code: AgentFailureCode::ProcessFailed,
+            }]
+        );
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TurnCompleted)));
+    }
+
+    #[tokio::test]
+    async fn completed_record_is_not_emitted_when_the_process_exits_nonzero() {
+        let fixture = include_bytes!("../tests/fixtures/codex-jsonl/successful-turn.jsonl");
+        let (sink, mut receiver) = AgentEventSink::channel();
+        let output = consume_jsonl_output_fixture(fixture, sink.clone(), false)
+            .await
+            .expect("valid stdout should retain the terminal completion state");
+
+        let result =
+            finalize_turn_after_process_exit(output, StderrDiagnostic::default(), false, &sink);
+        assert_eq!(result, Err(AgentError::ProcessFailed));
+
+        drop(sink);
+        let mut events = Vec::new();
+        while let Some(event) = receiver.recv().await {
+            events.push(event);
+        }
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TurnCompleted)));
+    }
+
+    #[tokio::test]
+    async fn malformed_known_events_are_rejected_before_normalization() {
+        for fixture in [
+            include_bytes!("../tests/fixtures/codex-jsonl/malformed-known-command-status.jsonl")
+                .as_slice(),
+            include_bytes!("../tests/fixtures/codex-jsonl/malformed-known-completed-status.jsonl")
+                .as_slice(),
+            include_bytes!("../tests/fixtures/codex-jsonl/malformed-known-turn-usage.jsonl")
+                .as_slice(),
+        ] {
+            let (result, events) = consume_jsonl_fixture(fixture, false).await;
+            assert_eq!(result, Err(AgentError::OutputInvalid));
+            assert!(events.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_jsonl_line_and_total_output_are_categorized() {
+        let oversized_line = format!(
+            "{{\"type\":\"future.event\",\"padding\":\"{}\"}}\n",
+            "x".repeat(MAX_STDOUT_LINE_BYTES)
+        );
+        let (line_result, _) = consume_jsonl_fixture(oversized_line.as_bytes(), false).await;
+        assert_eq!(line_result, Err(AgentError::OutputLimitExceeded));
+
+        let oversized_total = "{\"type\":\"future.event\"}\n"
+            .repeat((MAX_STDOUT_TOTAL_BYTES / "{\"type\":\"future.event\"}\n".len()) + 1);
+        let (total_result, _) = consume_jsonl_fixture(oversized_total.as_bytes(), false).await;
+        assert_eq!(total_result, Err(AgentError::OutputLimitExceeded));
+    }
+
+    #[tokio::test]
+    async fn saved_session_resume_failure_is_dedicated_and_emits_only_its_category() {
+        let fixture = include_bytes!("../tests/fixtures/codex-jsonl/session-unavailable.jsonl");
+        let (result, events) = consume_jsonl_fixture(fixture, true).await;
+
+        assert_eq!(result, Err(AgentError::SessionUnavailable));
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::SessionEstablished {
+                    provider_session_id: "0197e716-6578-74a0-b1d1-17f5f961ed3a".to_owned(),
+                },
+                AgentEvent::TurnFailed {
+                    failure_code: AgentFailureCode::SessionUnavailable,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn new_session_with_saved_session_absence_text_is_a_process_failure() {
+        let fixture = include_bytes!("../tests/fixtures/codex-jsonl/session-unavailable.jsonl");
+        let (result, events) = consume_jsonl_fixture(fixture, false).await;
+
+        assert_eq!(result, Err(AgentError::ProcessFailed));
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::SessionEstablished {
+                    provider_session_id: "0197e716-6578-74a0-b1d1-17f5f961ed3a".to_owned(),
+                },
+                AgentEvent::TurnFailed {
+                    failure_code: AgentFailureCode::ProcessFailed,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stderr_diagnostic_is_redacted_and_only_marks_resumed_session_unavailability() {
+        let secret = ["synthetic", "secret", "value"].join("-");
+        let stderr = format!(
+            "token={secret}; could not resume saved session because the session was not found"
+        );
+        let resumed_diagnostic = consume_stderr_fixture(stderr.as_bytes(), true).await;
+        let new_session_diagnostic = consume_stderr_fixture(stderr.as_bytes(), false).await;
+
+        assert_eq!(
+            resumed_diagnostic.summary(),
+            Some("Codex wrote diagnostic output.")
+        );
+        assert_eq!(
+            resumed_diagnostic.failure_error(),
+            AgentError::SessionUnavailable
+        );
+        assert_eq!(
+            new_session_diagnostic.failure_error(),
+            AgentError::ProcessFailed
+        );
+        assert!(!format!("{resumed_diagnostic:?}").contains(&secret));
+        assert!(!format!("{new_session_diagnostic:?}").contains(&secret));
+    }
+
+    #[test]
+    fn session_unavailable_detector_matches_segmented_saved_session_absence_only() {
+        let secret = "segmented-secret-that-must-not-be-retained";
+        let mut detector = SessionUnavailableDetector::default();
+        detector.consume(format!("token={secret}; could not resume saved se").as_bytes());
+        detector.consume(b"ssion because the session was not found");
+        detector.finish();
+
+        assert!(detector.session_unavailable);
+        assert!(!format!("{detector:?}").contains(secret));
+
+        for generic_failure in [
+            "could not resume because authentication failed",
+            "resume failed due to an invalid configuration",
+            "could not resume after the provider denied access",
+            "the configuration is missing",
+        ] {
+            assert!(
+                !identifies_session_unavailable(generic_failure),
+                "generic failure was incorrectly treated as a missing saved session: {generic_failure}"
+            );
+        }
+        assert!(identifies_session_unavailable(
+            "saved conversation does not exist and cannot be resumed"
+        ));
+    }
+
     fn available_app_state() -> AppState {
         AppState::with_availability_for_testing(crate::domain::CodexAvailability::Available {
             version: "codex 1.0.0".to_owned(),
@@ -597,5 +1817,56 @@ mod tests {
             .arguments()
             .iter()
             .all(|argument| !argument.to_string_lossy().contains(&turn.messages[0].text)));
+    }
+
+    async fn consume_jsonl_fixture(
+        input: &[u8],
+        is_resumed_session: bool,
+    ) -> (Result<TurnResult, AgentError>, Vec<AgentEvent>) {
+        let (sink, mut receiver) = AgentEventSink::channel();
+        let output = consume_jsonl_output_fixture(input, sink.clone(), is_resumed_session).await;
+        let result = output.and_then(|output| {
+            finalize_turn_after_process_exit(output, StderrDiagnostic::default(), true, &sink)
+        });
+        drop(sink);
+        let mut events = Vec::new();
+        while let Some(event) = receiver.recv().await {
+            events.push(event);
+        }
+        (result, events)
+    }
+
+    async fn consume_jsonl_output_fixture(
+        input: &[u8],
+        sink: AgentEventSink,
+        is_resumed_session: bool,
+    ) -> Result<NormalizedTurnOutput, AgentError> {
+        let (mut writer, reader) = tokio::io::duplex(input.len().saturating_add(1));
+        writer
+            .write_all(input)
+            .await
+            .expect("the in-memory fixture writer should accept the fixture");
+        writer
+            .shutdown()
+            .await
+            .expect("the in-memory fixture writer should close");
+
+        consume_codex_stdout(reader, sink, is_resumed_session).await
+    }
+
+    async fn consume_stderr_fixture(input: &[u8], is_resumed_session: bool) -> StderrDiagnostic {
+        let (mut writer, reader) = tokio::io::duplex(input.len().saturating_add(1));
+        writer
+            .write_all(input)
+            .await
+            .expect("the in-memory stderr writer should accept the fixture");
+        writer
+            .shutdown()
+            .await
+            .expect("the in-memory stderr writer should close");
+
+        consume_codex_stderr(reader, is_resumed_session)
+            .await
+            .expect("the in-memory stderr reader should succeed")
     }
 }
