@@ -76,6 +76,26 @@ desktop user's configured full access, so choosing a channel directory does not
 confine what the agent can read or change. V1 intentionally has no channel
 rename, deletion, or agent-removal command.
 
+## Message-post command
+
+`post_channel_message` accepts only a typed `channel_id`, `text`, and explicit
+`target_agent_user_ids`. It checks Codex availability before any other
+validation. The service removes surrounding Unicode whitespace from text,
+preserves interior text, and rejects an empty result. Duplicate target IDs are
+rejected rather than silently normalized, so the audit record always reflects
+the accepted request exactly.
+
+In one SQLite transaction it validates the channel and every target invitation,
+appends a `local_user` `message` event containing the typed target-ID list, and
+inserts one `queued` job for every target's session. An empty target list is a
+valid human-only message and creates no job. Unknown or non-invited targets
+roll back the whole request; Swack never infers targets from message text or
+enqueues work in response to an agent message.
+
+After that transaction commits, the command best-effort emits the durable
+channel-event and job-update envelopes and notifies each affected runtime
+session. The notification boundary does not start a Codex process itself.
+
 ## Transcript and session read commands
 
 `list_channel_events` accepts a channel ID and a keyset page request. It

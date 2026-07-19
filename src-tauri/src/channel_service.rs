@@ -10,12 +10,17 @@ use sqlx::SqlitePool;
 use crate::{
     app_state::AppState,
     domain::{
-        AgentSessionId, AppError, AppResult, ChannelId, CreateChannelRequest,
-        CreateChannelResponse, GetAgentSessionRequest, GetAgentSessionResponse,
-        InviteAgentToChannelRequest, InviteAgentToChannelResponse, ListChannelEventsRequest,
-        ListChannelEventsResponse, ListChannelsRequest, ListChannelsResponse, Timestamp,
+        AgentJobId, AgentSessionId, AppError, AppResult, ChannelEventId, ChannelEventPayload,
+        ChannelId, CreateChannelRequest, CreateChannelResponse, EventAuthorType,
+        GetAgentSessionRequest, GetAgentSessionResponse, InviteAgentToChannelRequest,
+        InviteAgentToChannelResponse, ListChannelEventsRequest, ListChannelEventsResponse,
+        ListChannelsRequest, ListChannelsResponse, MessageEventPayload, PostChannelMessageRequest,
+        PostChannelMessageResponse, Timestamp,
     },
-    repositories::{self, CanonicalWorkingDirectory, NewAgentInvitation, NewChannel},
+    repositories::{
+        self, CanonicalWorkingDirectory, NewAgentInvitation, NewChannel, NewChannelEvent,
+        NewQueuedAgentJob,
+    },
 };
 
 /// Application service for durable channels and their invited agent sessions.
@@ -126,6 +131,156 @@ impl<'a> ChannelService<'a> {
             session: created_invitation.session,
         })
     }
+
+    /// Persists one local-user message and jobs for only its explicit agent targets.
+    ///
+    /// Availability is checked before any input or durable-state validation.
+    /// Once available, the channel and every target invitation are validated in
+    /// the same SQLite transaction before the message event and all jobs are
+    /// created. This service does not infer targets, dispatch an agent reply,
+    /// or otherwise start Codex work.
+    pub async fn post_channel_message(
+        &self,
+        app_state: &AppState,
+        request: PostChannelMessageRequest,
+    ) -> AppResult<PostChannelMessageResponse> {
+        app_state.gate_mutating_operation().await?;
+
+        let input = PostChannelMessageInput::from_request(request)?;
+        let created_at = Timestamp::now()?;
+        // Acquire SQLite's single writer slot before validation reads begin.
+        // A deferred transaction could validate against a WAL snapshot that a
+        // concurrent successful post supersedes before this request appends
+        // its event, which SQLite correctly rejects as BUSY_SNAPSHOT. An
+        // immediate transaction serializes whole posts instead: the next
+        // writer validates only after the prior event and its jobs commit.
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(AppError::from)?;
+
+        let target_session_ids = repositories::validate_channel_targets_and_get_session_ids(
+            &mut transaction,
+            input.channel_id,
+            &input.payload.target_agent_user_ids,
+        )
+        .await?;
+        let event = repositories::append_channel_event(
+            &mut transaction,
+            &NewChannelEvent {
+                id: ChannelEventId::new(),
+                channel_id: input.channel_id,
+                author_type: EventAuthorType::LocalUser,
+                author_agent_user_id: None,
+                payload: ChannelEventPayload::Message(input.payload),
+                created_at: created_at.clone(),
+            },
+        )
+        .await?;
+        let mut jobs = Vec::with_capacity(target_session_ids.len());
+        for agent_session_id in target_session_ids {
+            jobs.push(
+                repositories::insert_queued_agent_job(
+                    &mut transaction,
+                    &NewQueuedAgentJob {
+                        id: AgentJobId::new(),
+                        agent_session_id,
+                        trigger_event_seq: event.seq,
+                        created_at: created_at.clone(),
+                    },
+                )
+                .await?,
+            );
+        }
+
+        transaction.commit().await.map_err(AppError::from)?;
+
+        Ok(PostChannelMessageResponse { event, jobs })
+    }
+
+    /// Exercises the pre-Task-013 deferred transaction hazard in a regression test.
+    ///
+    /// The barrier is reached only after the transaction has completed its
+    /// validation reads. Two separate connections can therefore be held at
+    /// the exact read-to-write upgrade point that `BEGIN IMMEDIATE` avoids.
+    #[cfg(test)]
+    async fn post_channel_message_with_deferred_validation_barrier_for_test(
+        &self,
+        app_state: &AppState,
+        request: PostChannelMessageRequest,
+        validation_barrier: &tokio::sync::Barrier,
+    ) -> AppResult<PostChannelMessageResponse> {
+        app_state.gate_mutating_operation().await?;
+
+        let input = PostChannelMessageInput::from_request(request)?;
+        let created_at = Timestamp::now()?;
+        let mut transaction = self.pool.begin().await.map_err(AppError::from)?;
+        let target_session_ids = repositories::validate_channel_targets_and_get_session_ids(
+            &mut transaction,
+            input.channel_id,
+            &input.payload.target_agent_user_ids,
+        )
+        .await?;
+
+        validation_barrier.wait().await;
+
+        let event = repositories::append_channel_event(
+            &mut transaction,
+            &NewChannelEvent {
+                id: ChannelEventId::new(),
+                channel_id: input.channel_id,
+                author_type: EventAuthorType::LocalUser,
+                author_agent_user_id: None,
+                payload: ChannelEventPayload::Message(input.payload),
+                created_at: created_at.clone(),
+            },
+        )
+        .await?;
+        let mut jobs = Vec::with_capacity(target_session_ids.len());
+        for agent_session_id in target_session_ids {
+            jobs.push(
+                repositories::insert_queued_agent_job(
+                    &mut transaction,
+                    &NewQueuedAgentJob {
+                        id: AgentJobId::new(),
+                        agent_session_id,
+                        trigger_event_seq: event.seq,
+                        created_at: created_at.clone(),
+                    },
+                )
+                .await?,
+            );
+        }
+        transaction.commit().await.map_err(AppError::from)?;
+
+        Ok(PostChannelMessageResponse { event, jobs })
+    }
+}
+
+/// Client-owned message values after service validation and normalization.
+struct PostChannelMessageInput {
+    channel_id: ChannelId,
+    payload: MessageEventPayload,
+}
+
+impl PostChannelMessageInput {
+    fn from_request(request: PostChannelMessageRequest) -> AppResult<Self> {
+        let payload = MessageEventPayload {
+            text: request.text.trim().to_owned(),
+            target_agent_user_ids: request.target_agent_user_ids,
+        };
+
+        // V1 rejects duplicate explicit targets instead of silently changing a
+        // frontend request. The closed payload validator also bounds targets
+        // and text before this service starts a transaction.
+        ChannelEventPayload::Message(payload.clone()).validate()?;
+
+        Ok(Self {
+            channel_id: request.channel_id,
+            payload,
+        })
+    }
 }
 
 /// Validated channel input before server-owned values are assigned.
@@ -204,10 +359,11 @@ const fn invalid_working_directory() -> AppError {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::{fs, path::PathBuf, sync::Arc};
 
-    use sqlx::SqlitePool;
+    use sqlx::{query_scalar, SqlitePool};
     use tempfile::TempDir;
+    use tokio::sync::Barrier;
 
     use super::*;
     use crate::domain::{
@@ -672,6 +828,494 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn post_channel_message_commits_one_typed_message_and_one_job_per_explicit_target() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let service = ChannelService::new(&pool);
+        let channel = service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+        let first_agent = insert_test_agent_user(&pool).await;
+        let second_agent = insert_named_test_agent_user(&pool, "Implementer agent").await;
+        let first_invitation = service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: first_agent.id,
+                },
+            )
+            .await
+            .expect("first agent should be invited");
+        let second_invitation = service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: second_agent.id,
+                },
+            )
+            .await
+            .expect("second agent should be invited");
+
+        let response = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "  Please investigate the failing check.  ".to_owned(),
+                    target_agent_user_ids: vec![second_agent.id, first_agent.id],
+                },
+            )
+            .await
+            .expect("valid explicit targets should commit atomically");
+
+        assert_eq!(response.event.seq, 1);
+        assert_eq!(response.event.author_type, EventAuthorType::LocalUser);
+        assert_eq!(response.event.author_agent_user_id, None);
+        assert_eq!(
+            response.event.payload,
+            ChannelEventPayload::Message(MessageEventPayload {
+                text: "Please investigate the failing check.".to_owned(),
+                target_agent_user_ids: vec![second_agent.id, first_agent.id],
+            })
+        );
+        assert_eq!(response.jobs.len(), 2);
+        assert_eq!(
+            response
+                .jobs
+                .iter()
+                .map(|job| job.agent_session_id)
+                .collect::<Vec<_>>(),
+            vec![second_invitation.session.id, first_invitation.session.id],
+            "job order must match the explicit target order retained in the audit payload"
+        );
+        for job in &response.jobs {
+            assert_eq!(job.trigger_event_seq, response.event.seq);
+            assert_eq!(job.status, crate::domain::AgentJobStatus::Queued);
+            assert_eq!(job.attempt_count, 0);
+            assert_eq!(job.failure, None);
+            assert_eq!(job.started_at, None);
+            assert_eq!(job.finished_at, None);
+        }
+        assert_eq!(
+            repositories::list_queued_agent_jobs(&pool, first_invitation.session.id)
+                .await
+                .expect("first session jobs should read"),
+            vec![response.jobs[1].clone()]
+        );
+        assert_eq!(
+            repositories::list_queued_agent_jobs(&pool, second_invitation.session.id)
+                .await
+                .expect("second session jobs should read"),
+            vec![response.jobs[0].clone()]
+        );
+
+        let persisted_payload: serde_json::Value = serde_json::from_str(
+            &query_scalar::<_, String>("SELECT body_json FROM channel_events WHERE id = ?")
+                .bind(response.event.id.to_string())
+                .fetch_one(&pool)
+                .await
+                .expect("stored typed audit payload should be readable"),
+        )
+        .expect("stored message payload should remain valid JSON");
+        assert_eq!(
+            persisted_payload,
+            serde_json::json!({
+                "type": "message",
+                "text": "Please investigate the failing check.",
+                "target_agent_user_ids": [second_agent.id, first_agent.id]
+            }),
+            "the audit payload contains only the closed message schema and typed target IDs"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_channel_message_rejects_an_invalid_target_without_writing_a_message_or_jobs() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let service = ChannelService::new(&pool);
+        let channel = service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+        let invited_agent = insert_test_agent_user(&pool).await;
+        let uninvited_agent = insert_named_test_agent_user(&pool, "Uninvited agent").await;
+        let invitation = service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: invited_agent.id,
+                },
+            )
+            .await
+            .expect("agent should be invited");
+
+        assert_eq!(
+            service
+                .post_channel_message(
+                    &available_app_state(),
+                    PostChannelMessageRequest {
+                        channel_id: channel.id,
+                        text: "Please investigate this.".to_owned(),
+                        target_agent_user_ids: vec![invited_agent.id, uninvited_agent.id],
+                    },
+                )
+                .await
+                .expect_err("a non-invited target must reject the complete request"),
+            AppError::not_found()
+        );
+        assert!(
+            service
+                .list_channel_events(ListChannelEventsRequest {
+                    channel_id: channel.id,
+                    page: EventPageRequest::default(),
+                })
+                .await
+                .expect("transcript should remain readable")
+                .page
+                .events
+                .is_empty(),
+            "all targets must validate before the message append"
+        );
+        assert!(
+            repositories::list_queued_agent_jobs(&pool, invitation.session.id)
+                .await
+                .expect("queued jobs should remain readable")
+                .is_empty(),
+            "an invalid later target must roll back the earlier valid target job"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_channel_message_rejects_duplicate_targets_without_writes() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let service = ChannelService::new(&pool);
+        let channel = service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+        let agent = insert_test_agent_user(&pool).await;
+        let invitation = service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: agent.id,
+                },
+            )
+            .await
+            .expect("agent should be invited");
+
+        assert_eq!(
+            service
+                .post_channel_message(
+                    &available_app_state(),
+                    PostChannelMessageRequest {
+                        channel_id: channel.id,
+                        text: "Please review this.".to_owned(),
+                        target_agent_user_ids: vec![agent.id, agent.id],
+                    },
+                )
+                .await
+                .expect_err("duplicate targets are deliberately rejected"),
+            AppError::validation_with_message("Agent targets must be unique.")
+        );
+        assert!(service
+            .list_channel_events(ListChannelEventsRequest {
+                channel_id: channel.id,
+                page: EventPageRequest::default(),
+            })
+            .await
+            .expect("transcript should remain readable")
+            .page
+            .events
+            .is_empty());
+        assert!(
+            repositories::list_queued_agent_jobs(&pool, invitation.session.id)
+                .await
+                .expect("queued jobs should remain readable")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn post_channel_message_checks_unavailable_codex_before_input_validation_or_writes() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let service = ChannelService::new(&pool);
+        let channel = service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+
+        assert_eq!(
+            service
+                .post_channel_message(
+                    &unavailable_app_state(),
+                    PostChannelMessageRequest {
+                        channel_id: channel.id,
+                        text: "   ".to_owned(),
+                        target_agent_user_ids: vec![AgentUserId::new()],
+                    },
+                )
+                .await
+                .expect_err("unavailability must take precedence over invalid client input"),
+            AppError::unavailable()
+        );
+        assert!(service
+            .list_channel_events(ListChannelEventsRequest {
+                channel_id: channel.id,
+                page: EventPageRequest::default(),
+            })
+            .await
+            .expect("read-only transcript should remain available")
+            .page
+            .events
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn post_channel_message_allows_a_trimmed_human_only_message_without_jobs() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let service = ChannelService::new(&pool);
+        let channel = service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+
+        let response = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "\n  An ordinary human-only note.  \t".to_owned(),
+                    target_agent_user_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("an empty target list should remain a valid human-only message");
+
+        assert!(response.jobs.is_empty());
+        assert_eq!(
+            response.event.payload,
+            ChannelEventPayload::Message(MessageEventPayload {
+                text: "An ordinary human-only note.".to_owned(),
+                target_agent_user_ids: Vec::new(),
+            })
+        );
+        assert_eq!(
+            service
+                .list_channel_events(ListChannelEventsRequest {
+                    channel_id: channel.id,
+                    page: EventPageRequest {
+                        cursor: None,
+                        direction: EventPageDirection::After,
+                        limit: Some(1),
+                    },
+                })
+                .await
+                .expect("committed message should be readable")
+                .page
+                .events,
+            vec![response.event]
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_posts_from_separate_connections_serialize_with_distinct_events_and_jobs() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
+        let database_path = temporary_directory.path().join("channels.sqlite3");
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let setup_pool = crate::database::open_test_database(&database_path)
+            .await
+            .expect("migrated temporary database should open");
+        let setup_service = ChannelService::new(&setup_pool);
+        let channel = setup_service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+        let agent = insert_test_agent_user(&setup_pool).await;
+        let invitation = setup_service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: agent.id,
+                },
+            )
+            .await
+            .expect("agent should be invited");
+        setup_pool.close().await;
+
+        // Separate pools guarantee that concurrent calls use independent SQLite
+        // connections rather than one checked-out pool connection.
+        let first_pool = crate::database::open_test_database(&database_path)
+            .await
+            .expect("first posting connection should open");
+        let second_pool = crate::database::open_test_database(&database_path)
+            .await
+            .expect("second posting connection should open");
+        let first_service = ChannelService::new(&first_pool);
+        let second_service = ChannelService::new(&second_pool);
+        let first_app_state = available_app_state();
+        let second_app_state = available_app_state();
+
+        // Force both independent connections to finish the same validation
+        // reads before either one attempts to append. A deferred transaction
+        // cannot safely upgrade both snapshots to writers: one post must fail
+        // after the barrier. This directly reproduces the race that the
+        // production `BEGIN IMMEDIATE` transaction avoids.
+        let deferred_validation_barrier = Arc::new(Barrier::new(2));
+        let first_deferred_barrier = Arc::clone(&deferred_validation_barrier);
+        let second_deferred_barrier = Arc::clone(&deferred_validation_barrier);
+        let (first_deferred_result, second_deferred_result) = tokio::join!(
+            first_service.post_channel_message_with_deferred_validation_barrier_for_test(
+                &first_app_state,
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "First deferred message".to_owned(),
+                    target_agent_user_ids: vec![agent.id],
+                },
+                &first_deferred_barrier,
+            ),
+            second_service.post_channel_message_with_deferred_validation_barrier_for_test(
+                &second_app_state,
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "Second deferred message".to_owned(),
+                    target_agent_user_ids: vec![agent.id],
+                },
+                &second_deferred_barrier,
+            )
+        );
+        assert_eq!(
+            usize::from(first_deferred_result.is_ok())
+                + usize::from(second_deferred_result.is_ok()),
+            1,
+            "two deferred snapshots cannot both upgrade from validation reads to writers"
+        );
+        let deferred_error = first_deferred_result
+            .as_ref()
+            .err()
+            .or_else(|| second_deferred_result.as_ref().err())
+            .expect("one deferred transaction should fail its read-to-write upgrade");
+        assert_eq!(
+            *deferred_error,
+            AppError::internal(),
+            "SQLite's busy snapshot is intentionally translated to the safe internal error"
+        );
+        let deferred_response = first_deferred_result
+            .or(second_deferred_result)
+            .expect("the other deferred transaction should commit");
+        assert_eq!(deferred_response.event.seq, 1);
+        assert_eq!(deferred_response.jobs.len(), 1);
+
+        // The production path acquires the writer slot before validation reads.
+        // Both calls therefore serialize safely rather than retaining the
+        // incompatible deferred snapshots exercised above.
+        let start_barrier = Arc::new(Barrier::new(2));
+        let first_barrier = Arc::clone(&start_barrier);
+        let second_barrier = Arc::clone(&start_barrier);
+        let (first_response, second_response) = tokio::join!(
+            async {
+                first_barrier.wait().await;
+                first_service
+                    .post_channel_message(
+                        &first_app_state,
+                        PostChannelMessageRequest {
+                            channel_id: channel.id,
+                            text: "First concurrent message".to_owned(),
+                            target_agent_user_ids: vec![agent.id],
+                        },
+                    )
+                    .await
+            },
+            async {
+                second_barrier.wait().await;
+                second_service
+                    .post_channel_message(
+                        &second_app_state,
+                        PostChannelMessageRequest {
+                            channel_id: channel.id,
+                            text: "Second concurrent message".to_owned(),
+                            target_agent_user_ids: vec![agent.id],
+                        },
+                    )
+                    .await
+            }
+        );
+        let first_response = first_response.expect("first valid post should commit");
+        let second_response = second_response.expect("second valid post should commit");
+
+        assert_ne!(first_response.event.id, second_response.event.id);
+        assert_ne!(first_response.event.seq, second_response.event.seq);
+        assert_eq!(
+            [first_response.event.seq, second_response.event.seq]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            [2, 3].into_iter().collect(),
+            "both immediate posts allocate a distinct sequence after the deferred regression post"
+        );
+        assert_eq!(first_response.jobs.len(), 1);
+        assert_eq!(second_response.jobs.len(), 1);
+        assert_ne!(first_response.jobs[0].id, second_response.jobs[0].id);
+        assert_eq!(
+            first_response.jobs[0].trigger_event_seq,
+            first_response.event.seq
+        );
+        assert_eq!(
+            second_response.jobs[0].trigger_event_seq,
+            second_response.event.seq
+        );
+
+        let queued_jobs = repositories::list_queued_agent_jobs(&first_pool, invitation.session.id)
+            .await
+            .expect("all committed jobs should be readable");
+        assert_eq!(queued_jobs.len(), 3);
+        assert!(queued_jobs
+            .iter()
+            .any(|job| job.id == deferred_response.jobs[0].id));
+        assert!(queued_jobs
+            .iter()
+            .any(|job| job.id == first_response.jobs[0].id));
+        assert!(queued_jobs
+            .iter()
+            .any(|job| job.id == second_response.jobs[0].id));
+
+        first_pool.close().await;
+        second_pool.close().await;
+    }
+
+    #[tokio::test]
     async fn channels_and_member_summaries_survive_reopening() {
         let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
         let database_path = temporary_directory.path().join("channels.sqlite3");
@@ -785,9 +1429,13 @@ mod tests {
     }
 
     async fn insert_test_agent_user(pool: &SqlitePool) -> AgentUser {
+        insert_named_test_agent_user(pool, "Review agent").await
+    }
+
+    async fn insert_named_test_agent_user(pool: &SqlitePool, display_name: &str) -> AgentUser {
         let agent_user = AgentUser {
             id: AgentUserId::new(),
-            display_name: "Review agent".to_owned(),
+            display_name: display_name.to_owned(),
             provider: Provider::Codex,
             model: "gpt-5-codex".to_owned(),
             instructions: "Review the requested changes.".to_owned(),

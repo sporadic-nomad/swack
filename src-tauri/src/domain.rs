@@ -732,6 +732,7 @@ pub struct ListChannelEventsResponse {
 
 /// Request to persist one explicit local-user message and its selected agent targets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PostChannelMessageRequest {
     pub channel_id: ChannelId,
     pub text: String,

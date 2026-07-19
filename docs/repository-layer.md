@@ -59,6 +59,15 @@ lookup by durable job ID, and a read-only startup recovery selection for
 `starting` and `running` jobs. It does not requeue or otherwise alter jobs
 during that selection.
 
+Posting a local-user message starts a SQLite immediate write transaction before
+it validates the channel and every explicit target agent against
+`agent_sessions`. This serializes concurrent posts before any validation read
+can become stale. Only after all targets resolve to invitations does it append
+the typed `message` payload and insert one `queued` job for each resolved
+session. The resolved session IDs retain the request's target order; an empty
+target list still validates the channel and writes an ordinary human-only
+message.
+
 Lifecycle updates are explicit guarded operations. A job or session transition
 sets the complete requested durable state only when its expected prior status
 matches and returns whether it did. Job failures use the typed

@@ -1,6 +1,9 @@
 //! SQLite queries and transaction helpers; this is the only SQL-owning layer.
 
-use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use chrono::{DateTime, Utc};
 use sqlx::{sqlite::SqliteRow, Row, Sqlite, SqlitePool, Transaction};
@@ -427,6 +430,72 @@ pub async fn append_channel_event_atomically(
     let event = append_channel_event(&mut transaction, event).await?;
     transaction.commit().await.map_err(AppError::from)?;
     Ok(event)
+}
+
+/// Validates a channel and resolves every explicitly targeted invited agent to its session.
+///
+/// The channel and all targets are checked through the same caller-owned
+/// transaction before a message event or job is written. Returned session IDs
+/// preserve the supplied target order, while the query itself proves that
+/// every requested agent is already invited to the channel.
+pub async fn validate_channel_targets_and_get_session_ids(
+    transaction: &mut Transaction<'_, Sqlite>,
+    channel_id: ChannelId,
+    target_agent_user_ids: &[AgentUserId],
+) -> AppResult<Vec<AgentSessionId>> {
+    ensure_channel_exists_in_transaction(transaction, channel_id).await?;
+
+    if target_agent_user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if target_agent_user_ids
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>()
+        .len()
+        != target_agent_user_ids.len()
+    {
+        return Err(AppError::validation_with_message(
+            "Agent targets must be unique.",
+        ));
+    }
+
+    let mut session_ids_by_agent = HashMap::with_capacity(target_agent_user_ids.len());
+    let mut query = sqlx::QueryBuilder::<Sqlite>::new(
+        "SELECT agent_user_id, id FROM agent_sessions WHERE channel_id = ",
+    );
+    query.push_bind(channel_id.to_string());
+    query.push(" AND agent_user_id IN (");
+    for (index, agent_user_id) in target_agent_user_ids.iter().enumerate() {
+        if index > 0 {
+            query.push(", ");
+        }
+        query.push_bind(agent_user_id.to_string());
+    }
+    query.push(")");
+
+    let rows = query
+        .build()
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(AppError::from)?;
+    for row in &rows {
+        session_ids_by_agent.insert(
+            decode_agent_user_id(row, "agent_user_id")?,
+            decode_agent_session_id(row, "id")?,
+        );
+    }
+
+    target_agent_user_ids
+        .iter()
+        .map(|agent_user_id| {
+            session_ids_by_agent
+                .get(agent_user_id)
+                .copied()
+                .ok_or_else(AppError::not_found)
+        })
+        .collect()
 }
 
 /// Reads one canonical channel-event page using only the durable sequence key.
@@ -1048,6 +1117,22 @@ async fn ensure_channel_exists(pool: &SqlitePool, channel_id: ChannelId) -> AppR
     let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE id = ?)")
         .bind(channel_id.to_string())
         .fetch_one(pool)
+        .await
+        .map_err(AppError::from)?;
+    if exists == 1 {
+        Ok(())
+    } else {
+        Err(AppError::not_found())
+    }
+}
+
+async fn ensure_channel_exists_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    channel_id: ChannelId,
+) -> AppResult<()> {
+    let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE id = ?)")
+        .bind(channel_id.to_string())
+        .fetch_one(&mut **transaction)
         .await
         .map_err(AppError::from)?;
     if exists == 1 {

@@ -13,9 +13,15 @@ use crate::{
         GetCodexAvailabilityRequest, GetCodexAvailabilityResponse, InviteAgentToChannelRequest,
         InviteAgentToChannelResponse, ListAgentUsersRequest, ListAgentUsersResponse,
         ListChannelEventsRequest, ListChannelEventsResponse, ListChannelsRequest,
-        ListChannelsResponse, RecheckCodexAvailabilityRequest, RecheckCodexAvailabilityResponse,
+        ListChannelsResponse, PostChannelMessageRequest, PostChannelMessageResponse,
+        RecheckCodexAvailabilityRequest, RecheckCodexAvailabilityResponse,
     },
-    events::{emit_agent_session_updated_after_commit, AgentSessionUpdatedEvent},
+    events::{
+        emit_agent_job_updated_after_commit, emit_agent_session_updated_after_commit,
+        emit_channel_event_created_after_commit, AgentJobUpdatedEvent, AgentSessionUpdatedEvent,
+        ChannelEventCreatedEvent,
+    },
+    runtime::RuntimeManager,
 };
 
 /// The only result convention for Tauri commands.
@@ -133,6 +139,43 @@ pub async fn invite_agent_to_channel(
     Ok(response)
 }
 
+/// Persists one explicit local-user message, then best-effort notifies listeners and workers.
+///
+/// The service commits the message and all target jobs before this handler can
+/// emit a durable event or notify the runtime. Runtime notification does not
+/// construct a Codex process at this boundary.
+#[tauri::command]
+pub async fn post_channel_message(
+    request: PostChannelMessageRequest,
+    app: AppHandle,
+    app_state: State<'_, AppState>,
+    database: State<'_, SqlitePool>,
+    runtime_manager: State<'_, RuntimeManager>,
+) -> CommandResult<PostChannelMessageResponse> {
+    let response = ChannelService::new(database.inner())
+        .post_channel_message(app_state.inner(), request)
+        .await?;
+
+    let _ = emit_channel_event_created_after_commit(
+        &app,
+        ChannelEventCreatedEvent {
+            event: response.event.clone(),
+        },
+    );
+    for job in &response.jobs {
+        let _ = emit_agent_job_updated_after_commit(
+            &app,
+            AgentJobUpdatedEvent {
+                channel_id: response.event.channel_id,
+                job: job.clone(),
+            },
+        );
+        runtime_manager.notify_session_has_queued_job(job.agent_session_id);
+    }
+
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -140,7 +183,8 @@ mod tests {
     use crate::domain::{
         AppError, CreateAgentUserRequest, CreateChannelRequest, GetAgentSessionRequest,
         GetCodexAvailabilityRequest, InviteAgentToChannelRequest, ListAgentUsersRequest,
-        ListChannelEventsRequest, ListChannelsRequest, RecheckCodexAvailabilityRequest,
+        ListChannelEventsRequest, ListChannelsRequest, PostChannelMessageRequest,
+        RecheckCodexAvailabilityRequest,
     };
 
     #[test]
@@ -297,6 +341,26 @@ mod tests {
             "channel_id": channel_id,
             "agent_user_id": agent_user_id,
             "session_id": "00000000-0000-4000-8000-000000000003"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn post_message_request_accepts_only_typed_explicit_target_ids() {
+        let channel_id = "00000000-0000-4000-8000-000000000001";
+        let agent_user_id = "00000000-0000-4000-8000-000000000002";
+
+        assert!(serde_json::from_value::<PostChannelMessageRequest>(json!({
+            "channel_id": channel_id,
+            "text": "Please investigate this.",
+            "target_agent_user_ids": [agent_user_id]
+        }))
+        .is_ok());
+        assert!(serde_json::from_value::<PostChannelMessageRequest>(json!({
+            "channel_id": channel_id,
+            "text": "Please investigate this.",
+            "target_agent_user_ids": [agent_user_id],
+            "arbitrary_frontend_json": { "dispatch_all": true }
         }))
         .is_err());
     }
