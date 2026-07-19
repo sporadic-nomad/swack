@@ -17,11 +17,6 @@ use crate::{
         RecheckCodexAvailabilityRequest, RecheckCodexAvailabilityResponse, RetryAgentJobRequest,
         RetryAgentJobResponse,
     },
-    events::{
-        emit_agent_job_updated_after_commit, emit_agent_session_updated_after_commit,
-        emit_channel_event_created_after_commit, AgentJobUpdatedEvent, AgentSessionUpdatedEvent,
-        ChannelEventCreatedEvent,
-    },
     runtime::RuntimeManager,
 };
 
@@ -126,24 +121,15 @@ pub async fn invite_agent_to_channel(
     app_state: State<'_, AppState>,
     database: State<'_, SqlitePool>,
 ) -> CommandResult<InviteAgentToChannelResponse> {
-    let response = ChannelService::new(database.inner())
+    ChannelService::with_frontend_event_emitter(database.inner(), &app)
         .invite_agent_to_channel(app_state.inner(), request)
-        .await?;
-
-    let _ = emit_agent_session_updated_after_commit(
-        &app,
-        AgentSessionUpdatedEvent {
-            session: response.session.clone(),
-        },
-    );
-
-    Ok(response)
+        .await
 }
 
-/// Persists one explicit local-user message, then best-effort notifies listeners and workers.
+/// Persists one explicit local-user message through the post-commit service boundary.
 ///
-/// The service commits the message and all target jobs before this handler can
-/// emit a durable event or notify the runtime. Runtime notification does not
+/// The service commits the message and all target jobs before it emits a
+/// durable event or notifies the runtime. Runtime notification does not
 /// construct a Codex process at this boundary.
 #[tauri::command]
 pub async fn post_channel_message(
@@ -153,34 +139,15 @@ pub async fn post_channel_message(
     database: State<'_, SqlitePool>,
     runtime_manager: State<'_, RuntimeManager>,
 ) -> CommandResult<PostChannelMessageResponse> {
-    let response = ChannelService::new(database.inner())
+    ChannelService::with_post_commit_dependencies(database.inner(), &app, runtime_manager.inner())
         .post_channel_message(app_state.inner(), request)
-        .await?;
-
-    let _ = emit_channel_event_created_after_commit(
-        &app,
-        ChannelEventCreatedEvent {
-            event: response.event.clone(),
-        },
-    );
-    for job in &response.jobs {
-        let _ = emit_agent_job_updated_after_commit(
-            &app,
-            AgentJobUpdatedEvent {
-                channel_id: response.event.channel_id,
-                job: job.clone(),
-            },
-        );
-        runtime_manager.notify_session_has_queued_job(job.agent_session_id);
-    }
-
-    Ok(response)
+        .await
 }
 
-/// Deliberately requeues a failed or interrupted job after the database commits.
+/// Deliberately requeues a failed or interrupted job through the post-commit service boundary.
 ///
 /// The service gates Codex availability before it accesses SQLite. Once the
-/// same durable job row is queued again, this command emits its committed job
+/// same durable job row is queued again, the service emits its committed job
 /// and session state and wakes only that session's runtime worker.
 #[tauri::command]
 pub async fn retry_agent_job(
@@ -190,26 +157,9 @@ pub async fn retry_agent_job(
     database: State<'_, SqlitePool>,
     runtime_manager: State<'_, RuntimeManager>,
 ) -> CommandResult<RetryAgentJobResponse> {
-    let response = ChannelService::new(database.inner())
+    ChannelService::with_post_commit_dependencies(database.inner(), &app, runtime_manager.inner())
         .retry_agent_job(app_state.inner(), request)
-        .await?;
-
-    let _ = emit_agent_job_updated_after_commit(
-        &app,
-        AgentJobUpdatedEvent {
-            channel_id: response.session.channel_id,
-            job: response.job.clone(),
-        },
-    );
-    let _ = emit_agent_session_updated_after_commit(
-        &app,
-        AgentSessionUpdatedEvent {
-            session: response.session.clone(),
-        },
-    );
-    runtime_manager.notify_session_has_queued_job(response.job.agent_session_id);
-
-    Ok(response)
+        .await
 }
 
 #[cfg(test)]

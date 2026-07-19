@@ -19,11 +19,22 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
+/// The durable database made available after migrations and startup recovery.
+///
+/// Startup recovery runs before the pool is managed by Tauri, so its committed
+/// records travel with the initialized pool. The application can then publish
+/// their best-effort frontend notifications only after all managed state is
+/// ready, while a failed recovery prevents initialization altogether.
+pub struct InitializedDatabase {
+    pub pool: SqlitePool,
+    pub startup_recovery: Vec<repositories::StartupRecoveryRecord>,
+}
+
 /// Opens Swack's durable database in Tauri's application-data directory.
 ///
 /// The production database path is deliberately fixed here rather than accepted
 /// from a command or other UI-facing input.
-pub async fn open_app_database(app: &AppHandle) -> AppResult<SqlitePool> {
+pub async fn open_app_database(app: &AppHandle) -> AppResult<InitializedDatabase> {
     let app_data_directory = app
         .path()
         .app_data_dir()
@@ -40,6 +51,17 @@ pub async fn open_app_database(app: &AppHandle) -> AppResult<SqlitePool> {
 /// This exists for Rust test support only. Production startup must use
 /// [`open_app_database`] so it cannot read a UI-provided database path.
 pub async fn open_test_database(database_path: &Path) -> AppResult<SqlitePool> {
+    Ok(open_database_at(database_path).await?.pool)
+}
+
+/// Opens a test database and retains the committed startup-recovery records.
+///
+/// This mirrors production initialization for tests that must verify the
+/// notifications published after the database transaction has committed.
+#[cfg(test)]
+pub async fn open_test_database_with_startup_recovery(
+    database_path: &Path,
+) -> AppResult<InitializedDatabase> {
     open_database_at(database_path).await
 }
 
@@ -51,7 +73,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> AppResult<()> {
         .map_err(|error| database_initialization_error("running database migrations", error))
 }
 
-async fn open_database_at(database_path: &Path) -> AppResult<SqlitePool> {
+async fn open_database_at(database_path: &Path) -> AppResult<InitializedDatabase> {
     let options = SqliteConnectOptions::new()
         .filename(database_path)
         .create_if_missing(true)
@@ -79,11 +101,14 @@ async fn open_database_at(database_path: &Path) -> AppResult<SqlitePool> {
         .map_err(|error| database_initialization_error("opening local database", error))?;
 
     run_migrations(&pool).await?;
-    repositories::recover_interrupted_jobs_on_startup(&pool)
+    let startup_recovery = repositories::recover_interrupted_jobs_on_startup(&pool)
         .await
         .map_err(|error| database_initialization_error("recovering interrupted jobs", error))?;
 
-    Ok(pool)
+    Ok(InitializedDatabase {
+        pool,
+        startup_recovery,
+    })
 }
 
 fn database_initialization_error(stage: &'static str, error: impl Display) -> AppError {

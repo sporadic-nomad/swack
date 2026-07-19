@@ -34,7 +34,9 @@ database records each embedded migration once; rerunning initialization is
 idempotent. Recovery does not replay work: it marks active prior-process jobs
 `interrupted`, records one compact `turn_interrupted` event per job, marks the
 associated sessions `failed`, and leaves queued jobs untouched for explicit
-retry.
+retry. Only after that transaction commits does initialization return the
+recovered records to Tauri setup, which best-effort emits the normal durable
+event, job, and session notifications. Recovery never wakes a worker.
 
 # Schema validation boundaries
 

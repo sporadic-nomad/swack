@@ -92,9 +92,10 @@ valid human-only message and creates no job. Unknown or non-invited targets
 roll back the whole request; Swack never infers targets from message text or
 enqueues work in response to an agent message.
 
-After that transaction commits, the command best-effort emits the durable
-channel-event and job-update envelopes and notifies each affected runtime
-session. The notification boundary does not start a Codex process itself.
+After that transaction commits, the channel service's post-commit collector
+best-effort emits the durable channel-event and job-update envelopes and
+notifies each affected runtime session. The notification boundary does not
+start a Codex process itself.
 
 ## Explicit job retry
 
@@ -106,9 +107,10 @@ the same row, increments `attempt_count`, clears its safe failure and lifecycle
 timestamps, preserves its trigger and FIFO order, and returns it and its
 session as `queued`.
 
-After that transaction commits, the command best-effort emits the job and
-session update envelopes and notifies only the retried job's session. The
-notifier does not itself construct or replay a Codex process.
+After that transaction commits, the channel service's post-commit collector
+best-effort emits the job and session update envelopes and notifies only the
+retried job's session. The notifier does not itself construct or replay a Codex
+process.
 
 ## Transcript and session read commands
 
@@ -138,7 +140,9 @@ read-only SQLite command and remains available when Codex is unavailable.
 # Live events
 
 `src-tauri/src/events.rs` is the single Rust source of truth for these names
-and their serialized envelopes:
+and their serialized envelopes. `ChannelService` collects the canonical DTOs
+as it performs a transaction, then delivers them through the injectable
+`FrontendEventEmitter` only after a successful commit:
 
 | Event name | Envelope | Delivery rule |
 | --- | --- | --- |
@@ -158,9 +162,11 @@ alter its result.
 
 `agent-output` follows the same best-effort rule. A failed transient delta is
 simply dropped: it is not persisted, replayed, retried as a durable event, or
-reported as a command failure. Listeners that reconnect or restart reload the
-canonical SQLite transcript and durable job/session state; they must discard
-any prior `agent-output` deltas.
+reported as a command failure. A frontend listener treats every durable event
+as a reconciliation hint rather than an authority to create or alter history.
+On reconnect or restart it must call the transcript and session read commands,
+merge the canonical SQLite results by sequence/ID, and discard every prior
+`agent-output` delta.
 
 # Related documents
 

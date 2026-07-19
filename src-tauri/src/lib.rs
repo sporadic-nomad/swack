@@ -24,17 +24,23 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let database =
+            let initialized_database =
                 tauri::async_runtime::block_on(database::open_app_database(app.handle()))
                     .expect("failed to initialize Swack's local database");
+            let startup_recovery = initialized_database.startup_recovery;
             let app_state = tauri::async_runtime::block_on(app_state::AppState::initialize());
             let runtime_manager = runtime::RuntimeManager::new();
             let codex_adapter = codex_adapter::CodexAdapter::new();
 
-            app.manage(database);
+            app.manage(initialized_database.pool);
             app.manage(app_state);
             app.manage(runtime_manager);
             app.manage(codex_adapter);
+            channel_service::ChannelService::publish_startup_recovery_after_commit(
+                app.handle(),
+                app.state::<runtime::RuntimeManager>().inner(),
+                startup_recovery,
+            );
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -17,11 +17,116 @@ use crate::{
         ListChannelsRequest, ListChannelsResponse, MessageEventPayload, PostChannelMessageRequest,
         PostChannelMessageResponse, RetryAgentJobRequest, RetryAgentJobResponse, Timestamp,
     },
+    events::{
+        AgentJobUpdatedEvent, AgentSessionUpdatedEvent, ChannelEventCreatedEvent,
+        FrontendEventEmitter,
+    },
     repositories::{
         self, CanonicalWorkingDirectory, NewAgentInvitation, NewChannel, NewChannelEvent,
         NewQueuedAgentJob,
     },
+    runtime::WorkerNotifier,
 };
+
+/// An intentionally silent event target for service callers that do not own a
+/// frontend event sink, such as focused repository-backed tests.
+struct NoopFrontendEventEmitter;
+
+impl FrontendEventEmitter for NoopFrontendEventEmitter {
+    fn emit_channel_event_created(
+        &self,
+        _payload: ChannelEventCreatedEvent,
+    ) -> crate::events::FrontendEventEmission {
+        crate::events::FrontendEventEmission::Dropped
+    }
+
+    fn emit_agent_job_updated(
+        &self,
+        _payload: AgentJobUpdatedEvent,
+    ) -> crate::events::FrontendEventEmission {
+        crate::events::FrontendEventEmission::Dropped
+    }
+
+    fn emit_agent_session_updated(
+        &self,
+        _payload: AgentSessionUpdatedEvent,
+    ) -> crate::events::FrontendEventEmission {
+        crate::events::FrontendEventEmission::Dropped
+    }
+}
+
+/// An intentionally silent worker target for mutations that cannot enqueue
+/// work, and for service tests that do not assert runtime interaction.
+struct NoopWorkerNotifier;
+
+impl WorkerNotifier for NoopWorkerNotifier {
+    fn notify_session_has_queued_job(&self, _agent_session_id: AgentSessionId) {}
+}
+
+static NOOP_FRONTEND_EVENT_EMITTER: NoopFrontendEventEmitter = NoopFrontendEventEmitter;
+static NOOP_WORKER_NOTIFIER: NoopWorkerNotifier = NoopWorkerNotifier;
+
+/// Durable changes accumulated inside one service-owned transaction.
+///
+/// Values enter this collector only after the repository has returned the
+/// canonical DTO it wrote. `publish` is deliberately called only after the
+/// transaction's successful commit, so frontend notifications are never a
+/// source of durable history and worker wakeups never precede a queued row.
+#[derive(Default)]
+struct PostCommitChanges {
+    channel_events: Vec<crate::domain::ChannelEvent>,
+    job_updates: Vec<AgentJobUpdatedEvent>,
+    session_updates: Vec<AgentSessionUpdatedEvent>,
+    queued_session_ids: Vec<AgentSessionId>,
+}
+
+impl PostCommitChanges {
+    fn record_channel_event(&mut self, event: crate::domain::ChannelEvent) {
+        self.channel_events.push(event);
+    }
+
+    fn record_job_update(&mut self, channel_id: ChannelId, job: crate::domain::AgentJob) {
+        self.job_updates
+            .push(AgentJobUpdatedEvent { channel_id, job });
+    }
+
+    fn record_session_update(&mut self, session: crate::domain::AgentSession) {
+        self.session_updates
+            .push(AgentSessionUpdatedEvent { session });
+    }
+
+    fn record_queued_session(&mut self, agent_session_id: AgentSessionId) {
+        if !self.queued_session_ids.contains(&agent_session_id) {
+            self.queued_session_ids.push(agent_session_id);
+        }
+    }
+
+    /// Delivers every accumulated notification after its write has committed.
+    ///
+    /// Receipts are telemetry only. The event implementation is responsible
+    /// for logging a dropped delivery without including user-controlled
+    /// payloads, and neither a dropped event nor a worker wake may alter the
+    /// successful response that came from SQLite.
+    fn publish(
+        self,
+        frontend_event_emitter: &dyn FrontendEventEmitter,
+        worker_notifier: &dyn WorkerNotifier,
+    ) {
+        for event in self.channel_events {
+            let _ = frontend_event_emitter
+                .emit_channel_event_created(ChannelEventCreatedEvent { event });
+        }
+        for payload in self.job_updates {
+            let _ = frontend_event_emitter.emit_agent_job_updated(payload);
+        }
+        for payload in self.session_updates {
+            let _ = frontend_event_emitter.emit_agent_session_updated(payload);
+        }
+        for agent_session_id in self.queued_session_ids {
+            worker_notifier.notify_session_has_queued_job(agent_session_id);
+        }
+    }
+}
 
 /// Application service for durable channels and their invited agent sessions.
 ///
@@ -29,12 +134,63 @@ use crate::{
 /// repository owns the SQLite writes, including the invitation transaction.
 pub struct ChannelService<'a> {
     pool: &'a SqlitePool,
+    frontend_event_emitter: &'a dyn FrontendEventEmitter,
+    worker_notifier: &'a dyn WorkerNotifier,
 }
 
 impl<'a> ChannelService<'a> {
     /// Creates the service from the managed durable database pool.
     pub const fn new(pool: &'a SqlitePool) -> Self {
-        Self { pool }
+        Self::with_post_commit_dependencies(
+            pool,
+            &NOOP_FRONTEND_EVENT_EMITTER,
+            &NOOP_WORKER_NOTIFIER,
+        )
+    }
+
+    /// Creates the service with the post-commit targets owned by a command or
+    /// runtime workflow. The targets are not called until the database write
+    /// succeeds, which makes the transaction boundary explicit and testable.
+    pub const fn with_post_commit_dependencies(
+        pool: &'a SqlitePool,
+        frontend_event_emitter: &'a dyn FrontendEventEmitter,
+        worker_notifier: &'a dyn WorkerNotifier,
+    ) -> Self {
+        Self {
+            pool,
+            frontend_event_emitter,
+            worker_notifier,
+        }
+    }
+
+    /// Creates the service with a frontend event target for a mutation that
+    /// cannot enqueue runtime work, such as an agent invitation.
+    pub const fn with_frontend_event_emitter(
+        pool: &'a SqlitePool,
+        frontend_event_emitter: &'a dyn FrontendEventEmitter,
+    ) -> Self {
+        Self::with_post_commit_dependencies(pool, frontend_event_emitter, &NOOP_WORKER_NOTIFIER)
+    }
+
+    /// Publishes the committed records produced by startup interruption recovery.
+    ///
+    /// Database initialization has no Tauri listener while its recovery
+    /// transaction executes. Its caller invokes this only after receiving the
+    /// successfully committed records and after application state is managed.
+    /// Recovery interrupts work rather than queueing it, so this deliberately
+    /// sends no worker wake even when a notifier is provided.
+    pub fn publish_startup_recovery_after_commit(
+        frontend_event_emitter: &dyn FrontendEventEmitter,
+        worker_notifier: &dyn WorkerNotifier,
+        recovery_records: Vec<repositories::StartupRecoveryRecord>,
+    ) {
+        let mut changes = PostCommitChanges::default();
+        for recovery in recovery_records {
+            changes.record_channel_event(recovery.event.clone());
+            changes.record_job_update(recovery.event.channel_id, recovery.job);
+            changes.record_session_update(recovery.session);
+        }
+        changes.publish(frontend_event_emitter, worker_notifier);
     }
 
     /// Validates and persists a channel with an existing canonical directory.
@@ -126,6 +282,11 @@ impl<'a> ChannelService<'a> {
         let created_invitation =
             repositories::invite_agent_to_channel(self.pool, &invitation).await?;
 
+        let mut changes = PostCommitChanges::default();
+        changes.record_session_update(created_invitation.session.clone());
+        // `invite_agent_to_channel` has committed before it returns its DTO.
+        changes.publish(self.frontend_event_emitter, self.worker_notifier);
+
         Ok(InviteAgentToChannelResponse {
             member: created_invitation.member,
             session: created_invitation.session,
@@ -194,7 +355,15 @@ impl<'a> ChannelService<'a> {
             );
         }
 
+        let mut changes = PostCommitChanges::default();
+        changes.record_channel_event(event.clone());
+        for job in &jobs {
+            changes.record_job_update(event.channel_id, job.clone());
+            changes.record_queued_session(job.agent_session_id);
+        }
+
         transaction.commit().await.map_err(AppError::from)?;
+        changes.publish(self.frontend_event_emitter, self.worker_notifier);
 
         Ok(PostChannelMessageResponse { event, jobs })
     }
@@ -214,6 +383,13 @@ impl<'a> ChannelService<'a> {
 
         let (job, session) =
             repositories::retry_agent_job(self.pool, request.job_id, Timestamp::now()?).await?;
+
+        let mut changes = PostCommitChanges::default();
+        changes.record_job_update(session.channel_id, job.clone());
+        changes.record_session_update(session.clone());
+        changes.record_queued_session(job.agent_session_id);
+        // `retry_agent_job` commits before it returns its durable DTOs.
+        changes.publish(self.frontend_event_emitter, self.worker_notifier);
 
         Ok(RetryAgentJobResponse { job, session })
     }
@@ -378,7 +554,11 @@ const fn invalid_working_directory() -> AppError {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf, sync::Arc};
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+    };
 
     use sqlx::{query_scalar, Sqlite, SqlitePool, Transaction};
     use tempfile::TempDir;
@@ -392,6 +572,85 @@ mod tests {
         GetAgentSessionRequest, ListChannelEventsRequest, MessageEventPayload, Provider,
         RetryAgentJobRequest, SanitizedFailure, ToolStartedEventPayload, TurnStartedEventPayload,
     };
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum RecordedFrontendEvent {
+        ChannelEvent(ChannelEventCreatedEvent),
+        Job(AgentJobUpdatedEvent),
+        Session(AgentSessionUpdatedEvent),
+    }
+
+    #[derive(Default)]
+    struct RecordingFrontendEventEmitter {
+        events: Mutex<Vec<RecordedFrontendEvent>>,
+    }
+
+    impl RecordingFrontendEventEmitter {
+        fn recorded_events(&self) -> Vec<RecordedFrontendEvent> {
+            self.events
+                .lock()
+                .expect("test event recorder lock should not be poisoned")
+                .clone()
+        }
+    }
+
+    impl FrontendEventEmitter for RecordingFrontendEventEmitter {
+        fn emit_channel_event_created(
+            &self,
+            payload: ChannelEventCreatedEvent,
+        ) -> crate::events::FrontendEventEmission {
+            self.events
+                .lock()
+                .expect("test event recorder lock should not be poisoned")
+                .push(RecordedFrontendEvent::ChannelEvent(payload));
+            crate::events::FrontendEventEmission::Emitted
+        }
+
+        fn emit_agent_job_updated(
+            &self,
+            payload: AgentJobUpdatedEvent,
+        ) -> crate::events::FrontendEventEmission {
+            self.events
+                .lock()
+                .expect("test event recorder lock should not be poisoned")
+                .push(RecordedFrontendEvent::Job(payload));
+            crate::events::FrontendEventEmission::Emitted
+        }
+
+        fn emit_agent_session_updated(
+            &self,
+            payload: AgentSessionUpdatedEvent,
+        ) -> crate::events::FrontendEventEmission {
+            self.events
+                .lock()
+                .expect("test event recorder lock should not be poisoned")
+                .push(RecordedFrontendEvent::Session(payload));
+            crate::events::FrontendEventEmission::Emitted
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingWorkerNotifier {
+        woken_session_ids: Mutex<Vec<AgentSessionId>>,
+    }
+
+    impl RecordingWorkerNotifier {
+        fn woken_session_ids(&self) -> Vec<AgentSessionId> {
+            self.woken_session_ids
+                .lock()
+                .expect("test worker recorder lock should not be poisoned")
+                .clone()
+        }
+    }
+
+    impl WorkerNotifier for RecordingWorkerNotifier {
+        fn notify_session_has_queued_job(&self, agent_session_id: AgentSessionId) {
+            self.woken_session_ids
+                .lock()
+                .expect("test worker recorder lock should not be poisoned")
+                .push(agent_session_id);
+        }
+    }
 
     #[tokio::test]
     async fn invalid_channel_names_and_working_directories_return_validation_without_writes() {
@@ -1547,9 +1806,13 @@ mod tests {
             .expect("lifecycle state should commit");
 
         pool.close().await;
-        let reopened_pool = crate::database::open_test_database(&database_path)
-            .await
-            .expect("opening the database should run interruption recovery");
+        let initialized_database =
+            crate::database::open_test_database_with_startup_recovery(&database_path)
+                .await
+                .expect("opening the database should run interruption recovery");
+        let startup_recovery = initialized_database.startup_recovery.clone();
+        let reopened_pool = initialized_database.pool;
+        assert_eq!(startup_recovery.len(), 2);
 
         for active_job in [&first_active, &second_active] {
             let recovered = repositories::get_agent_job(&reopened_pool, active_job.id)
@@ -1606,6 +1869,38 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(interrupted_job_ids, vec![first_active.id, second_active.id]);
+
+        let frontend_events = RecordingFrontendEventEmitter::default();
+        let worker_notifier = RecordingWorkerNotifier::default();
+        ChannelService::publish_startup_recovery_after_commit(
+            &frontend_events,
+            &worker_notifier,
+            startup_recovery.clone(),
+        );
+        let mut expected_frontend_events = startup_recovery
+            .iter()
+            .map(|recovery| {
+                RecordedFrontendEvent::ChannelEvent(ChannelEventCreatedEvent {
+                    event: recovery.event.clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+        expected_frontend_events.extend(startup_recovery.iter().map(|recovery| {
+            RecordedFrontendEvent::Job(AgentJobUpdatedEvent {
+                channel_id: recovery.event.channel_id,
+                job: recovery.job.clone(),
+            })
+        }));
+        expected_frontend_events.extend(startup_recovery.iter().map(|recovery| {
+            RecordedFrontendEvent::Session(AgentSessionUpdatedEvent {
+                session: recovery.session.clone(),
+            })
+        }));
+        assert_eq!(frontend_events.recorded_events(), expected_frontend_events);
+        assert!(
+            worker_notifier.woken_session_ids().is_empty(),
+            "startup recovery interrupts work and must not wake a worker"
+        );
         reopened_pool.close().await;
 
         let reopened_again_pool = crate::database::open_test_database(&database_path)
@@ -1901,6 +2196,286 @@ mod tests {
                 AgentJobStatus::Queued
             );
         }
+    }
+
+    #[tokio::test]
+    async fn post_commit_collector_emits_only_committed_message_and_job_dtos_then_wakes_each_session_once(
+    ) {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let setup_service = ChannelService::new(&pool);
+        let channel = setup_service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+        let first_agent = insert_test_agent_user(&pool).await;
+        let second_agent = insert_named_test_agent_user(&pool, "Implementer agent").await;
+        let first_invitation = setup_service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: first_agent.id,
+                },
+            )
+            .await
+            .expect("first agent should be invited");
+        let second_invitation = setup_service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: second_agent.id,
+                },
+            )
+            .await
+            .expect("second agent should be invited");
+
+        let frontend_events = RecordingFrontendEventEmitter::default();
+        let worker_notifier = RecordingWorkerNotifier::default();
+        let service = ChannelService::with_post_commit_dependencies(
+            &pool,
+            &frontend_events,
+            &worker_notifier,
+        );
+        let response = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "Persist this before notifying anyone.".to_owned(),
+                    target_agent_user_ids: vec![second_agent.id, first_agent.id],
+                },
+            )
+            .await
+            .expect("message and every target job should commit");
+
+        assert_eq!(
+            repositories::list_channel_event_page(
+                &pool,
+                channel.id,
+                &EventPageRequest {
+                    cursor: None,
+                    direction: EventPageDirection::After,
+                    limit: Some(10),
+                },
+            )
+            .await
+            .expect("committed transcript should be readable")
+            .events,
+            vec![response.event.clone()],
+            "the emitted event DTO is backed by the committed canonical transcript"
+        );
+        for job in &response.jobs {
+            assert_eq!(
+                repositories::get_agent_job(&pool, job.id)
+                    .await
+                    .expect("committed queued job should be readable"),
+                *job,
+                "the emitted job DTO is backed by the committed row"
+            );
+        }
+        assert_eq!(
+            frontend_events.recorded_events(),
+            vec![
+                RecordedFrontendEvent::ChannelEvent(ChannelEventCreatedEvent {
+                    event: response.event.clone(),
+                }),
+                RecordedFrontendEvent::Job(AgentJobUpdatedEvent {
+                    channel_id: channel.id,
+                    job: response.jobs[0].clone(),
+                }),
+                RecordedFrontendEvent::Job(AgentJobUpdatedEvent {
+                    channel_id: channel.id,
+                    job: response.jobs[1].clone(),
+                }),
+            ]
+        );
+        assert_eq!(
+            worker_notifier.woken_session_ids(),
+            vec![second_invitation.session.id, first_invitation.session.id],
+            "each committed inserted job wakes exactly its affected session once"
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_drops_collected_notifications_and_worker_wakes() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let setup_service = ChannelService::new(&pool);
+        let channel = setup_service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+        let invited_agent = insert_test_agent_user(&pool).await;
+        let invitation = setup_service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: invited_agent.id,
+                },
+            )
+            .await
+            .expect("agent should be invited");
+
+        let frontend_events = RecordingFrontendEventEmitter::default();
+        let worker_notifier = RecordingWorkerNotifier::default();
+        let service = ChannelService::with_post_commit_dependencies(
+            &pool,
+            &frontend_events,
+            &worker_notifier,
+        );
+        assert_eq!(
+            service
+                .post_channel_message(
+                    &available_app_state(),
+                    PostChannelMessageRequest {
+                        channel_id: channel.id,
+                        text: "Do not notify this failed post.".to_owned(),
+                        target_agent_user_ids: vec![invited_agent.id, AgentUserId::new()],
+                    },
+                )
+                .await
+                .expect_err("a non-invited target must roll the whole operation back"),
+            AppError::not_found()
+        );
+
+        assert!(frontend_events.recorded_events().is_empty());
+        assert!(worker_notifier.woken_session_ids().is_empty());
+        assert!(repositories::list_channel_event_page(
+            &pool,
+            channel.id,
+            &EventPageRequest::default(),
+        )
+        .await
+        .expect("rolled-back transcript should remain readable")
+        .events
+        .is_empty());
+        assert!(
+            repositories::list_queued_agent_jobs(&pool, invitation.session.id)
+                .await
+                .expect("rolled-back jobs should remain readable")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_collector_emits_committed_job_and_session_then_wakes_only_that_session() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let setup_service = ChannelService::new(&pool);
+        let channel = setup_service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+        let agent = insert_test_agent_user(&pool).await;
+        let invitation = setup_service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: agent.id,
+                },
+            )
+            .await
+            .expect("agent should be invited");
+        let failed_job = setup_service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "Retry this job.".to_owned(),
+                    target_agent_user_ids: vec![agent.id],
+                },
+            )
+            .await
+            .expect("job should be created")
+            .jobs
+            .into_iter()
+            .next()
+            .expect("one job should be returned");
+        let failed_at = Timestamp::now().expect("current timestamp should persist");
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        transition_job_for_test(
+            &mut transaction,
+            &failed_job,
+            AgentJobStatus::Failed,
+            Some(SanitizedFailure::new(AgentFailureCode::ProcessFailed)),
+            Some(failed_at.clone()),
+            Some(failed_at.clone()),
+        )
+        .await;
+        transition_session_for_test(
+            &mut transaction,
+            &invitation.session,
+            AgentSessionStatus::Failed,
+            failed_at,
+        )
+        .await;
+        transaction
+            .commit()
+            .await
+            .expect("failure state should commit");
+
+        let frontend_events = RecordingFrontendEventEmitter::default();
+        let worker_notifier = RecordingWorkerNotifier::default();
+        let service = ChannelService::with_post_commit_dependencies(
+            &pool,
+            &frontend_events,
+            &worker_notifier,
+        );
+        let response = service
+            .retry_agent_job(
+                &available_app_state(),
+                RetryAgentJobRequest {
+                    job_id: failed_job.id,
+                },
+            )
+            .await
+            .expect("failed job should retry");
+
+        assert_eq!(
+            repositories::get_agent_job(&pool, response.job.id)
+                .await
+                .expect("retried job should be readable"),
+            response.job
+        );
+        assert_eq!(
+            repositories::get_agent_session_by_id(&pool, response.session.id)
+                .await
+                .expect("retried session should be readable"),
+            response.session
+        );
+        assert_eq!(
+            frontend_events.recorded_events(),
+            vec![
+                RecordedFrontendEvent::Job(AgentJobUpdatedEvent {
+                    channel_id: channel.id,
+                    job: response.job.clone(),
+                }),
+                RecordedFrontendEvent::Session(AgentSessionUpdatedEvent {
+                    session: response.session.clone(),
+                }),
+            ]
+        );
+        assert_eq!(
+            worker_notifier.woken_session_ids(),
+            vec![invitation.session.id],
+            "a retry wakes only the retried job's session exactly once"
+        );
     }
 
     async fn transition_job_for_test(

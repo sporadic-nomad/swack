@@ -76,6 +76,49 @@ pub enum FrontendEventEmission {
     Dropped,
 }
 
+/// Emits committed durable-state notifications to frontend listeners.
+///
+/// Services depend on this narrow interface rather than on Tauri directly so
+/// their transaction boundaries can be tested with an in-process recorder.
+/// Implementations must treat delivery as best effort: a dropped notification
+/// is observable but can never invalidate an already committed SQLite write.
+pub trait FrontendEventEmitter: Send + Sync {
+    /// Emits one canonical channel event that has already committed.
+    fn emit_channel_event_created(
+        &self,
+        payload: ChannelEventCreatedEvent,
+    ) -> FrontendEventEmission;
+
+    /// Emits one agent-job state that has already committed.
+    fn emit_agent_job_updated(&self, payload: AgentJobUpdatedEvent) -> FrontendEventEmission;
+
+    /// Emits one agent-session state that has already committed.
+    fn emit_agent_session_updated(
+        &self,
+        payload: AgentSessionUpdatedEvent,
+    ) -> FrontendEventEmission;
+}
+
+impl<R: Runtime> FrontendEventEmitter for AppHandle<R> {
+    fn emit_channel_event_created(
+        &self,
+        payload: ChannelEventCreatedEvent,
+    ) -> FrontendEventEmission {
+        emit_channel_event_created_after_commit(self, payload)
+    }
+
+    fn emit_agent_job_updated(&self, payload: AgentJobUpdatedEvent) -> FrontendEventEmission {
+        emit_agent_job_updated_after_commit(self, payload)
+    }
+
+    fn emit_agent_session_updated(
+        &self,
+        payload: AgentSessionUpdatedEvent,
+    ) -> FrontendEventEmission {
+        emit_agent_session_updated_after_commit(self, payload)
+    }
+}
+
 impl FrontendEventEmission {
     /// Returns whether Tauri accepted this event for frontend delivery.
     pub const fn was_emitted(self) -> bool {
