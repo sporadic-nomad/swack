@@ -1,6 +1,6 @@
 # T10 — Coalesce activity deliveries
 
-**Status:** not started  
+**Status:** complete
 **Depends on:** T06, T09
 
 ## Goal
@@ -23,3 +23,13 @@ Persist one debounced pending delivery per recipient session.
   and the latest deadline.
 - The helper performs no notification or runtime wake before its transaction
   commits.
+
+## Completion note
+
+2026-07-21 — `append_activity_and_coalesce_deliveries` now snapshots active
+recipient sessions within its caller-owned transaction and returns each
+canonical queued job with the reconciled session state needed for post-commit
+publication. It coalesces rapid message and membership activity by preserving
+one queued row per session, unioning delivery reasons, advancing its high-water
+sequence, and resetting the deterministic one-second deadline. Focused
+repository coverage verifies coalescing and rollback isolation.

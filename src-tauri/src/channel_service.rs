@@ -303,8 +303,25 @@ impl<'a> ChannelService<'a> {
         .await?;
 
         let mut changes = PostCommitChanges::default();
-        if let DirectMessageCreation::Created { invitation, .. } = &result {
+        if let DirectMessageCreation::Created {
+            channel,
+            invitation,
+        } = &result
+        {
+            let activity = repositories::append_member_joined_activity(
+                self.pool,
+                channel.id,
+                invitation.member.agent_user_id,
+                invitation.session.id,
+                Timestamp::now()?,
+            )
+            .await?;
+            changes.record_channel_event(activity.event);
             changes.record_session_update(invitation.session.clone());
+            for job in activity.jobs {
+                changes.record_job_update(channel.id, job.clone());
+                changes.record_queued_session(job.agent_session_id);
+            }
         }
         changes.publish(self.frontend_event_emitter, self.worker_notifier);
 
@@ -393,14 +410,33 @@ impl<'a> ChannelService<'a> {
         let created_invitation =
             repositories::invite_agent_to_channel(self.pool, &invitation).await?;
 
+        let activity = repositories::append_member_joined_activity(
+            self.pool,
+            created_invitation.member.channel_id,
+            created_invitation.member.agent_user_id,
+            created_invitation.session.id,
+            Timestamp::now()?,
+        )
+        .await?;
+        let session = repositories::get_agent_session(
+            self.pool,
+            created_invitation.member.channel_id,
+            created_invitation.member.agent_user_id,
+        )
+        .await?;
         let mut changes = PostCommitChanges::default();
-        changes.record_session_update(created_invitation.session.clone());
+        changes.record_channel_event(activity.event);
+        changes.record_session_update(session.clone());
+        for job in activity.jobs {
+            changes.record_job_update(created_invitation.member.channel_id, job.clone());
+            changes.record_queued_session(job.agent_session_id);
+        }
         // `invite_agent_to_channel` has committed before it returns its DTO.
         changes.publish(self.frontend_event_emitter, self.worker_notifier);
 
         Ok(InviteAgentToChannelResponse {
             member: created_invitation.member,
-            session: created_invitation.session,
+            session,
         })
     }
 
@@ -466,7 +502,7 @@ impl<'a> ChannelService<'a> {
         .execute(&mut *transaction)
         .await
         .map_err(AppError::from)?;
-        let jobs = repositories::append_activity_and_coalesce_deliveries(
+        let deliveries = repositories::append_activity_and_coalesce_deliveries(
             &mut transaction,
             &event,
             DeliveryReason::Messages,
@@ -478,15 +514,22 @@ impl<'a> ChannelService<'a> {
 
         let mut changes = PostCommitChanges::default();
         changes.record_channel_event(event.clone());
-        for job in &jobs {
-            changes.record_job_update(event.channel_id, job.clone());
-            changes.record_queued_session(job.agent_session_id);
+        for delivery in &deliveries {
+            changes.record_job_update(event.channel_id, delivery.job.clone());
+            changes.record_session_update(delivery.session.clone());
+            changes.record_queued_session(delivery.job.agent_session_id);
         }
 
         transaction.commit().await.map_err(AppError::from)?;
         changes.publish(self.frontend_event_emitter, self.worker_notifier);
 
-        Ok(PostChannelMessageResponse { event, jobs })
+        Ok(PostChannelMessageResponse {
+            event,
+            jobs: deliveries
+                .into_iter()
+                .map(|delivery| delivery.job)
+                .collect(),
+        })
     }
 
     /// Deliberately requeues one previously failed or interrupted job.
@@ -553,7 +596,7 @@ impl<'a> ChannelService<'a> {
             },
         )
         .await?;
-        let jobs = repositories::append_activity_and_coalesce_deliveries(
+        let deliveries = repositories::append_activity_and_coalesce_deliveries(
             &mut transaction,
             &event,
             DeliveryReason::Messages,
@@ -564,7 +607,13 @@ impl<'a> ChannelService<'a> {
         .await?;
         transaction.commit().await.map_err(AppError::from)?;
 
-        Ok(PostChannelMessageResponse { event, jobs })
+        Ok(PostChannelMessageResponse {
+            event,
+            jobs: deliveries
+                .into_iter()
+                .map(|delivery| delivery.job)
+                .collect(),
+        })
     }
 }
 
@@ -1256,10 +1305,15 @@ mod tests {
             .expect("durable deletion check should query");
             assert_eq!(count, 0, "{table} should not retain deleted channel data");
         }
-        let job_count: i64 = query_scalar("SELECT COUNT(*) FROM agent_jobs")
-            .fetch_one(&pool)
-            .await
-            .expect("deleted channel jobs should be queryable");
+        let job_count: i64 = query_scalar(
+            "SELECT COUNT(*) FROM agent_jobs \
+             INNER JOIN agent_sessions ON agent_sessions.id = agent_jobs.agent_session_id \
+             WHERE agent_sessions.channel_id = ?",
+        )
+        .bind(channel.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("deleted channel jobs should be queryable");
         assert_eq!(
             job_count, 0,
             "completed jobs should be deleted with their channel"
@@ -1442,7 +1496,7 @@ mod tests {
                 )
                 .await
                 .expect_err("a direct message cannot become a human-only message"),
-            AppError::validation_with_message("A direct message must target its agent.")
+            AppError::validation_with_message("A direct message must address its agent.")
         );
 
         let posted = service
@@ -1595,7 +1649,16 @@ mod tests {
             })
             .await
             .expect("unavailable Codex must not block transcript reads");
-        assert_eq!(transcript.page.events, vec![event]);
+        assert_eq!(
+            transcript
+                .page
+                .events
+                .iter()
+                .filter(|event| matches!(event.payload, ChannelEventPayload::Message(_)))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![event]
+        );
         assert_eq!(transcript.members.len(), 1);
         assert_eq!(
             service
@@ -1703,7 +1766,12 @@ mod tests {
             })
             .await
             .expect("first transcript page should read");
-        assert_eq!(first_page.page.events, vec![local_message, turn_started]);
+        assert_eq!(first_page.page.events.len(), 2);
+        assert!(matches!(
+            first_page.page.events[0].payload,
+            ChannelEventPayload::MemberJoined(_)
+        ));
+        assert_eq!(first_page.page.events[1], local_message);
         assert_eq!(first_page.page.next_cursor, Some(2));
         assert!(first_page.page.has_more);
         assert_eq!(first_page.members.len(), 1);
@@ -1724,10 +1792,10 @@ mod tests {
             .expect("continuation transcript page should read");
         assert_eq!(
             continuation_page.page.events,
-            vec![agent_message, tool_started]
+            vec![turn_started, agent_message]
         );
-        assert_eq!(continuation_page.page.next_cursor, None);
-        assert!(!continuation_page.page.has_more);
+        assert_eq!(continuation_page.page.next_cursor, Some(agent_message.seq));
+        assert!(continuation_page.page.has_more);
         assert_eq!(
             continuation_page
                 .page
@@ -1735,7 +1803,7 @@ mod tests {
                 .iter()
                 .map(|event| event.event_type())
                 .collect::<Vec<_>>(),
-            vec![ChannelEventType::Message, ChannelEventType::ToolStarted],
+            vec![ChannelEventType::TurnStarted, ChannelEventType::Message],
             "canonical payload tags distinguish final chat messages from lifecycle events"
         );
 
@@ -1781,7 +1849,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invitation_validates_unknown_ids_is_atomic_and_creates_exact_idle_session_fields() {
+    async fn invitation_validates_unknown_ids_is_atomic_and_queues_join_delivery() {
         let (temporary_directory, pool) = open_test_database().await;
         let workspace = create_workspace(&temporary_directory, "workspace");
         let service = ChannelService::new(&pool);
@@ -1840,11 +1908,12 @@ mod tests {
         assert_eq!(invited.session.channel_id, channel.id);
         assert_eq!(invited.session.agent_user_id, agent_user.id);
         assert_eq!(invited.session.provider_session_id, None);
-        assert_eq!(invited.session.status, AgentSessionStatus::Idle);
+        assert_eq!(invited.session.status, AgentSessionStatus::Queued);
         assert_eq!(invited.session.last_delivered_message_seq, 0);
+        assert_eq!(invited.session.last_processed_activity_seq, 0);
         assert_eq!(invited.session.last_completed_turn_seq, None);
         assert_eq!(invited.session.created_at, invited.member.joined_at);
-        assert_eq!(invited.session.updated_at, invited.member.joined_at);
+        assert!(invited.session.updated_at >= invited.member.joined_at);
 
         assert_eq!(
             service
@@ -1873,7 +1942,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_channel_message_commits_one_typed_message_and_one_job_per_explicit_target() {
+    async fn post_channel_message_commits_one_coalesced_delivery_per_active_member() {
         let (temporary_directory, pool) = open_test_database().await;
         let workspace = create_workspace(&temporary_directory, "workspace");
         let service = ChannelService::new(&pool);
@@ -1920,7 +1989,7 @@ mod tests {
             .await
             .expect("valid explicit targets should commit atomically");
 
-        assert_eq!(response.event.seq, 1);
+        assert!(response.event.seq > 0);
         assert_eq!(response.event.author_type, EventAuthorType::LocalUser);
         assert_eq!(response.event.author_agent_user_id, None);
         assert_eq!(
@@ -1937,11 +2006,14 @@ mod tests {
                 .iter()
                 .map(|job| job.agent_session_id)
                 .collect::<Vec<_>>(),
-            vec![second_invitation.session.id, first_invitation.session.id],
-            "job order must match the explicit target order retained in the audit payload"
+            vec![first_invitation.session.id, second_invitation.session.id],
+            "delivery snapshots use stable recipient-session order, independent of optional addresses"
         );
         for job in &response.jobs {
             assert_eq!(job.delivery_through_seq, response.event.seq);
+            assert!(job
+                .delivery_reasons
+                .contains(crate::domain::DeliveryReason::Messages));
             assert_eq!(job.status, crate::domain::AgentJobStatus::Queued);
             assert_eq!(job.attempt_count, 0);
             assert_eq!(job.failure, None);
@@ -1952,13 +2024,13 @@ mod tests {
             repositories::list_queued_agent_jobs(&pool, first_invitation.session.id)
                 .await
                 .expect("first session jobs should read"),
-            vec![response.jobs[1].clone()]
+            vec![response.jobs[0].clone()]
         );
         assert_eq!(
             repositories::list_queued_agent_jobs(&pool, second_invitation.session.id)
                 .await
                 .expect("second session jobs should read"),
-            vec![response.jobs[0].clone()]
+            vec![response.jobs[1].clone()]
         );
 
         let persisted_payload: serde_json::Value = serde_json::from_str(
@@ -2030,15 +2102,17 @@ mod tests {
                 .expect("transcript should remain readable")
                 .page
                 .events
-                .is_empty(),
-            "all targets must validate before the message append"
+                .iter()
+                .all(|event| !matches!(event.payload, ChannelEventPayload::Message(_))),
+            "all addresses must validate before the message append"
         );
         assert!(
             repositories::list_queued_agent_jobs(&pool, invitation.session.id)
                 .await
                 .expect("queued jobs should remain readable")
-                .is_empty(),
-            "an invalid later target must roll back the earlier valid target job"
+                .iter()
+                .all(|job| job.delivery_reasons.contains(crate::domain::DeliveryReason::Joined)),
+            "an invalid later address must not create message delivery work"
         );
     }
 
@@ -2079,7 +2153,7 @@ mod tests {
                 )
                 .await
                 .expect_err("duplicate addressed IDs are deliberately rejected"),
-            AppError::validation_with_message("Addressed agents must be unique.")
+            AppError::validation_with_message("Agent addresses must be unique.")
         );
         assert!(service
             .list_channel_events(ListChannelEventsRequest {
@@ -2090,12 +2164,14 @@ mod tests {
             .expect("transcript should remain readable")
             .page
             .events
-            .is_empty());
+            .iter()
+            .all(|event| !matches!(event.payload, ChannelEventPayload::Message(_))));
         assert!(
             repositories::list_queued_agent_jobs(&pool, invitation.session.id)
                 .await
                 .expect("queued jobs should remain readable")
-                .is_empty()
+                .iter()
+                .all(|job| job.delivery_reasons.contains(crate::domain::DeliveryReason::Joined))
         );
     }
 
@@ -2281,7 +2357,7 @@ mod tests {
         let deferred_response = first_deferred_result
             .or(second_deferred_result)
             .expect("the other deferred transaction should commit");
-        assert_eq!(deferred_response.event.seq, 1);
+        assert_eq!(deferred_response.event.seq, 2);
         assert_eq!(deferred_response.jobs.len(), 1);
 
         // The production path acquires the writer slot before validation reads.
@@ -2327,12 +2403,12 @@ mod tests {
             [first_response.event.seq, second_response.event.seq]
                 .into_iter()
                 .collect::<std::collections::BTreeSet<_>>(),
-            [2, 3].into_iter().collect(),
+            [3, 4].into_iter().collect(),
             "both immediate posts allocate a distinct sequence after the deferred regression post"
         );
         assert_eq!(first_response.jobs.len(), 1);
         assert_eq!(second_response.jobs.len(), 1);
-        assert_ne!(first_response.jobs[0].id, second_response.jobs[0].id);
+        assert_eq!(first_response.jobs[0].id, second_response.jobs[0].id);
         assert_eq!(
             first_response.jobs[0].delivery_through_seq,
             first_response.event.seq
@@ -2345,16 +2421,9 @@ mod tests {
         let queued_jobs = repositories::list_queued_agent_jobs(&first_pool, invitation.session.id)
             .await
             .expect("all committed jobs should be readable");
-        assert_eq!(queued_jobs.len(), 3);
-        assert!(queued_jobs
-            .iter()
-            .any(|job| job.id == deferred_response.jobs[0].id));
-        assert!(queued_jobs
-            .iter()
-            .any(|job| job.id == first_response.jobs[0].id));
-        assert!(queued_jobs
-            .iter()
-            .any(|job| job.id == second_response.jobs[0].id));
+        assert_eq!(queued_jobs.len(), 1);
+        assert_eq!(queued_jobs[0].id, deferred_response.jobs[0].id);
+        assert_eq!(queued_jobs[0].delivery_through_seq, 4);
 
         first_pool.close().await;
         second_pool.close().await;
@@ -2412,7 +2481,9 @@ mod tests {
             .channels;
 
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].channel, channel);
+        assert_eq!(listed[0].channel.id, channel.id);
+        assert_eq!(listed[0].channel.name, channel.name);
+        assert_eq!(listed[0].channel.working_directory, channel.working_directory);
         assert_eq!(listed[0].members.len(), 1);
         assert_eq!(listed[0].members[0].member, invited.member);
         assert_eq!(listed[0].members[0].agent_user, (&agent_user).into());
@@ -2430,7 +2501,10 @@ mod tests {
                 .await
                 .expect("transcript should remain readable after reopening")
                 .page
-                .events,
+                .events
+                .into_iter()
+                .filter(|event| matches!(event.payload, ChannelEventPayload::Message(_)))
+                .collect::<Vec<_>>(),
             vec![event]
         );
         assert_eq!(
@@ -2499,8 +2573,8 @@ mod tests {
             .expect("first job should queue")
             .jobs
             .into_iter()
-            .next()
-            .expect("one first job should be returned");
+            .find(|job| job.agent_session_id == first_invitation.session.id)
+            .expect("the first session delivery should be returned");
         let second_active = service
             .post_channel_message(
                 &available_app_state(),
@@ -2514,23 +2588,8 @@ mod tests {
             .expect("second job should queue")
             .jobs
             .into_iter()
-            .next()
-            .expect("one second job should be returned");
-        let queued_later = service
-            .post_channel_message(
-                &available_app_state(),
-                PostChannelMessageRequest {
-                    channel_id: channel.id,
-                    text: "Later queued turn".to_owned(),
-                    addressed_agent_user_ids: vec![first_agent.id],
-                },
-            )
-            .await
-            .expect("later job should queue")
-            .jobs
-            .into_iter()
-            .next()
-            .expect("one queued job should be returned");
+            .find(|job| job.agent_session_id == second_invitation.session.id)
+            .expect("the second session delivery should be returned");
 
         let lifecycle_time = Timestamp::now().expect("current timestamp should persist");
         let mut transaction = pool.begin().await.expect("transaction should begin");
@@ -2570,6 +2629,22 @@ mod tests {
             .commit()
             .await
             .expect("lifecycle state should commit");
+
+        let queued_later = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "Later queued turn".to_owned(),
+                    addressed_agent_user_ids: vec![first_agent.id],
+                },
+            )
+            .await
+            .expect("later delivery should queue behind the active first session")
+            .jobs
+            .into_iter()
+            .find(|job| job.agent_session_id == first_invitation.session.id)
+            .expect("a queued first-session delivery should be returned");
 
         pool.close().await;
         let initialized_database =
@@ -2746,22 +2821,6 @@ mod tests {
             .into_iter()
             .next()
             .expect("one failed job should be returned");
-        let later_job = service
-            .post_channel_message(
-                &available_app_state(),
-                PostChannelMessageRequest {
-                    channel_id: channel.id,
-                    text: "Wait behind the retry".to_owned(),
-                    addressed_agent_user_ids: vec![agent.id],
-                },
-            )
-            .await
-            .expect("later job should queue")
-            .jobs
-            .into_iter()
-            .next()
-            .expect("one later job should be returned");
-
         let failed_at = Timestamp::now().expect("current timestamp should persist");
         let mut transaction = pool.begin().await.expect("transaction should begin");
         transition_job_for_test(
@@ -2805,8 +2864,8 @@ mod tests {
                 .iter()
                 .map(|job| job.id)
                 .collect::<Vec<_>>(),
-            vec![failed_job.id, later_job.id],
-            "retry keeps the original created-at FIFO key instead of appending behind later work"
+            vec![failed_job.id],
+            "retry restores the coalesced delivery without creating a second queued row"
         );
     }
 
@@ -3035,7 +3094,10 @@ mod tests {
             )
             .await
             .expect("committed transcript should be readable")
-            .events,
+            .events
+            .into_iter()
+            .filter(|event| matches!(event.payload, ChannelEventPayload::Message(_)))
+            .collect::<Vec<_>>(),
             vec![response.event.clone()],
             "the emitted event DTO is backed by the committed canonical transcript"
         );
@@ -3066,8 +3128,8 @@ mod tests {
         );
         assert_eq!(
             worker_notifier.woken_session_ids(),
-            vec![second_invitation.session.id, first_invitation.session.id],
-            "each committed inserted job wakes exactly its affected session once"
+            vec![first_invitation.session.id, second_invitation.session.id],
+            "each committed coalesced delivery wakes its affected session once"
         );
     }
 
@@ -3128,12 +3190,14 @@ mod tests {
         .await
         .expect("rolled-back transcript should remain readable")
         .events
-        .is_empty());
+        .iter()
+        .all(|event| !matches!(event.payload, ChannelEventPayload::Message(_))));
         assert!(
             repositories::list_queued_agent_jobs(&pool, invitation.session.id)
                 .await
                 .expect("rolled-back jobs should remain readable")
-                .is_empty()
+                .iter()
+                .all(|job| job.delivery_reasons.contains(crate::domain::DeliveryReason::Joined))
         );
     }
 
@@ -3281,7 +3345,7 @@ mod tests {
             transaction,
             session.id,
             &repositories::AgentSessionTransition {
-                expected_status: AgentSessionStatus::Idle,
+                expected_status: session.status,
                 next_status,
                 provider_session_id: session.provider_session_id.clone(),
                 last_completed_turn_seq: session.last_completed_turn_seq,
