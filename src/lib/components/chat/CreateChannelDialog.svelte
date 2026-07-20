@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
   import type { AppError } from "$lib/tauri-client";
 
   type ChannelDetails = {
@@ -31,6 +32,7 @@
   let name = $state("");
   let workingDirectory = $state("");
   let isSubmitting = $state(false);
+  let isPickingDirectory = $state(false);
   let isSaving = $derived(isCreatingChannel || isSubmitting);
 
   function resetForm() {
@@ -53,6 +55,26 @@
   function preventInFlightDismissal(event: Event) {
     // Native Escape dispatches `cancel`; never allow it to abandon a pending write.
     if (isSaving) event.preventDefault();
+  }
+
+  async function chooseWorkingDirectory() {
+    if (!codexAvailable || isSaving || isPickingDirectory) return;
+
+    isPickingDirectory = true;
+    try {
+      const selectedDirectory = await openNativeDialog({
+        directory: true,
+        multiple: false,
+        title: "Choose channel working directory"
+      });
+
+      if (typeof selectedDirectory === "string" && dialog?.open) {
+        workingDirectory = selectedDirectory;
+        onClearCreateChannelError();
+      }
+    } finally {
+      isPickingDirectory = false;
+    }
   }
 
   async function createChannel() {
@@ -108,16 +130,26 @@
     />
 
     <label for="create-channel-working-directory">Working directory</label>
-    <input
-      id="create-channel-working-directory"
-      bind:value={workingDirectory}
-      oninput={onClearCreateChannelError}
-      disabled={!codexAvailable || isSaving}
-      placeholder="/absolute/path/to/project"
-      autocomplete="off"
-      aria-describedby="create-channel-working-directory-note"
-      required
-    />
+    <div class="working-directory-control">
+      <input
+        id="create-channel-working-directory"
+        bind:value={workingDirectory}
+        oninput={onClearCreateChannelError}
+        disabled={!codexAvailable || isSaving || isPickingDirectory}
+        placeholder="/absolute/path/to/project"
+        autocomplete="off"
+        aria-describedby="create-channel-working-directory-note"
+        required
+      />
+      <button
+        class="directory-picker"
+        type="button"
+        onclick={() => void chooseWorkingDirectory()}
+        disabled={!codexAvailable || isSaving || isPickingDirectory}
+      >
+        {isPickingDirectory ? "Opening…" : "Choose folder"}
+      </button>
+    </div>
     <p class="form-copy" id="create-channel-working-directory-note">Enter an existing absolute directory. It is Codex's working context, not a sandbox or security boundary.</p>
 
     {#if createChannelError}<p class="form-error" role="alert">{createChannelError.message}</p>{/if}

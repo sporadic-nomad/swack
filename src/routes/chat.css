@@ -120,6 +120,12 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .setup-form input, .setup-form select, .form-textarea { width: 100%; border: 1px solid #dcd6e0; border-radius: 5px; padding: 7px 8px; color: #39333d; background: #fff; font-size: 12px; }
 .setup-form input:focus, .setup-form select:focus, .form-textarea:focus { outline: 2px solid rgba(111,72,135,.2); border-color: #8c6c9c; }
 .setup-form input:disabled, .setup-form select:disabled, .form-textarea:disabled { cursor: not-allowed; color: #98929c; background: #f7f5f8; }
+.working-directory-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 7px; }
+.working-directory-control input { min-width: 0; }
+.directory-picker { border: 1px solid #d5ccd9; border-radius: 5px; padding: 7px 9px; color: #5a4863; background: #f8f5fa; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.directory-picker:hover:not(:disabled) { border-color: #b9a5c4; background: #f0e9f4; }
+.directory-picker:focus-visible { outline: 2px solid rgba(111,72,135,.35); outline-offset: 1px; }
+.directory-picker:disabled { cursor: not-allowed; color: #98929c; background: #f7f5f8; }
 .form-textarea { min-height: 72px; height: 72px; resize: vertical; }
 .form-error { margin: 0; color: #a23d43; font-size: 11px; line-height: 1.4; }
 .form-submit { justify-self: start; border-radius: 5px; padding: 6px 9px; color: #fff; background: #4a895c; font-size: 11px; font-weight: 700; }

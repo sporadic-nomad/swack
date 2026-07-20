@@ -2,7 +2,16 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/sv
 import { afterEach, describe, expect, it, vi } from "vitest";
 import CreateChannelDialog from "./CreateChannelDialog.svelte";
 
-afterEach(cleanup);
+const openNativeDialog = vi.hoisted(() => vi.fn());
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: openNativeDialog
+}));
+
+afterEach(() => {
+  cleanup();
+  openNativeDialog.mockReset();
+});
 
 type DialogProps = {
   open: boolean;
@@ -42,6 +51,22 @@ describe("CreateChannelDialog", () => {
       name: "architecture",
       workingDirectory: "/workspace/swack"
     });
+  });
+
+  it("fills the working directory from the native folder picker", async () => {
+    const onClearCreateChannelError = vi.fn();
+    openNativeDialog.mockResolvedValue("/workspace/swack");
+    renderDialog({ onClearCreateChannelError });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Choose folder" }));
+
+    await waitFor(() => expect((screen.getByLabelText("Working directory") as HTMLInputElement).value).toBe("/workspace/swack"));
+    expect(openNativeDialog).toHaveBeenCalledWith({
+      directory: true,
+      multiple: false,
+      title: "Choose channel working directory"
+    });
+    expect(onClearCreateChannelError).toHaveBeenCalledTimes(1);
   });
 
   it("advises and disables creation when Codex is unavailable", () => {

@@ -31,7 +31,7 @@ from local rendering and interaction concerns.
 | `MessageComposer.svelte` | Draft text, mention-menu selection, keyboard navigation, resolved-mention highlighting, and mention-to-agent-ID resolution. | Invited members, direct-message forced target, dispatch state, and one typed submit callback. |
 | `MembersPanel.svelte` | Session/job presentation and retry affordance rendering. | Member/session/job data and a retry callback. |
 | `CreateAgentDialog.svelte` | Local immutable-persona fields, the fixed model selector, offline advisory, and native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
-| `CreateChannelDialog.svelte` | Local channel name and Codex working-context fields plus native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
+| `CreateChannelDialog.svelte` | Local channel name and Codex working-context fields, including a native folder picker, plus native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
 | `DirectMessageDialog.svelte` | Initial direct-message working-context input and native dialog synchronization. | Selected agent, availability, route-owned creation/error state, and typed close/create callbacks. |
 | `InviteAgentDialog.svelte` | Name-filtered invitations for the one workspace channel that opened it, plus native dialog synchronization. | Bound channel summary, availability, safe errors, available agents, and typed invite callbacks. |
 | `chat-ui.ts` / `chat-types.ts` | Stable avatar helpers and UI-specific job projection. | Shared by components; neither accesses Tauri. |
