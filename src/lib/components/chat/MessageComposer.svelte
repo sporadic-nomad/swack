@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Plus, SendHorizontal, Smile } from "@lucide/svelte";
   import { tick } from "svelte";
   import type { ChannelMemberSummary } from "$lib/tauri-client";
   import { colorFor, initials } from "./chat-ui";
@@ -299,7 +300,7 @@
         <div class="composer-left-tools">
           <span title="Attachments are unavailable in this V1 prototype">
             <button class="attachment-button" aria-label="Attachments are unavailable in this V1 prototype" disabled>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+              <Plus aria-hidden="true" />
             </button>
           </span>
           <span title="Rich-text editing is unavailable in this V1 prototype">
@@ -316,7 +317,7 @@
             aria-expanded={showEmojiPicker}
             title="Choose an emoji"
           >
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8.5 14.5c.9 1.25 2.1 1.9 3.5 1.9s2.6-.65 3.5-1.9"/><path d="M9 10h.01M15 10h.01"/></svg>
+            <Smile aria-hidden="true" />
           </button>
           {#if !isDirectMessage}
             <button class="composer-icon-button mention-button" onclick={() => void startMention()} disabled={!canSend} aria-label="Mention an invited agent" title="Mention an invited agent">
@@ -326,7 +327,7 @@
         </div>
         <div class="composer-right-tools">
           <button class="send-button" class:ready={draft.trim().length > 0 && canSend} onclick={() => void sendMessage()} disabled={!canSend || draft.trim().length === 0} aria-label="Send message" title="Send message">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 14-7-4.6 14-3.1-5.1Z"/><path d="m11.3 13.9 7.7-8.9"/></svg>
+            <SendHorizontal aria-hidden="true" />
           </button>
         </div>
       </div>

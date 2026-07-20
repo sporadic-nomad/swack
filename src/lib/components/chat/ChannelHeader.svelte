@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { CircleCheckBig, Ellipsis, Info, Trash2, UserPlus } from "@lucide/svelte";
   import type { ChannelMemberSummary, ChannelSummary, CodexAvailability } from "$lib/tauri-client";
   import { colorFor, initials } from "./chat-ui";
 
@@ -56,12 +57,7 @@
         aria-controls="channel-invite"
         title="Invite agent"
       >
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <circle cx="8" cy="7" r="4"/>
-          <path d="M2 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2"/>
-          <path d="M19 8v6"/>
-          <path d="M16 11h6"/>
-        </svg>
+        <UserPlus aria-hidden="true" />
       </button>
       <button
         type="button"
@@ -72,12 +68,7 @@
         aria-controls="delete-channel"
         title="Delete channel"
       >
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M4 7h16"/>
-          <path d="M9 7V4h6v3"/>
-          <path d="M7 7l1 13h8l1-13"/>
-          <path d="M10 11v5M14 11v5"/>
-        </svg>
+        <Trash2 aria-hidden="true" />
       </button>
     {/if}
     {#if availability?.state === "unavailable"}
@@ -91,10 +82,7 @@
         aria-label={`Codex ready, version ${availability.version}`}
         title={`Codex ${availability.version} ready`}
       >
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <circle cx="12" cy="12" r="8.5"/>
-          <path d="m8.25 12.25 2.35 2.35 5.25-5.9"/>
-        </svg>
+        <CircleCheckBig aria-hidden="true" />
       </span>
     {/if}
     <button type="button" class="member-stack" onclick={onToggleMembers} aria-label="Toggle member list">
@@ -105,10 +93,10 @@
     </button>
     <div class="header-rule"></div>
     <button type="button" class="icon-button" aria-label="Channel details" title="Channel details" disabled>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10v6"/><path d="M12 7h.01"/></svg>
+      <Info aria-hidden="true" />
     </button>
     <button type="button" class="icon-button" aria-label="More options" title="More options" disabled>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="19" cy="12" r="1" fill="currentColor"/></svg>
+      <Ellipsis aria-hidden="true" />
     </button>
   </div>
 </header>

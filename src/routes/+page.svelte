@@ -1026,7 +1026,6 @@
     sidebarMaxWidth={maximumSidebarWidth}
     onSelectChannel={(channelId) => void selectChannel(channelId)}
     onResizeSidebar={resizeSidebar}
-    onReloadWorkspace={() => void loadWorkspace()}
     onOpenCreateChannel={openCreateChannelDialog}
     onOpenCreateAgent={() => showCreateAgentDialog = true}
     onOpenDirectMessage={openDirectMessage}

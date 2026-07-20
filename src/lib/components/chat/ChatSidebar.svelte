@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ChevronDown, House, Plus } from "@lucide/svelte";
   import type {
     AgentUser,
     ChannelSummary,
@@ -20,7 +21,6 @@
     sidebarMaxWidth: number;
     onSelectChannel: (channelId: string) => void;
     onResizeSidebar: (width: number) => void;
-    onReloadWorkspace: () => void;
     onOpenCreateChannel: () => void;
     onOpenCreateAgent: () => void;
     onOpenDirectMessage: (agentUserId: string) => void;
@@ -46,7 +46,6 @@
     sidebarMaxWidth,
     onSelectChannel,
     onResizeSidebar,
-    onReloadWorkspace,
     onOpenCreateChannel,
     onOpenCreateAgent,
     onOpenDirectMessage,
@@ -271,20 +270,17 @@
 />
 
 <aside class="sidebar" aria-label="Workspace navigation" bind:this={sidebarElement}>
-  <!-- Workspace identity and durable workspace reload control. -->
+  <!-- Workspace identity. -->
   <div class="workspace-heading">
     <button class="workspace-button" aria-label="Open workspace menu">
       <span class="workspace-mark">S</span>
       <span>Swack</span>
-      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
-    </button>
-    <button class="new-message" aria-label="Reload durable channel data" onclick={onReloadWorkspace}>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9" /><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L8 18l-4 1 1-4Z" /></svg>
+      <ChevronDown aria-hidden="true" />
     </button>
   </div>
 
   <nav class="primary-nav" aria-label="Primary navigation">
-    <button class="nav-item active"><span class="nav-icon">⌂</span>Home</button>
+    <button class="nav-item active"><House class="nav-icon" aria-hidden="true" />Home</button>
   </nav>
 
   <div class="sidebar-divider"></div>
@@ -295,7 +291,7 @@
     <section class="channels-section">
       <div class="section-heading">
         <button class="section-title" aria-expanded="true">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          <ChevronDown aria-hidden="true" />
           Channels
         </button>
         <button
@@ -306,7 +302,7 @@
           aria-controls="create-channel"
           onclick={onOpenCreateChannel}
         >
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14" /><path d="M5 12h14" /></svg>
+          <Plus aria-hidden="true" />
         </button>
       </div>
       <div class="channel-list">
@@ -366,7 +362,7 @@
     <section class="direct-section">
       <div class="section-heading">
         <button class="section-title" aria-expanded="true">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+          <ChevronDown aria-hidden="true" />
           Direct messages
         </button>
         <button
@@ -377,7 +373,7 @@
           aria-controls="create-agent"
           onclick={onOpenCreateAgent}
         >
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14" /><path d="M5 12h14" /></svg>
+          <Plus aria-hidden="true" />
         </button>
       </div>
       <div class="dm current">
@@ -435,7 +431,7 @@
     <button class="profile-button">
       <span class="avatar profile-avatar" style="--avatar: #3d76ef">YO</span>
       <span class="profile-copy"><strong>You</strong><small>{codexAvailable ? "Codex ready" : "Read-only"}</small></span>
-      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+      <ChevronDown aria-hidden="true" />
     </button>
   </div>
 

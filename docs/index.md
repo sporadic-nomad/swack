@@ -50,5 +50,7 @@ decisions that should remain discoverable across implementation work.
   workspace-channel deletion, active-turn cancellation, and reconciliation.
 * [Frontend UI map](./frontend-ui-map.md) - Component ownership, data-flow
   rules, and the safe path for common Svelte UI changes.
+* [Frontend iconography](./frontend-iconography.md) - Shared Lucide icon-set
+  decision and accessible UI-icon conventions.
 * [Desktop window configuration](./desktop-window-configuration.md) - Native
   launch-window defaults, including Swack's maximized startup behavior.

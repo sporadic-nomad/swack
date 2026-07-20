@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Search, X } from "@lucide/svelte";
   import type { AgentSession, AppError, ChannelMemberSummary } from "$lib/tauri-client";
   import type { JobDisplay } from "./chat-types";
   import { colorFor, initials } from "./chat-ui";
@@ -50,8 +51,8 @@
 
 <aside class="members-panel" aria-label="Channel members">
   <!-- Panel heading and reserved search field for invited agents. -->
-  <header><h2>People</h2><button onclick={onClose} aria-label="Close people panel">×</button></header>
-  <div class="member-search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg><input aria-label="Find an invited agent" placeholder="Find an invited agent" /></div>
+  <header><h2>People</h2><button onclick={onClose} aria-label="Close people panel"><X aria-hidden="true" /></button></header>
+  <div class="member-search"><Search aria-hidden="true" /><input aria-label="Find an invited agent" placeholder="Find an invited agent" /></div>
   <p class="members-label">IN THIS CHANNEL — {activeMembers.length}</p>
   <!-- Invited agents and their latest durable session status. -->
   <div class="people-list">
