@@ -10,6 +10,7 @@ const clientMocks = vi.hoisted(() => ({
   getAgentSession: vi.fn(),
   createAgentUser: vi.fn(),
   deleteAgentUser: vi.fn(),
+  deleteChannel: vi.fn(),
   listenToFrontendEvents: vi.fn()
 }));
 
@@ -29,7 +30,8 @@ vi.mock("$lib/tauri-client", async (importOriginal) => {
       listChannelEvents: clientMocks.listChannelEvents,
       getAgentSession: clientMocks.getAgentSession,
       createAgentUser: clientMocks.createAgentUser,
-      deleteAgentUser: clientMocks.deleteAgentUser
+      deleteAgentUser: clientMocks.deleteAgentUser,
+      deleteChannel: clientMocks.deleteChannel
     }
   };
 });
@@ -92,6 +94,34 @@ describe("the workspace route", () => {
     successorAgentUsers.resolve({ agent_users: [createdAgent] });
     await waitFor(() => expect(screen.queryByText("Loading channels…")).toBeNull());
     expect(screen.getByText("Terra")).toBeTruthy();
+  });
+
+  it("opens an agent confirmation from the sidebar action menu", async () => {
+    clientMocks.listChannels.mockResolvedValue({ channels: [], direct_messages: [] });
+    clientMocks.listAgentUsers.mockResolvedValue({ agent_users: [agent] });
+
+    render(Page);
+
+    const agentEntry = await screen.findByRole("button", { name: "Message Atlas" });
+    await fireEvent.contextMenu(agentEntry, { clientX: 120, clientY: 80 });
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "Delete agent" }));
+
+    const confirmation = await screen.findByRole("dialog", { name: "Delete Atlas?" });
+    expect(confirmation).toHaveProperty("open", true);
+  });
+
+  it("opens a channel confirmation from the sidebar action menu", async () => {
+    clientMocks.listChannels.mockResolvedValue({ channels: [channel], direct_messages: [] });
+    clientMocks.listAgentUsers.mockResolvedValue({ agent_users: [agent] });
+
+    render(Page);
+
+    const channelEntry = await screen.findByRole("button", { name: "Open channel general" });
+    await fireEvent.contextMenu(channelEntry, { clientX: 120, clientY: 80 });
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "Delete channel" }));
+
+    const confirmation = await screen.findByRole("dialog", { name: "Delete #general?" });
+    expect(confirmation).toHaveProperty("open", true);
   });
 
   it("keeps live agent output visible until its saved replacement is reconciled", async () => {

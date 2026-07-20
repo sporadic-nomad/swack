@@ -104,7 +104,10 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .app-error { border: 1px solid #f1c5c6; color: #933b41; background: #fff4f4; }
 .availability-banner { border: 1px solid #f0d4b4; color: #815932; background: #fff8ee; }
 .availability-banner button { margin-left: 8px; border-radius: 4px; padding: 3px 6px; color: #815932; background: #f6dfc3; font-size: 11px; font-weight: 700; }
-.invite-agent-dialog, .create-agent-dialog, .create-channel-dialog, .delete-agent-dialog, .delete-channel-dialog, .direct-message-dialog { position: relative; width: min(480px, calc(100vw - 40px)); max-height: calc(100dvh - 48px); margin: auto; overflow: auto; border: 1px solid #e4dce8; border-radius: 10px; padding: 20px; color: #24232b; background: #fcfbfd; box-shadow: 0 18px 60px rgba(31, 18, 41, .26); }
+/* Native dialogs move into the browser's top layer when `showModal()` runs.
+   Give them explicit viewport positioning: relative positioning can leave a
+   top-layer dialog at its former document position in desktop webviews. */
+.invite-agent-dialog, .create-agent-dialog, .create-channel-dialog, .delete-agent-dialog, .delete-channel-dialog, .direct-message-dialog { position: fixed; inset: 50% auto auto 50%; width: min(480px, calc(100vw - 40px)); max-height: calc(100dvh - 48px); margin: 0; overflow: auto; border: 1px solid #e4dce8; border-radius: 10px; padding: 20px; transform: translate(-50%, -50%); color: #24232b; background: #fcfbfd; box-shadow: 0 18px 60px rgba(31, 18, 41, .26); }
 .invite-agent-dialog::backdrop, .create-agent-dialog::backdrop, .create-channel-dialog::backdrop, .delete-agent-dialog::backdrop, .delete-channel-dialog::backdrop, .direct-message-dialog::backdrop { background: rgba(34, 21, 43, .48); }
 .create-agent-form, .create-channel-form { position: relative; }
 .create-agent-advisory { margin: 0; border: 1px solid #f0d4b4; border-radius: 5px; padding: 7px 8px; color: #815932; background: #fff8ee; font-size: 11px; line-height: 1.4; }

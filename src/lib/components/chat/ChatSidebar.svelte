@@ -143,6 +143,10 @@
   }
 
   function dismissContextMenusFromPointer(event: PointerEvent) {
+    // Pointer events precede mouse events in the desktop webview. Cancel the
+    // secondary press here so it cannot begin a text selection before its
+    // context-menu event opens the relevant action menu.
+    preventSecondaryClickSelection(event);
     dismissAgentContextMenuFromPointer(event);
     dismissChannelContextMenuFromPointer(event);
   }
