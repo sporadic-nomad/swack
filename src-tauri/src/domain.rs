@@ -847,6 +847,21 @@ pub struct ListChannelEventsResponse {
     pub members: Vec<ChannelMemberSummary>,
 }
 
+/// Device-scoped unread-message lookup after the frontend's last read sequence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetChannelUnreadCountRequest {
+    pub channel_id: ChannelId,
+    #[serde(default)]
+    pub after_seq: u64,
+}
+
+/// Number of agent-authored messages after a device's last read sequence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetChannelUnreadCountResponse {
+    pub unread_count: u64,
+}
+
 /// Request to persist one explicit local-user message and its selected agent targets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1001,14 +1016,6 @@ impl AppError {
         Self {
             code: AppErrorCode::Conflict,
             message: "The requested change conflicts with existing data.",
-        }
-    }
-
-    /// Returns the safe conflict used when an agent still has active work.
-    pub const fn agent_has_active_turn() -> Self {
-        Self {
-            code: AppErrorCode::Conflict,
-            message: "The agent has an active turn.",
         }
     }
 

@@ -39,7 +39,7 @@ The initial commands use empty, unknown-field-rejecting request objects:
 
 ## Immutable agent-user commands
 
-The V1 agent-user command surface has exactly two operations:
+The V1 agent-user command surface has three operations:
 
 - `create_agent_user` accepts only `display_name`, `model`, and
   `instructions`. It removes surrounding Unicode whitespace, preserves all
@@ -55,10 +55,18 @@ The V1 agent-user command surface has exactly two operations:
 - `list_agent_users` accepts an empty request and returns persisted agent users
   in creation-time order with UUID tie-breaking. It remains available while
   Codex is unavailable because it is read-only.
+- `delete_agent_user` accepts an agent-user UUID and deactivates that profile
+  without rewriting its history. It remains available while Codex is
+  unavailable. In one immediate SQLite transaction it converts every queued,
+  starting, or running turn for that agent to `interrupted`, records the
+  corresponding system events, marks affected sessions `failed`, and hides the
+  profile from active reads. After commit, the command cancels and reaps the
+  matching workers and provider processes, then best-effort emits the committed
+  event, job, and session envelopes.
 
-Both requests reject unknown fields, so the frontend cannot inject provider,
-identity, or timestamp values. V1 intentionally exposes no agent-user edit or
-delete command.
+All three requests reject unknown fields, so the frontend cannot inject
+provider, timestamps, or other server-owned profile data. V1 intentionally
+exposes no agent-user edit command.
 
 ## Channel commands
 
@@ -82,6 +90,11 @@ The V1 channel command surface has exactly these operations:
   snapshot of each persisted channel with every invited agent's identity and
   current durable session summary, plus direct-message summaries separately.
   It remains readable while Codex is unavailable.
+- `get_channel_unread_count` accepts a channel ID and a device-local
+  `after_seq` read cursor, then returns the number of agent-authored messages
+  after that sequence. The cursor remains frontend-owned because a shared
+  channel has no shared local-user read state; the command reads only the
+  canonical SQLite transcript and remains available while Codex is unavailable.
 - `invite_agent_to_channel` accepts typed channel and agent-user UUIDs. It
   atomically creates the membership and one idle agent session, rejects unknown
   IDs and duplicate invitations through stable errors, and requires Codex
@@ -94,10 +107,11 @@ The V1 channel command surface has exactly these operations:
   app-data directory. It requires Codex availability before writing and does
   not start Codex.
 
-The offline write exceptions are limited to immutable profile persistence and
-workspace-channel deletion. Channel creation, direct-message creation,
-invitation, message posting, and job retry retain their Codex-availability
-gates because they create or operate runnable channel state.
+The offline write exceptions are limited to immutable profile persistence,
+agent deletion, and workspace-channel deletion. Channel creation,
+direct-message creation, invitation, message posting, and job retry retain
+their Codex-availability gates because they create or operate runnable channel
+state.
 
 The frontend must describe a selected working directory as **Codex's working
 context, not a sandbox or security boundary**. Codex is launched with the
@@ -105,7 +119,7 @@ desktop user's configured full access, so choosing a channel directory does not
 confine what the agent can read or change. Workspace channels always receive a
 directory—either selected by the user or generated in Swack's application-data
 directory; direct messages may omit one. V1 intentionally has no channel
-rename, direct-message deletion, or agent-removal command.
+rename or direct-message deletion.
 
 ## Message-post command
 

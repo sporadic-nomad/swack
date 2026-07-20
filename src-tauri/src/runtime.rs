@@ -218,9 +218,21 @@ impl RuntimeManager {
             channel_id,
         )
         .await?;
-        let session_ids = session_ids.into_iter().collect::<HashSet<_>>();
+        self.cancel_agent_sessions(&session_ids).await;
+        Ok(())
+    }
+
+    /// Cancels and reaps workers for the supplied durable agent sessions.
+    ///
+    /// Callers must establish the durable mutation boundary first. Agent
+    /// deletion passes already-interrupted sessions; workspace deletion passes
+    /// confirmed channel sessions and deletes their rows immediately after
+    /// cancellation. Both paths make a stale worker unable to claim or
+    /// complete later work.
+    pub async fn cancel_agent_sessions(&self, session_ids: &[AgentSessionId]) {
+        let session_ids = session_ids.iter().copied().collect::<HashSet<_>>();
         if session_ids.is_empty() {
-            return Ok(());
+            return;
         }
         let (tasks, processes) = detach_runtime_ownership_for_sessions(&self.inner, &session_ids);
         for task in &tasks {
@@ -232,7 +244,6 @@ impl RuntimeManager {
         for process in processes {
             process.terminate_and_reap().await;
         }
-        Ok(())
     }
 }
 

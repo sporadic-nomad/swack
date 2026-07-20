@@ -38,6 +38,7 @@
   // state, and event reconciliation. Child components render typed inputs and
   // report user intent through callbacks; they do not talk to Tauri directly.
   const selectedChannelStorageKey = "swack.selected-channel-id";
+  const channelReadSequencesStorageKey = "swack.channel-read-sequences";
   const sidebarWidthStorageKey = "swack.sidebar-width";
   const transcriptPageSize = 100;
   const defaultSidebarWidth = 252;
@@ -50,6 +51,11 @@
   let directMessages = $state<DirectMessageSummary[]>([]);
   let agentUsers = $state<AgentUser[]>([]);
   let selectedChannelId = $state<string | null>(null);
+  // Read markers are deliberately local to this desktop. The shared SQLite
+  // transcript stays canonical while each device independently tracks what its
+  // local user has already viewed.
+  let channelReadSequences = $state<Record<string, number>>({});
+  let unreadMessageCounts = $state<Record<string, number>>({});
   let transcript = $state<ChannelEvent[]>([]);
   let transcriptMembers = $state<ChannelMemberSummary[]>([]);
   let sessions = $state<Record<string, AgentSession>>({});
@@ -104,6 +110,8 @@
   // Generations discard late async responses after reconnects or channel switches.
   let workspaceLoadGeneration = 0;
   let transcriptLoadGeneration = 0;
+  let unreadCountLoadGeneration = 0;
+  let unreadCountUpdateGeneration = 0;
   let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
 
   let selectedDirectMessage = $derived(directMessages.find(
@@ -287,6 +295,82 @@
     else window.localStorage.removeItem(selectedChannelStorageKey);
   }
 
+  function restoreChannelReadSequences(): Record<string, number> {
+    const savedSequences = window.localStorage.getItem(channelReadSequencesStorageKey);
+    if (!savedSequences) return {};
+
+    try {
+      const parsed = JSON.parse(savedSequences);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+
+      return Object.fromEntries(
+        Object.entries(parsed).filter(([, sequence]) => (
+          typeof sequence === "number" && Number.isSafeInteger(sequence) && sequence >= 0
+        ))
+      ) as Record<string, number>;
+    } catch {
+      return {};
+    }
+  }
+
+  function persistChannelReadSequences() {
+    window.localStorage.setItem(channelReadSequencesStorageKey, JSON.stringify(channelReadSequences));
+  }
+
+  function markChannelRead(channelId: string, events: ChannelEvent[]) {
+    const newestSequence = events.reduce((highestSequence, event) => Math.max(highestSequence, event.seq), 0);
+    if (newestSequence > (channelReadSequences[channelId] ?? 0)) {
+      channelReadSequences = { ...channelReadSequences, [channelId]: newestSequence };
+      persistChannelReadSequences();
+    }
+    // A selected, visible transcript has no unread replies even when it has no
+    // events yet. Invalidate an in-flight count that used the prior cursor.
+    unreadCountUpdateGeneration += 1;
+    unreadMessageCounts = { ...unreadMessageCounts, [channelId]: 0 };
+  }
+
+  function forgetChannelReadState(channelId: string) {
+    const { [channelId]: _discardedReadSequence, ...remainingReadSequences } = channelReadSequences;
+    const { [channelId]: _discardedUnreadCount, ...remainingUnreadCounts } = unreadMessageCounts;
+    channelReadSequences = remainingReadSequences;
+    unreadMessageCounts = remainingUnreadCounts;
+    unreadCountUpdateGeneration += 1;
+    persistChannelReadSequences();
+  }
+
+  async function refreshUnreadMessageCounts(channelSummaries: ChannelSummary[]) {
+    const generation = ++unreadCountLoadGeneration;
+    const observedUpdateGeneration = unreadCountUpdateGeneration;
+    const channelIds = channelSummaries.map(({ channel }) => channel.id);
+    const readSequences = Object.fromEntries(channelIds.map((channelId) => [
+      channelId,
+      channelReadSequences[channelId] ?? 0
+    ]));
+
+    try {
+      const counts = await Promise.all(channelIds.map(async (channelId) => [
+        channelId,
+        (await tauriClient.getChannelUnreadCount({
+          channel_id: channelId,
+          after_seq: readSequences[channelId]
+        })).unread_count
+      ] as const));
+      if (generation !== unreadCountLoadGeneration) return;
+      if (observedUpdateGeneration !== unreadCountUpdateGeneration) {
+        void refreshUnreadMessageCounts(channelSummaries);
+        return;
+      }
+
+      unreadMessageCounts = Object.fromEntries(counts.map(([channelId, unreadCount]) => [
+        channelId,
+        channelId === selectedChannelId && document.visibilityState === "visible" ? 0 : unreadCount
+      ]));
+    } catch {
+      // The conversation remains usable when the nonessential badge query is
+      // unavailable. The next workspace reconciliation retries it.
+    }
+  }
+
   function resizeSidebar(width: number) {
     const constrainedWidth = Math.min(maximumSidebarWidth, Math.max(minimumSidebarWidth, width));
     sidebarWidth = constrainedWidth;
@@ -328,6 +412,7 @@
       // An older-page request cannot contain the final message at the newest
       // end of the transcript, so it must not consume this handoff.
       if (!append) clearReconciledAgentOutput(generation);
+      if (!append && document.visibilityState === "visible") markChannelRead(channelId, response.page.events);
       hasLoadedChannelDetails = true;
       olderTranscriptCursor = response.page.next_cursor;
       hasOlderTranscriptEvents = response.page.has_more;
@@ -392,6 +477,10 @@
       availability = availabilityResponse.availability;
       channels = channelResponse.channels;
       directMessages = channelResponse.direct_messages ?? [];
+      const workspaceChannelIds = new Set(channelResponse.channels.map(({ channel }) => channel.id));
+      unreadMessageCounts = Object.fromEntries(
+        Object.entries(unreadMessageCounts).filter(([channelId]) => workspaceChannelIds.has(channelId))
+      );
       agentUsers = agentUserResponse.agent_users;
       appError = null;
       const workspaceConversations = [
@@ -421,6 +510,7 @@
         olderTranscriptCursor = null;
         hasOlderTranscriptEvents = false;
       }
+      void refreshUnreadMessageCounts(channelResponse.channels);
     } catch (error) {
       if (generation === workspaceLoadGeneration) appError = toSafeAppError(error);
     } finally {
@@ -594,6 +684,7 @@
       // navigation. A late transcript response must not restore erased data.
       transcriptLoadGeneration += 1;
       workspaceLoadGeneration += 1;
+      forgetChannelReadState(channelId);
       if (selectedChannelId === channelId) {
         selectedChannelId = null;
         transcript = [];
@@ -812,10 +903,9 @@
   }
 
   function handleFrontendEvent(event: FrontendEvent) {
-    if (!selectedChannelId) return;
-
     if (event.name === "agent-output") {
       // Agent output is transient display data, not a durable transcript event.
+      if (!selectedChannelId) return;
       if (event.payload.channel_id !== selectedChannelId || !isKnownSelectedChannelSession(event.payload.agent_session_id)) return;
       const currentOutput = agentOutput[event.payload.agent_session_id] ?? "";
       if (utf8ByteLength(currentOutput) + utf8ByteLength(event.payload.delta) > MAX_AGENT_OUTPUT_DELTA_BYTES) return;
@@ -831,6 +921,28 @@
       : event.name === "agent-job-updated"
         ? event.payload.channel_id
         : event.payload.session.channel_id;
+    if (event.name === "channel-event-created"
+      && event.payload.event.type === "message"
+      && event.payload.event.author_type === "agent_user"
+      && channels.some(({ channel }) => channel.id === eventChannelId)) {
+      const isVisibleSelectedChannel = eventChannelId === selectedChannelId
+        && document.visibilityState === "visible";
+      if (isVisibleSelectedChannel) {
+        // This event is emitted only after its durable commit. Record it as
+        // read now so switching channels before the scheduled reconciliation
+        // cannot turn a reply the user was viewing into a lost badge update.
+        markChannelRead(eventChannelId, [event.payload.event]);
+      } else {
+        // A selected channel is not read while the desktop window is hidden.
+        // Keep its reply unread until a visible transcript refresh observes it.
+        unreadCountUpdateGeneration += 1;
+        unreadMessageCounts = {
+          ...unreadMessageCounts,
+          [eventChannelId]: (unreadMessageCounts[eventChannelId] ?? 0) + 1
+        };
+      }
+    }
+    if (!selectedChannelId) return;
     if (eventChannelId !== selectedChannelId) return;
 
     if (event.name === "channel-event-created") {
@@ -859,6 +971,7 @@
       const parsedSidebarWidth = Number(savedSidebarWidth);
       if (Number.isFinite(parsedSidebarWidth)) resizeSidebar(parsedSidebarWidth);
     }
+    channelReadSequences = restoreChannelReadSequences();
 
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -902,6 +1015,7 @@
   <!-- Workspace navigation: channel selection and agent-user overview. -->
   <ChatSidebar
     {channels}
+    {unreadMessageCounts}
     {directMessages}
     {agentUsers}
     {selectedChannelId}

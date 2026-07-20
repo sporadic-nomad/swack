@@ -49,6 +49,21 @@ keyed message nodes mounted rather than replacing them with loading copy. The
 loading state is shown only for an initial empty read. This prevents ordinary
 durable updates from flashing the main pane or resetting its scroll position.
 
+# Device-local unread state
+
+The sidebar displays a numeric badge only for unread agent-authored messages
+in workspace channels. It never uses membership totals as activity counts.
+The page stores each channel's highest viewed event sequence in local storage,
+marks the visible selected channel read after its current transcript page
+loads, and asks `get_channel_unread_count` for the canonical count after each
+device-local cursor. A new agent message event increments an unselected
+workspace channel's badge immediately. A reply for the selected channel is
+read immediately only while the desktop window is visible; a hidden selected
+channel receives the same unread increment and retains it until a visible
+transcript refresh. The next workspace read reconciles every count from
+SQLite. Read cursors are deliberately per desktop and do not modify the shared
+durable channel transcript.
+
 # Event reconciliation
 
 The page listens for the four event names in

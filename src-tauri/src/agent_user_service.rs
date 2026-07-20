@@ -26,6 +26,15 @@ pub struct AgentUserService<'a> {
     pool: &'a SqlitePool,
 }
 
+/// Internal command outcome for one agent deactivation.
+///
+/// The public command response stays minimal while the command handler uses
+/// the durable interruption records to stop workers and notify the frontend.
+pub(crate) struct DeleteAgentUserOutcome {
+    pub response: DeleteAgentUserResponse,
+    pub deactivation: repositories::AgentUserDeactivation,
+}
+
 impl<'a> AgentUserService<'a> {
     /// Creates the service from the managed durable database pool.
     pub const fn new(pool: &'a SqlitePool) -> Self {
@@ -58,18 +67,24 @@ impl<'a> AgentUserService<'a> {
         })
     }
 
-    /// Removes an agent configuration from active use after its work has stopped.
+    /// Removes an agent configuration from active use and interrupts its work.
     ///
-    /// The agent row remains for immutable transcript and session references, but
-    /// it no longer appears in navigation or accepts new invitations and turns.
-    pub async fn delete_agent_user(
+    /// The profile deactivation and all active turn interruptions commit
+    /// together. The agent row remains for immutable transcript and session
+    /// references, but it no longer appears in navigation or accepts new
+    /// invitations and turns.
+    pub(crate) async fn delete_agent_user(
         &self,
         request: DeleteAgentUserRequest,
-    ) -> AppResult<DeleteAgentUserResponse> {
-        repositories::deactivate_agent_user(self.pool, request.agent_user_id).await?;
+    ) -> AppResult<DeleteAgentUserOutcome> {
+        let deactivation =
+            repositories::deactivate_agent_user(self.pool, request.agent_user_id).await?;
 
-        Ok(DeleteAgentUserResponse {
-            agent_user_id: request.agent_user_id,
+        Ok(DeleteAgentUserOutcome {
+            response: DeleteAgentUserResponse {
+                agent_user_id: request.agent_user_id,
+            },
+            deactivation,
         })
     }
 }
@@ -390,6 +405,7 @@ mod tests {
                 })
                 .await
                 .expect("inactive agent should delete")
+                .response
                 .agent_user_id,
             created.id
         );

@@ -13,12 +13,18 @@ use crate::{
         CreateChannelResponse, CreateDirectMessageRequest, CreateDirectMessageResponse,
         DeleteAgentUserRequest, DeleteAgentUserResponse, DeleteChannelRequest,
         DeleteChannelResponse, GetAgentSessionRequest, GetAgentSessionResponse,
-        GetCodexAvailabilityRequest, GetCodexAvailabilityResponse, InviteAgentToChannelRequest,
-        InviteAgentToChannelResponse, ListAgentUsersRequest, ListAgentUsersResponse,
-        ListChannelEventsRequest, ListChannelEventsResponse, ListChannelsRequest,
-        ListChannelsResponse, LogDeleteConfirmationDiagnosticRequest, PostChannelMessageRequest,
+        GetChannelUnreadCountRequest, GetChannelUnreadCountResponse, GetCodexAvailabilityRequest,
+        GetCodexAvailabilityResponse, InviteAgentToChannelRequest, InviteAgentToChannelResponse,
+        ListAgentUsersRequest, ListAgentUsersResponse, ListChannelEventsRequest,
+        ListChannelEventsResponse, ListChannelsRequest, ListChannelsResponse,
+        LogDeleteConfirmationDiagnosticRequest, PostChannelMessageRequest,
         PostChannelMessageResponse, RecheckCodexAvailabilityRequest,
         RecheckCodexAvailabilityResponse, RetryAgentJobRequest, RetryAgentJobResponse,
+    },
+    events::{
+        emit_agent_job_updated_after_commit, emit_agent_session_updated_after_commit,
+        emit_channel_event_created_after_commit, AgentJobUpdatedEvent, AgentSessionUpdatedEvent,
+        ChannelEventCreatedEvent,
     },
     runtime::RuntimeManager,
 };
@@ -70,15 +76,45 @@ pub async fn list_agent_users(
         .await
 }
 
-/// Removes one inactive agent configuration from active workspace use.
+/// Cancels active turns and removes one agent configuration from active workspace use.
 #[tauri::command]
 pub async fn delete_agent_user(
     request: DeleteAgentUserRequest,
+    app: AppHandle,
     database: State<'_, SqlitePool>,
+    runtime_manager: State<'_, RuntimeManager>,
 ) -> CommandResult<DeleteAgentUserResponse> {
-    AgentUserService::new(database.inner())
+    let outcome = AgentUserService::new(database.inner())
         .delete_agent_user(request)
-        .await
+        .await?;
+    let session_ids = outcome
+        .deactivation
+        .updated_sessions
+        .iter()
+        .map(|session| session.id)
+        .collect::<Vec<_>>();
+    runtime_manager.cancel_agent_sessions(&session_ids).await;
+
+    for interruption in outcome.deactivation.interrupted_turns {
+        let _ = emit_channel_event_created_after_commit(
+            &app,
+            ChannelEventCreatedEvent {
+                event: interruption.event.clone(),
+            },
+        );
+        let _ = emit_agent_job_updated_after_commit(
+            &app,
+            AgentJobUpdatedEvent {
+                channel_id: interruption.event.channel_id,
+                job: interruption.job,
+            },
+        );
+    }
+    for session in outcome.deactivation.updated_sessions {
+        let _ = emit_agent_session_updated_after_commit(&app, AgentSessionUpdatedEvent { session });
+    }
+
+    Ok(outcome.response)
 }
 
 /// Creates one durable channel with a selected or generated Codex working directory.
@@ -170,6 +206,17 @@ pub async fn list_channel_events(
         .await
 }
 
+/// Counts agent-authored messages after one device's local channel read cursor.
+#[tauri::command]
+pub async fn get_channel_unread_count(
+    request: GetChannelUnreadCountRequest,
+    database: State<'_, SqlitePool>,
+) -> CommandResult<GetChannelUnreadCountResponse> {
+    ChannelService::new(database.inner())
+        .get_channel_unread_count(request)
+        .await
+}
+
 /// Returns the durable session for one explicitly identified channel invitation.
 #[tauri::command]
 pub async fn get_agent_session(
@@ -236,10 +283,10 @@ mod tests {
 
     use crate::domain::{
         AppError, CreateAgentUserRequest, CreateChannelRequest, CreateDirectMessageRequest,
-        DeleteChannelRequest, GetAgentSessionRequest, GetCodexAvailabilityRequest,
-        InviteAgentToChannelRequest, ListAgentUsersRequest, ListChannelEventsRequest,
-        ListChannelsRequest, LogDeleteConfirmationDiagnosticRequest, PostChannelMessageRequest,
-        RecheckCodexAvailabilityRequest, RetryAgentJobRequest,
+        DeleteChannelRequest, GetAgentSessionRequest, GetChannelUnreadCountRequest,
+        GetCodexAvailabilityRequest, InviteAgentToChannelRequest, ListAgentUsersRequest,
+        ListChannelEventsRequest, ListChannelsRequest, LogDeleteConfirmationDiagnosticRequest,
+        PostChannelMessageRequest, RecheckCodexAvailabilityRequest, RetryAgentJobRequest,
     };
 
     #[test]
@@ -461,6 +508,22 @@ mod tests {
             "session_id": "00000000-0000-4000-8000-000000000003"
         }))
         .is_err());
+
+        assert!(
+            serde_json::from_value::<GetChannelUnreadCountRequest>(json!({
+                "channel_id": channel_id,
+                "after_seq": 4
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<GetChannelUnreadCountRequest>(json!({
+                "channel_id": channel_id,
+                "after_seq": 4,
+                "unread_count": 2
+            }))
+            .is_err()
+        );
 
         assert!(serde_json::from_value::<GetAgentSessionRequest>(json!({
             "channel_id": channel_id,

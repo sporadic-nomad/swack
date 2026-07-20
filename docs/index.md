@@ -45,7 +45,7 @@ decisions that should remain discoverable across implementation work.
   Typed Tauri client boundaries, availability-aware setup and dispatch, and
   canonical transcript/live-turn reconciliation.
 * [Agent deletion](./agent-deletion.md) - Durable agent deactivation,
-  active-turn protection, and sidebar confirmation behavior.
+  active-turn interruption, and sidebar confirmation behavior.
 * [Workspace channel deletion](./workspace-channel-deletion.md) - Permanent
   workspace-channel deletion, active-turn cancellation, and reconciliation.
 * [Frontend UI map](./frontend-ui-map.md) - Component ownership, data-flow

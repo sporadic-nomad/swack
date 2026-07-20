@@ -223,6 +223,8 @@ export type InviteAgentToChannelRequest = { channel_id: Uuid; agent_user_id: Uui
 export type InviteAgentToChannelResponse = { member: ChannelMember; session: AgentSession };
 export type ListChannelEventsRequest = { channel_id: Uuid; page: EventPageRequest };
 export type ListChannelEventsResponse = { page: ChannelEventPage; members: ChannelMemberSummary[] };
+export type GetChannelUnreadCountRequest = { channel_id: Uuid; after_seq: number };
+export type GetChannelUnreadCountResponse = { unread_count: number };
 export type PostChannelMessageRequest = { channel_id: Uuid; text: string; target_agent_user_ids: Uuid[] };
 export type PostChannelMessageResponse = { event: ChannelEvent; jobs: AgentJob[] };
 export type GetAgentSessionRequest = { channel_id: Uuid; agent_user_id: Uuid };
@@ -304,10 +306,7 @@ const safeAppErrorMessages: Record<AppErrorCode, readonly string[]> = {
     "The event sequence cursor is invalid."
   ],
   not_found: ["The requested resource was not found."],
-  conflict: [
-    "The requested change conflicts with existing data.",
-    "The agent has an active turn."
-  ],
+  conflict: ["The requested change conflicts with existing data."],
   unavailable: ["Codex is currently unavailable."],
   internal: [
     "An unexpected application error occurred.",
@@ -405,6 +404,7 @@ export const tauriClient = {
   createDirectMessage: (request: CreateDirectMessageRequest) => invokeCommand<CreateDirectMessageRequest, CreateDirectMessageResponse>("create_direct_message", request),
   listChannels: () => invokeCommand<ListChannelsRequest, ListChannelsResponse>("list_channels", {}),
   listChannelEvents: (request: ListChannelEventsRequest) => invokeCommand<ListChannelEventsRequest, ListChannelEventsResponse>("list_channel_events", request),
+  getChannelUnreadCount: (request: GetChannelUnreadCountRequest) => invokeCommand<GetChannelUnreadCountRequest, GetChannelUnreadCountResponse>("get_channel_unread_count", request),
   getAgentSession: (request: GetAgentSessionRequest) => invokeCommand<GetAgentSessionRequest, GetAgentSessionResponse>("get_agent_session", request),
   inviteAgentToChannel: (request: InviteAgentToChannelRequest) => invokeCommand<InviteAgentToChannelRequest, InviteAgentToChannelResponse>("invite_agent_to_channel", request),
   postChannelMessage: (request: PostChannelMessageRequest) => invokeCommand<PostChannelMessageRequest, PostChannelMessageResponse>("post_channel_message", request),

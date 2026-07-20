@@ -92,7 +92,7 @@
       </div>
 
       <section class="setup-form delete-agent-form" aria-label="Delete agent confirmation">
-        <p class="delete-channel-warning">This cannot be undone. Wait for any active agent turn to finish before deleting the agent.</p>
+        <p class="delete-channel-warning">This cannot be undone. Deleting the agent interrupts any active turns.</p>
         {#if error}<p class="form-error" role="alert">{error.message}</p>{/if}
         <div class="delete-channel-actions">
           <button class="delete-channel-cancel" type="button" onclick={dismiss} disabled={isDeleting}>Cancel</button>

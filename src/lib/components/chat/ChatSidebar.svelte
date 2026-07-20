@@ -9,6 +9,7 @@
 
   type Props = {
     channels: ChannelSummary[];
+    unreadMessageCounts: Record<string, number>;
     directMessages: DirectMessageSummary[];
     agentUsers: AgentUser[];
     selectedChannelId: string | null;
@@ -34,6 +35,7 @@
 
   let {
     channels,
+    unreadMessageCounts,
     directMessages,
     agentUsers,
     selectedChannelId,
@@ -314,6 +316,7 @@
           <p class="sidebar-empty">No durable channels yet.</p>
         {:else}
           {#each channels as channel (channel.channel.id)}
+            {@const unreadMessageCount = unreadMessageCounts[channel.channel.id] ?? 0}
             <button
               class:active={selectedChannelId === channel.channel.id}
               class="channel"
@@ -328,7 +331,7 @@
               aria-haspopup="menu"
             >
               <span class="hash">#</span>{channel.channel.name}
-              {#if channel.members.length > 0}<span class="unread">{channel.members.length}</span>{/if}
+              {#if unreadMessageCount > 0}<span class="unread">{unreadMessageCount}</span>{/if}
             </button>
           {/each}
         {/if}

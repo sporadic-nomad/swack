@@ -161,6 +161,7 @@ pub fn run() {
             commands::create_direct_message,
             commands::list_channels,
             commands::list_channel_events,
+            commands::get_channel_unread_count,
             commands::get_agent_session,
             commands::invite_agent_to_channel,
             commands::post_channel_message,

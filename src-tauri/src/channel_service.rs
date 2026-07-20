@@ -14,10 +14,10 @@ use crate::{
         ChannelEventPayload, ChannelId, CreateChannelRequest, CreateChannelResponse,
         CreateDirectMessageRequest, CreateDirectMessageResponse, DeleteChannelRequest,
         DeleteChannelResponse, EventAuthorType, GetAgentSessionRequest, GetAgentSessionResponse,
-        InviteAgentToChannelRequest, InviteAgentToChannelResponse, ListChannelEventsRequest,
-        ListChannelEventsResponse, ListChannelsRequest, ListChannelsResponse, MessageEventPayload,
-        PostChannelMessageRequest, PostChannelMessageResponse, RetryAgentJobRequest,
-        RetryAgentJobResponse, Timestamp,
+        GetChannelUnreadCountRequest, GetChannelUnreadCountResponse, InviteAgentToChannelRequest,
+        InviteAgentToChannelResponse, ListChannelEventsRequest, ListChannelEventsResponse,
+        ListChannelsRequest, ListChannelsResponse, MessageEventPayload, PostChannelMessageRequest,
+        PostChannelMessageResponse, RetryAgentJobRequest, RetryAgentJobResponse, Timestamp,
     },
     events::{
         AgentJobUpdatedEvent, AgentSessionUpdatedEvent, ChannelEventCreatedEvent,
@@ -351,6 +351,25 @@ impl<'a> ChannelService<'a> {
             repositories::list_channel_member_summaries(self.pool, request.channel_id).await?;
 
         Ok(ListChannelEventsResponse { page, members })
+    }
+
+    /// Counts agent replies received after the frontend's device-local read cursor.
+    ///
+    /// The cursor is intentionally not persisted in the shared channel model:
+    /// this application has one local user, and each desktop records when that
+    /// user last viewed a channel independently.
+    pub async fn get_channel_unread_count(
+        &self,
+        request: GetChannelUnreadCountRequest,
+    ) -> AppResult<GetChannelUnreadCountResponse> {
+        let unread_count = repositories::count_unread_agent_messages(
+            self.pool,
+            request.channel_id,
+            request.after_seq,
+        )
+        .await?;
+
+        Ok(GetChannelUnreadCountResponse { unread_count })
     }
 
     /// Reads one invited agent's durable session without starting or requiring Codex.

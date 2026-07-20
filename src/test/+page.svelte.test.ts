@@ -7,6 +7,7 @@ const clientMocks = vi.hoisted(() => ({
   listChannels: vi.fn(),
   listAgentUsers: vi.fn(),
   listChannelEvents: vi.fn(),
+  getChannelUnreadCount: vi.fn(),
   getAgentSession: vi.fn(),
   createAgentUser: vi.fn(),
   deleteAgentUser: vi.fn(),
@@ -29,6 +30,7 @@ vi.mock("$lib/tauri-client", async (importOriginal) => {
       listChannels: clientMocks.listChannels,
       listAgentUsers: clientMocks.listAgentUsers,
       listChannelEvents: clientMocks.listChannelEvents,
+      getChannelUnreadCount: clientMocks.getChannelUnreadCount,
       getAgentSession: clientMocks.getAgentSession,
       createAgentUser: clientMocks.createAgentUser,
       deleteAgentUser: clientMocks.deleteAgentUser,
@@ -62,6 +64,8 @@ describe("the workspace route", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    window.localStorage.clear();
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
     clientMocks.listenToFrontendEvents.mockResolvedValue(() => {});
     clientMocks.logDeleteConfirmationDiagnostic.mockResolvedValue(undefined);
     clientMocks.getCodexAvailability.mockResolvedValue({
@@ -69,6 +73,7 @@ describe("the workspace route", () => {
     });
     clientMocks.listChannels.mockResolvedValue({ channels: [] });
     clientMocks.listChannelEvents.mockResolvedValue({ page: { events: [], next_cursor: null, has_more: false }, members: [] });
+    clientMocks.getChannelUnreadCount.mockResolvedValue({ unread_count: 0 });
   });
 
   it("keeps a created agent visible when an older workspace read resolves later", async () => {
@@ -182,6 +187,71 @@ describe("the workspace route", () => {
       expect(screen.getByTestId("agent-output").textContent).toBe("");
     });
   });
+
+  it("shows agent replies in unselected channel badges and clears them when opened", async () => {
+    let onFrontendEvent: ((event: FrontendEvent) => void) | undefined;
+    clientMocks.listChannels.mockResolvedValue({ channels: [channel, secondChannel], direct_messages: [] });
+    clientMocks.listAgentUsers.mockResolvedValue({ agent_users: [agent] });
+    clientMocks.listChannelEvents.mockResolvedValue({
+      page: { events: [], next_cursor: null, has_more: false },
+      members: channel.members
+    });
+    clientMocks.getAgentSession.mockResolvedValue({ session });
+    clientMocks.getChannelUnreadCount.mockImplementation(({ channel_id }: { channel_id: string }) => Promise.resolve({
+      unread_count: channel_id === secondChannel.channel.id ? 2 : 0
+    }));
+    clientMocks.listenToFrontendEvents.mockImplementation((listener: (event: FrontendEvent) => void) => {
+      onFrontendEvent = listener;
+      return Promise.resolve(() => {});
+    });
+
+    render(Page);
+
+    await waitFor(() => expect(screen.getByText("2").classList.contains("unread")).toBe(true));
+    await waitFor(() => expect(onFrontendEvent).toBeDefined());
+
+    onFrontendEvent?.({
+      name: "channel-event-created",
+      payload: {
+        event: {
+          ...agentMessage,
+          id: "event-unread",
+          channel_id: secondChannel.channel.id,
+          seq: 1
+        }
+      }
+    });
+    await waitFor(() => expect(screen.getByText("3").classList.contains("unread")).toBe(true));
+
+    await fireEvent.click(screen.getByRole("button", { name: "Open channel manual-verification" }));
+    await waitFor(() => expect(document.querySelector(".unread")).toBeNull());
+  });
+
+  it("keeps selected-channel replies unread while the desktop window is hidden", async () => {
+    let onFrontendEvent: ((event: FrontendEvent) => void) | undefined;
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    clientMocks.listChannels.mockResolvedValue({ channels: [channel], direct_messages: [] });
+    clientMocks.listAgentUsers.mockResolvedValue({ agent_users: [agent] });
+    clientMocks.listChannelEvents.mockResolvedValue({
+      page: { events: [], next_cursor: null, has_more: false },
+      members: channel.members
+    });
+    clientMocks.getAgentSession.mockResolvedValue({ session });
+    clientMocks.getChannelUnreadCount.mockResolvedValue({ unread_count: 2 });
+    clientMocks.listenToFrontendEvents.mockImplementation((listener: (event: FrontendEvent) => void) => {
+      onFrontendEvent = listener;
+      return Promise.resolve(() => {});
+    });
+
+    render(Page);
+
+    await waitFor(() => expect(screen.getByText("2").classList.contains("unread")).toBe(true));
+    await waitFor(() => expect(onFrontendEvent).toBeDefined());
+    onFrontendEvent?.({ name: "channel-event-created", payload: { event: agentMessage } });
+
+    await waitFor(() => expect(screen.getByText("3").classList.contains("unread")).toBe(true));
+    expect(window.localStorage.getItem("swack.channel-read-sequences")).toBeNull();
+  });
 });
 
 const agent = {
@@ -218,6 +288,17 @@ const channel = {
     agent_session_id: session.id,
     session_status: "idle" as const
   }]
+};
+
+const secondChannel = {
+  channel: {
+    id: "channel-2",
+    name: "manual-verification",
+    working_directory: "/workspace/manual-verification",
+    created_at: "2026-07-20T00:00:00Z",
+    updated_at: "2026-07-20T00:00:00Z"
+  },
+  members: []
 };
 
 const userMessage = {

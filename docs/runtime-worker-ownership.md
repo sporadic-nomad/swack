@@ -54,6 +54,17 @@ children. This cleanup intentionally does not write a terminal job outcome;
 durable startup recovery remains the authority for work interrupted by process
 shutdown.
 
+## Targeted cancellation
+
+Workspace-channel deletion resolves that channel's durable session IDs and
+cancels their workers before removing the channel rows. Agent deletion first
+commits its profile deactivation and terminal `interrupted` job outcomes, so
+new work can no longer be posted or claimed, then supplies the affected session
+IDs to the runtime for cancellation. In both cases the runtime aborts the
+matching worker tasks and kills/reaps every registered provider process. A
+stale worker cannot commit a later lifecycle update because the durable job and
+session no longer satisfy its guarded claim.
+
 ## Related concepts
 
 - [SQLite repository layer](./repository-layer.md) - Durable FIFO job reads,

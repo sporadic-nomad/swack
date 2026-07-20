@@ -35,6 +35,12 @@ function renderDialog(overrides: Partial<{
 }
 
 describe("DeleteAgentDialog", () => {
+  it("explains that deletion interrupts active turns", () => {
+    renderDialog();
+
+    expect(screen.getByText("This cannot be undone. Deleting the agent interrupts any active turns.")).toBeTruthy();
+  });
+
   it("requires explicit confirmation for the bound agent", async () => {
     const onDeleteAgent = vi.fn().mockResolvedValue(true);
     const onClose = vi.fn();

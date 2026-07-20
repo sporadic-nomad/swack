@@ -285,6 +285,27 @@ pub struct RebuiltRunningAgentSession {
     pub session: AgentSession,
 }
 
+/// One durable turn that agent deactivation interrupted.
+///
+/// Its event and job have already committed. The caller may notify frontend
+/// listeners only after it has also stopped the matching in-memory worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterruptedAgentTurn {
+    pub event: ChannelEvent,
+    pub job: AgentJob,
+}
+
+/// The durable outcome of deactivating an agent profile.
+///
+/// Every active turn is made terminal in the same transaction as the profile
+/// deactivation. The affected sessions are returned once each so callers can
+/// stop their workers and publish the canonical committed states.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentUserDeactivation {
+    pub interrupted_turns: Vec<InterruptedAgentTurn>,
+    pub updated_sessions: Vec<AgentSession>,
+}
+
 /// Durable records changed by one startup interruption recovery action.
 ///
 /// The database initializer performs every recovery action in one transaction,
@@ -372,32 +393,124 @@ pub async fn get_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId) -> Ap
     decode_agent_user(&row)
 }
 
-/// Removes an agent configuration from active use while retaining its history.
+/// Deactivates an agent profile and interrupts every active turn it owns.
 ///
-/// A deleted profile stays referenced by immutable messages and sessions, but it
-/// cannot be selected for new conversations or turn dispatch. The immediate
+/// A deleted profile stays referenced by immutable messages and sessions, but
+/// it cannot be selected for new conversations or turn dispatch. The immediate
 /// transaction serializes this state change with posts, retries, and workers.
-pub async fn deactivate_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId) -> AppResult<()> {
+/// Each queued, starting, or running job becomes terminal and adds one compact
+/// interruption event before the profile becomes unavailable for new work.
+pub async fn deactivate_agent_user(
+    pool: &SqlitePool,
+    agent_user_id: AgentUserId,
+) -> AppResult<AgentUserDeactivation> {
     let mut transaction = pool
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(AppError::from)?;
     ensure_active_agent_user_in_transaction(&mut transaction, agent_user_id).await?;
 
-    let has_active_job: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 \
+    let rows = sqlx::query(
+        "SELECT agent_jobs.id, agent_jobs.agent_session_id, agent_jobs.trigger_event_seq, \
+                agent_jobs.status, agent_jobs.attempt_count, agent_jobs.failure_json, \
+                agent_jobs.started_at, agent_jobs.finished_at, agent_jobs.created_at \
          FROM agent_jobs \
          INNER JOIN agent_sessions ON agent_sessions.id = agent_jobs.agent_session_id \
          WHERE agent_sessions.agent_user_id = ? \
            AND agent_jobs.status IN ('queued', 'starting', 'running') \
-         LIMIT 1",
+         ORDER BY agent_jobs.created_at ASC, agent_jobs.id ASC",
     )
     .bind(agent_user_id.to_string())
-    .fetch_optional(&mut *transaction)
+    .fetch_all(&mut *transaction)
     .await
     .map_err(AppError::from)?;
-    if has_active_job.is_some() {
-        return Err(AppError::agent_has_active_turn());
+
+    let active_jobs = rows
+        .iter()
+        .map(decode_agent_job)
+        .collect::<AppResult<Vec<_>>>()?;
+    let deactivated_at = Timestamp::now()?;
+    let interrupted_failure = SanitizedFailure::new(crate::domain::AgentFailureCode::Interrupted);
+    let mut sessions = Vec::new();
+    let mut session_ids = HashSet::new();
+    let mut interrupted_turns = Vec::with_capacity(active_jobs.len());
+
+    for job in active_jobs {
+        if session_ids.insert(job.agent_session_id) {
+            sessions.push(
+                get_agent_session_by_id_in_transaction(&mut transaction, job.agent_session_id)
+                    .await?,
+            );
+        }
+
+        let job_changed = transition_agent_job(
+            &mut transaction,
+            job.id,
+            &AgentJobTransition {
+                expected_status: job.status,
+                next_status: AgentJobStatus::Interrupted,
+                attempt_count: job.attempt_count,
+                failure: Some(interrupted_failure.clone()),
+                started_at: job.started_at.clone(),
+                finished_at: Some(deactivated_at.clone()),
+            },
+        )
+        .await?;
+        if !job_changed {
+            return Err(AppError::conflict());
+        }
+
+        let event = append_channel_event(
+            &mut transaction,
+            &NewChannelEvent {
+                id: ChannelEventId::new(),
+                channel_id: sessions
+                    .iter()
+                    .find(|session| session.id == job.agent_session_id)
+                    .ok_or_else(AppError::internal)?
+                    .channel_id,
+                author_type: EventAuthorType::System,
+                author_agent_user_id: None,
+                payload: ChannelEventPayload::TurnInterrupted(TurnInterruptedEventPayload {
+                    agent_session_id: job.agent_session_id,
+                    agent_job_id: job.id,
+                    trigger_event_seq: job.trigger_event_seq,
+                }),
+                created_at: deactivated_at.clone(),
+            },
+        )
+        .await?;
+        interrupted_turns.push(InterruptedAgentTurn {
+            event,
+            job: AgentJob {
+                status: AgentJobStatus::Interrupted,
+                failure: Some(interrupted_failure.clone()),
+                finished_at: Some(deactivated_at.clone()),
+                ..job
+            },
+        });
+    }
+
+    let mut updated_sessions = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        let updated = sqlx::query(
+            "UPDATE agent_sessions \
+             SET status = 'failed', updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(deactivated_at.as_datetime())
+        .bind(session.id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+        if updated.rows_affected() != 1 {
+            return Err(AppError::conflict());
+        }
+        updated_sessions.push(AgentSession {
+            status: AgentSessionStatus::Failed,
+            updated_at: deactivated_at.clone(),
+            ..session
+        });
     }
 
     let updated =
@@ -411,7 +524,10 @@ pub async fn deactivate_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId
     }
 
     transaction.commit().await.map_err(AppError::from)?;
-    Ok(())
+    Ok(AgentUserDeactivation {
+        interrupted_turns,
+        updated_sessions,
+    })
 }
 
 /// Verifies that a profile is still available for a mutable agent workflow.
@@ -1117,6 +1233,32 @@ pub async fn list_channel_event_page(
         next_cursor,
         has_more,
     })
+}
+
+/// Counts durable agent messages after one device's last-read event sequence.
+///
+/// Read cursors belong to the desktop frontend rather than the shared channel,
+/// so this query receives the cursor but keeps the transcript authoritative in
+/// SQLite. Agent replies are the only messages that can be unread by Swack's
+/// single local user; local-user messages never create a sidebar badge.
+pub async fn count_unread_agent_messages(
+    pool: &SqlitePool,
+    channel_id: ChannelId,
+    after_seq: u64,
+) -> AppResult<u64> {
+    ensure_channel_exists(pool, channel_id).await?;
+
+    let unread_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM channel_events \
+         WHERE channel_id = ? AND seq > ? AND author_type = 'agent_user'",
+    )
+    .bind(channel_id.to_string())
+    .bind(u64_to_i64(after_seq)?)
+    .fetch_one(pool)
+    .await
+    .map_err(AppError::from)?;
+
+    u64::try_from(unread_count).map_err(|_| AppError::internal())
 }
 
 /// Lists the trusted identity and session summary for every invited channel member.
@@ -2723,6 +2865,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deactivating_an_agent_interrupts_active_turns_before_hiding_its_profile() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, agent, session) = create_invited_session(&pool).await;
+        let first_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "Start this turn.", 3),
+        )
+        .await
+        .expect("first prompt should persist");
+        let running_job = insert_queued_job(&pool, session.id, first_message.seq, 4).await;
+        let claim = claim_oldest_queued_agent_job(&pool, session.id, timestamp(5))
+            .await
+            .expect("queued job should claim")
+            .expect("the queued job should exist");
+        mark_claimed_agent_job_running(&pool, claim, timestamp(6))
+            .await
+            .expect("claimed job should begin running")
+            .expect("the claim should remain current");
+
+        let second_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "Queue another turn.", 7),
+        )
+        .await
+        .expect("second prompt should persist");
+        let queued_job = insert_queued_job(&pool, session.id, second_message.seq, 8).await;
+
+        let deactivation = deactivate_agent_user(&pool, agent.id)
+            .await
+            .expect("an active agent should still deactivate");
+        assert_eq!(deactivation.interrupted_turns.len(), 2);
+        assert_eq!(
+            deactivation
+                .interrupted_turns
+                .iter()
+                .map(|turn| turn.job.id)
+                .collect::<Vec<_>>(),
+            vec![running_job.id, queued_job.id]
+        );
+        assert_eq!(deactivation.updated_sessions.len(), 1);
+        assert_eq!(deactivation.updated_sessions[0].id, session.id);
+        assert_eq!(
+            deactivation.updated_sessions[0].status,
+            AgentSessionStatus::Failed
+        );
+
+        for job_id in [running_job.id, queued_job.id] {
+            let job = get_agent_job(&pool, job_id)
+                .await
+                .expect("interrupted job should remain readable");
+            assert_eq!(job.status, AgentJobStatus::Interrupted);
+            assert_eq!(
+                job.failure,
+                Some(SanitizedFailure::new(AgentFailureCode::Interrupted))
+            );
+            assert!(job.finished_at.is_some());
+        }
+        assert_eq!(
+            get_agent_session_by_id(&pool, session.id)
+                .await
+                .expect("the historical session should remain readable")
+                .status,
+            AgentSessionStatus::Failed
+        );
+        assert!(list_agent_users(&pool)
+            .await
+            .expect("active profiles should remain listable")
+            .is_empty());
+        assert_eq!(
+            get_agent_user(&pool, agent.id)
+                .await
+                .expect_err("deactivated profile must reject new work"),
+            AppError::not_found()
+        );
+        assert_eq!(
+            retry_agent_job(&pool, queued_job.id, timestamp(9))
+                .await
+                .expect_err("deactivated profiles cannot retry interrupted work"),
+            AppError::not_found()
+        );
+
+        let events = list_channel_event_page(
+            &pool,
+            channel.id,
+            &EventPageRequest {
+                cursor: None,
+                direction: EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .expect("interruption events should remain in transcript");
+        assert_eq!(
+            events
+                .events
+                .iter()
+                .map(ChannelEvent::event_type)
+                .collect::<Vec<_>>(),
+            vec![
+                ChannelEventType::Message,
+                ChannelEventType::Message,
+                ChannelEventType::TurnInterrupted,
+                ChannelEventType::TurnInterrupted,
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn channels_list_with_stable_member_summaries_and_idle_sessions() {
         let (_temporary_directory, pool) = open_repository_test_database().await;
         let first_channel = new_channel("First", "/workspace/first", 1);
@@ -3479,6 +3729,49 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn unread_counts_include_only_agent_messages_after_the_read_cursor() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, agent, _session) = create_invited_session(&pool).await;
+        let local = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "Please investigate this.", 3),
+        )
+        .await
+        .expect("local message should persist");
+        let first_reply = append_channel_event_atomically(
+            &pool,
+            &agent_message_event(channel.id, agent.id, "I found the cause.", 4),
+        )
+        .await
+        .expect("first agent reply should persist");
+        append_channel_event_atomically(
+            &pool,
+            &agent_message_event(channel.id, agent.id, "I have fixed it.", 5),
+        )
+        .await
+        .expect("second agent reply should persist");
+
+        assert_eq!(
+            count_unread_agent_messages(&pool, channel.id, 0)
+                .await
+                .expect("unread count should load"),
+            2
+        );
+        assert_eq!(
+            count_unread_agent_messages(&pool, channel.id, local.seq)
+                .await
+                .expect("unread count should exclude local messages"),
+            2
+        );
+        assert_eq!(
+            count_unread_agent_messages(&pool, channel.id, first_reply.seq)
+                .await
+                .expect("unread count should honor the read cursor"),
+            1
+        );
+    }
+
     async fn open_repository_test_database() -> (TempDir, SqlitePool) {
         let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
         let database_path = temporary_directory.path().join("repository-test.sqlite3");
@@ -3553,6 +3846,25 @@ mod tests {
             channel_id,
             author_type: EventAuthorType::LocalUser,
             author_agent_user_id: None,
+            payload: ChannelEventPayload::Message(MessageEventPayload {
+                text: text.to_owned(),
+                target_agent_user_ids: Vec::new(),
+            }),
+            created_at: timestamp(timestamp_second),
+        }
+    }
+
+    fn agent_message_event(
+        channel_id: ChannelId,
+        agent_user_id: AgentUserId,
+        text: &str,
+        timestamp_second: u32,
+    ) -> NewChannelEvent {
+        NewChannelEvent {
+            id: ChannelEventId::new(),
+            channel_id,
+            author_type: EventAuthorType::AgentUser,
+            author_agent_user_id: Some(agent_user_id),
             payload: ChannelEventPayload::Message(MessageEventPayload {
                 text: text.to_owned(),
                 target_agent_user_ids: Vec::new(),

@@ -24,6 +24,7 @@ describe("ChatSidebar", () => {
           },
           members: []
         }],
+        unreadMessageCounts: { "channel-general": 2 },
         directMessages: [],
         agentUsers: [{
           id: "agent-luna",
@@ -56,12 +57,14 @@ describe("ChatSidebar", () => {
     const channelHeading = screen.getByRole("button", { name: "Channels" });
     const heading = screen.getByRole("button", { name: "Direct messages" });
     const directAgent = screen.getByText("Luna");
+    const unreadBadge = screen.getByText("2");
 
     expect(channelControl).toBeInstanceOf(HTMLButtonElement);
     expect(channelHeading.parentElement?.contains(channelControl)).toBe(true);
     expect(control).toBeInstanceOf(HTMLButtonElement);
     expect(heading.parentElement?.contains(control)).toBe(true);
     expect(control.compareDocumentPosition(directAgent) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(unreadBadge.classList.contains("unread")).toBe(true);
 
     await fireEvent.click(channelControl);
     expect(onOpenCreateChannel).toHaveBeenCalledOnce();
@@ -131,6 +134,7 @@ describe("ChatSidebar", () => {
     render(ChatSidebar, {
       props: {
         channels: [],
+        unreadMessageCounts: {},
         directMessages: [],
         agentUsers: [],
         selectedChannelId: null,
