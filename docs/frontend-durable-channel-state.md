@@ -16,7 +16,7 @@ not issue raw `invoke` calls or accept unvalidated event payloads.
 `src/routes/+page.svelte` is the stateful coordinator for that boundary and
 for channel-selection, reconciliation, and command lifecycle state. Its
 workspace navigation, channel header, transcript, composer, member panel, and
-workspace setup dialog live in focused components under
+focused creation and workspace-setup dialogs live in components under
 [`src/lib/components/chat/`](../src/lib/components/chat/). Components receive
 typed display data and callbacks; command dispatch and durable-state
 reconciliation remain in the route coordinator.
@@ -80,9 +80,29 @@ back to generic safe copy.
 
 # V1 workspace and turn controls
 
-The page exposes three typed, availability-gated setup forms:
+The sidebar's accessible **Create agent** control opens the focused
+`CreateAgentDialog`. At the `<=680px` compact sidebar width it remains the
+first agent-user action before the agent avatars. Its local form collects a
+display name, persona instructions, and one fixed model choice:
+`gpt-5.6-luna`, `gpt-5.6-terra`, or `gpt-5.6-sol`; `gpt-5.6-terra` is the
+initial selection. The dialog has no Tauri import. It reports creation intent
+to the route, shows safe route-owned errors, resets when reopened, and blocks
+close, Escape dismissal, and duplicate submission while a creation request is
+in flight.
 
-- an immutable agent-user form for a display name, model, and instructions;
+Agent-profile creation is the deliberate availability exception. When Codex is
+unavailable, the dialog presents an advisory but leaves the form enabled: the
+typed command persists only an immutable profile and does not start Codex or
+make runnable channel state. On success, the route first invalidates all
+workspace reads that began before the write, appends the returned canonical
+agent to `agentUsers`, and starts a non-blocking successor workspace read. This
+ordering prevents a late `list_agent_users` response from erasing the new
+sidebar entry while the successor read remains responsible for clearing the
+loading state. The dialog resets and closes after that successful result; a
+safe failure instead leaves it open with its entered values for correction.
+
+The separate workspace-setup dialog retains two availability-gated forms:
+
 - a channel form for a name and an existing absolute working-directory path;
   the UI explicitly calls that directory Codex's **working context**, not a
   sandbox or security boundary; and
@@ -90,10 +110,9 @@ The page exposes three typed, availability-gated setup forms:
   currently selected channel.
 
 Each form renders the backend's safe validation error beside the control that
-caused it. They live in a dedicated workspace-setup modal, which stays closed
-until the user selects **Set up** from the channel header. The UI does not
-provide V1 actions for direct messages, calls, attachments, editing, or
-deletion.
+caused it. The workspace-setup dialog stays closed until the user selects
+**Set up** from the channel header. The UI does not provide V1 actions for
+direct messages, calls, attachments, editing, or deletion.
 
 The composer has no separate target picker. Typing `@` opens an invited-agent
 suggestion menu, and choosing a suggestion inserts that agent's display-name

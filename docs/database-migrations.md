@@ -28,6 +28,10 @@ the binary to be rebuilt with the current embedded migration set.
   and durable agent jobs. It includes the partial execution-slot index that
   permits one `starting` or `running` job per session while retaining an
   unlimited FIFO queue.
+- `0004_normalize_agent_user_models.sql` updates every `agent_users.model`
+  value outside `gpt-5.6-luna`, `gpt-5.6-terra`, and `gpt-5.6-sol` to
+  `gpt-5.6-terra`. It changes no schema, ID, membership, session, job, or
+  transcript record; only the legacy model selection is replaced.
 
 Migration versions are ordered and never reused after release. A migrated
 database records each embedded migration once; rerunning initialization is
@@ -37,6 +41,12 @@ associated sessions `failed`, and leaves queued jobs untouched for explicit
 retry. Only after that transaction commits does initialization return the
 recovered records to Tauri setup, which best-effort emits the normal durable
 event, job, and session notifications. Recovery never wakes a worker.
+
+The 0004 model normalization is intentionally one-way. Application rollback
+can restore earlier code but cannot recover an individual pre-normalization
+model value without a database backup. The migration runs before repositories
+and prepared-turn validation consume durable agent profiles, keeping existing
+profiles compatible with the current closed model catalogue.
 
 # Schema validation boundaries
 

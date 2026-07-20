@@ -16,7 +16,7 @@ from local rendering and interaction concerns.
 
 | Location | Responsibility | Change here when… |
 | --- | --- | --- |
-| [`src/routes/+page.svelte`](../src/routes/+page.svelte) | Owns Tauri calls, canonical channel state, selected-channel persistence, and frontend-event reconciliation. | Adding a backend command, changing durable read/reload behavior, or changing cross-component request state. |
+| [`src/routes/+page.svelte`](../src/routes/+page.svelte) | Owns Tauri calls, canonical channel state, selected-channel persistence, frontend-event reconciliation, and request ordering. | Adding a backend command, changing durable read/reload behavior, or changing cross-component request state. |
 | [`src/lib/tauri-client.ts`](../src/lib/tauri-client.ts) | The only frontend Tauri boundary; defines request/result DTOs and sanitizes application errors/events. | Adding or changing a typed Tauri command or frontend event contract. |
 | [`src/routes/chat.css`](../src/routes/chat.css) | Route-local visual styles shared by the chat components. | Changing chat layout, responsive behavior, colors, or component presentation. |
 | [`src/lib/components/chat/`](../src/lib/components/chat/) | Focused UI regions and small presentation helpers. | Changing the interaction or markup of one UI region without changing durable orchestration. |
@@ -25,12 +25,13 @@ from local rendering and interaction concerns.
 
 | Component | Owns | Receives from the route |
 | --- | --- | --- |
-| `ChatSidebar.svelte` | Workspace navigation rendering. | Channel/agent summaries and selection/reload callbacks. |
+| `ChatSidebar.svelte` | Workspace navigation rendering and the accessible create-agent entry, retained before agent avatars at compact widths. | Channel/agent summaries and selection/reload/create-agent-intent callbacks. |
 | `ChannelHeader.svelte` | Channel title, availability indicator, and panel/setup controls. | Selected-channel summary, availability snapshot, and callbacks. |
 | `ChannelTranscript.svelte` | Rendering canonical transcript events and already-validated live output. | Read-only transcript data and load/recheck callbacks. |
 | `MessageComposer.svelte` | Draft text, mention-menu selection, keyboard navigation, and mention-to-agent-ID resolution. | Invited members, dispatch state, and one typed submit callback. |
 | `MembersPanel.svelte` | Session/job presentation and retry affordance rendering. | Member/session/job data and a retry callback. |
-| `WorkspaceSetupDialog.svelte` | Local setup-form fields and synchronization with the native dialog element. | Availability, safe errors, selectable invitees, and typed create/invite callbacks. |
+| `CreateAgentDialog.svelte` | Local immutable-persona fields, the fixed model selector, offline advisory, and native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
+| `WorkspaceSetupDialog.svelte` | Local channel and invitation fields plus synchronization with the native dialog element. | Availability, safe errors, selectable invitees, and typed channel-create/invite callbacks. |
 | `chat-ui.ts` / `chat-types.ts` | Stable avatar helpers and UI-specific job projection. | Shared by components; neither accesses Tauri. |
 
 # Data-flow rules
@@ -42,12 +43,14 @@ from local rendering and interaction concerns.
 3. Keep `agent-output` transient. It must never be inserted into the durable
    transcript and must retain the route's session and UTF-8 byte-limit checks.
 4. Keep new state in the narrowest owner possible. Draft cursor/menu state and
-   setup-form input state belong to their respective components; selected
+   dialog-form input state belong to their respective components; selected
    channel, sessions, jobs, availability, and request lifecycles belong to the
    route.
 5. Preserve asynchronous guards. A late request for an old channel must never
    replace a newer snapshot or clear a composer now associated with another
-   channel.
+   channel. After a successful agent creation, invalidate older workspace reads
+   before applying the returned agent, then issue a successor reconciliation
+   read so an earlier `list_agent_users` response cannot remove it.
 
 # Common changes
 
@@ -63,6 +66,11 @@ First mirror the command in `tauri-client.ts`. Add the asynchronous action and
 safe error handling in `+page.svelte`, then pass a typed callback into the
 component. Reconcile canonical state after success when the command changes
 the channel, transcript, member list, session, or job data.
+
+An action's availability behavior is part of its command contract. In
+particular, `CreateAgentDialog` shows an advisory but remains enabled when
+Codex is unavailable because `create_agent_user` persists only an immutable
+profile; channel creation and invitations remain unavailable in that state.
 
 ## Change mentioning or dispatch
 

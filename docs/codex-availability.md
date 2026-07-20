@@ -32,10 +32,20 @@ A recheck repeats the same captured-PATH discovery and fixed version check. It
 updates only the in-memory `AppState`; it does not alter SQLite records,
 including queued jobs.
 
-Services that mutate durable state or dispatch Codex must first use the typed
-availability gate. When unavailable, the gate returns the stable `unavailable`
-application error. List and transcript-read operations remain allowed because
-they do not depend on the provider executable.
+Services that create runnable channel state or dispatch Codex must first use
+the typed availability gate. When unavailable, the gate returns the stable
+`unavailable` application error. Channel creation, invitations, message
+posting, and job retry use that gate; list and transcript-read operations remain
+allowed because they do not depend on the provider executable.
+
+`create_agent_user` is the narrow exception. It validates and persists an
+immutable profile without starting Codex or creating a membership, session, or
+job, so it remains allowed while Codex is unavailable. Its model is restricted
+to the release-managed catalogue `gpt-5.6-luna`, `gpt-5.6-terra`, and
+`gpt-5.6-sol`. Availability checks intentionally verify only `codex --version`,
+not that the installed CLI recognizes each catalogue value; an older available
+CLI can therefore persist a profile but may fail later when a turn uses an
+unsupported selected model.
 
 # Related documents
 

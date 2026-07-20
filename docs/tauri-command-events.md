@@ -43,11 +43,15 @@ The V1 agent-user command surface has exactly two operations:
 
 - `create_agent_user` accepts only `display_name`, `model`, and
   `instructions`. It removes surrounding Unicode whitespace, preserves all
-  interior text, validates that each value remains nonblank, then assigns the
-  UUID, UTC creation timestamp, and fixed `codex` provider in Rust. It requires
-  current Codex availability before the repository write. V1 bounds display
-  names to 160 UTF-8 bytes, model identifiers to 256 bytes, and instructions
-  to 32 KiB before either persistence or prompt rendering.
+  interior text, validates that each value remains nonblank, and accepts the
+  model only when it is exactly `gpt-5.6-luna`, `gpt-5.6-terra`, or
+  `gpt-5.6-sol`. Rust then assigns the UUID, UTC creation timestamp, and fixed
+  `codex` provider. This immutable-profile write is intentionally allowed while
+  Codex is unavailable: it does not start Codex or create a channel membership,
+  session, job, or frontend event. V1 bounds display names to 160 UTF-8 bytes,
+  model identifiers to 256 bytes, and instructions to 32 KiB before either
+  persistence or prompt rendering. Unsupported or malformed models return the
+  existing safe `validation` error and do not write a row.
 - `list_agent_users` accepts an empty request and returns persisted agent users
   in creation-time order with UUID tie-breaking. It remains available while
   Codex is unavailable because it is read-only.
@@ -73,6 +77,11 @@ The V1 channel command surface has exactly these operations:
   atomically creates the membership and one idle agent session, rejects unknown
   IDs and duplicate invitations through stable errors, and requires Codex
   availability before writing. It does not start Codex.
+
+The offline `create_agent_user` exception is limited to immutable profile
+persistence. Channel creation, invitation, message posting, and job retry
+retain their Codex-availability gates because they create or operate runnable
+channel state.
 
 The frontend must describe the selected working directory as **Codex's working
 context, not a sandbox or security boundary**. Codex is launched with the
