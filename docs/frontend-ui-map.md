@@ -27,7 +27,7 @@ from local rendering and interaction concerns.
 | --- | --- | --- |
 | `ChatSidebar.svelte` | Workspace and direct-message navigation plus accessible channel and agent creation entries, retained beside their section headings at compact widths. | Channel/direct-message/agent summaries and selection/reload/create-channel/create-agent/direct-message callbacks. |
 | `ChannelHeader.svelte` | Conversation title, availability indicator, channel invitation, and panel controls. | Selected-channel summary, direct-message identity, availability snapshot, and callbacks. |
-| `ChannelTranscript.svelte` | Rendering canonical transcript events and already-validated live output. | Read-only transcript data and load/recheck callbacks. |
+| `ChannelTranscript.svelte` | Rendering canonical chat messages and already-validated live output while omitting runtime lifecycle records. | Read-only transcript data and load/recheck callbacks. |
 | `MessageComposer.svelte` | Draft text, mention-menu selection, keyboard navigation, and mention-to-agent-ID resolution. | Invited members, direct-message forced target, dispatch state, and one typed submit callback. |
 | `MembersPanel.svelte` | Session/job presentation and retry affordance rendering. | Member/session/job data and a retry callback. |
 | `CreateAgentDialog.svelte` | Local immutable-persona fields, the fixed model selector, offline advisory, and native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |

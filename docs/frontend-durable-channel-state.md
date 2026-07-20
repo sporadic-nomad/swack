@@ -35,10 +35,14 @@ loads all of the following independently of Codex availability:
 
 The selected-channel preference identifies the backing channel of either a
 workspace channel or already-durable direct message. SQLite command responses
-remain the source of truth for the sidebar, members, sessions, and transcript. The page sorts the keyset transcript by its
-canonical `seq` before rendering it. Its accessible “Load earlier messages”
-control requests the next `before` page using the oldest received sequence,
-then de-duplicates and merges it by durable event ID before display.
+remain the source of truth for the sidebar, members, sessions, and transcript.
+The page sorts the keyset transcript by its canonical `seq` before retaining it
+for reconciliation. The transcript view renders only canonical user and agent
+`message` events; runtime tool, turn, failure, interruption, and session-rebuild
+records remain available to the route for session and job state, but do not add
+noise to the conversation. Its accessible “Load earlier messages” control
+requests the next `before` page using the oldest received sequence, then
+de-duplicates and merges it by durable event ID before display.
 
 # Event reconciliation
 

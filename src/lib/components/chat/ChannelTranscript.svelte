@@ -40,6 +40,10 @@
   // is the route coordinator's latest canonical channel snapshot plus transient
   // output that has already passed the route's session and byte-limit checks.
 
+  // Runtime lifecycle records remain durable for job reconciliation, but they
+  // are implementation detail rather than conversation content.
+  let visibleTranscript = $derived(transcript.filter((event) => event.type === "message"));
+
   function memberForAgent(agentUserId: string | null): ChannelMemberSummary | undefined {
     return agentUserId ? activeMembers.find(({ agent_user }) => agent_user.id === agentUserId) : undefined;
   }
@@ -48,19 +52,6 @@
     if (event.author_type === "local_user") return "You";
     if (event.author_type === "system") return "Swack";
     return memberForAgent(event.author_agent_user_id)?.agent_user.display_name ?? "Agent";
-  }
-
-  function eventSummary(event: ChannelEvent): string {
-    switch (event.type) {
-      case "tool_started": return `${event.label} started`;
-      case "tool_finished": return `${event.label} ${event.outcome}`;
-      case "turn_started": return "Agent turn started";
-      case "turn_finished": return "Agent turn completed";
-      case "turn_failed": return event.failure.message;
-      case "turn_interrupted": return "Agent turn was interrupted";
-      case "session_rebuilt": return "Saved agent session rebuilt";
-      case "message": return event.text;
-    }
   }
 
   function sessionName(sessionId: string): string {
@@ -89,8 +80,8 @@
   <div class="message-list" aria-busy={isLoadingTranscript}>
     {#if isLoadingTranscript}
       <p class="empty-transcript">Loading saved history…</p>
-    {:else if selectedChannel && transcript.length === 0}
-      <p class="empty-transcript">No saved events in this conversation yet.</p>
+    {:else if selectedChannel && visibleTranscript.length === 0}
+      <p class="empty-transcript">No saved messages in this conversation yet.</p>
     {:else if !selectedChannel}
       <p class="empty-transcript">Select a channel or direct message from the sidebar to browse its saved history.</p>
     {:else}
@@ -102,13 +93,13 @@
           aria-label="Load earlier durable transcript events"
         >{isLoadingEarlierTranscript ? "Loading earlier messages…" : "Load earlier messages"}</button>
       {/if}
-      {#each transcript as event (event.id)}
-        <!-- A durable message or compact agent lifecycle event. -->
-        <article class:system-message={event.type !== "message"} class="message" aria-label={event.type === "message" ? undefined : "System lifecycle event"}>
+      {#each visibleTranscript as event (event.id)}
+        <!-- Lifecycle records stay available to the route, but do not interrupt the conversation. -->
+        <article class="message">
           <span class="avatar message-avatar" style={`--avatar: ${colorFor(event.author_agent_user_id ?? event.author_type)}`}>{initials(displayAuthor(event))}</span>
           <div class="message-content">
             <div class="message-meta"><strong>{displayAuthor(event)}</strong><time>{formatTime(event.created_at)}</time></div>
-            <p>{eventSummary(event)}</p>
+            <p>{event.text}</p>
           </div>
         </article>
       {/each}
