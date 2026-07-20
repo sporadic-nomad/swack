@@ -47,6 +47,9 @@
   let mentionSelectionIndex = $state(0);
   let composerTextarea = $state<HTMLTextAreaElement | undefined>(undefined);
   let composerScrollTop = $state(0);
+  let showEmojiPicker = $state(false);
+
+  const quickEmojis = ["🙂", "👍", "🎯", "💡", "✅", "👀"];
 
   let canSend = $derived(canDispatch && (!isDirectMessage || Boolean(directMessageAgentUserId)));
   let activeMention = $derived(isDirectMessage ? null : findMentionTrigger(draft, draftCursor));
@@ -153,6 +156,33 @@
     composerScrollTop = textarea.scrollTop;
   }
 
+  async function insertDraftText(text: string) {
+    if (!canSend) return;
+
+    const selectionStart = composerTextarea?.selectionStart ?? draftCursor;
+    const selectionEnd = composerTextarea?.selectionEnd ?? draftCursor;
+    const nextCursor = selectionStart + text.length;
+    draft = `${draft.slice(0, selectionStart)}${text}${draft.slice(selectionEnd)}`;
+    draftCursor = nextCursor;
+    mentionSelectionIndex = 0;
+
+    // Keep toolbar actions in the editor so a mention or emoji flows naturally
+    // into the surrounding draft instead of stealing the user's typing focus.
+    await tick();
+    composerTextarea?.focus();
+    composerTextarea?.setSelectionRange(nextCursor, nextCursor);
+  }
+
+  async function startMention() {
+    showEmojiPicker = false;
+    await insertDraftText("@");
+  }
+
+  async function chooseEmoji(emoji: string) {
+    showEmojiPicker = false;
+    await insertDraftText(emoji);
+  }
+
   async function selectMention(member: ChannelMemberSummary) {
     const mention = activeMention;
     if (!mention) return;
@@ -193,6 +223,12 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape" && showEmojiPicker) {
+      event.preventDefault();
+      showEmojiPicker = false;
+      return;
+    }
+
     const selectedMention = mentionSuggestions[Math.min(mentionSelectionIndex, mentionSuggestions.length - 1)];
     if (activeMention && selectedMention) {
       if (event.key === "ArrowDown") {
@@ -220,7 +256,7 @@
 </script>
 
 <div class="composer-wrap">
-  <!-- Editable draft and V1-limited formatting/send controls. -->
+  <!-- Editable draft with Slack-like utility and dispatch controls. -->
   <div class="composer-container">
     <div class="composer" class:disabled={!canSend}>
       <div class="composer-input-layer">
@@ -241,6 +277,7 @@
           oninput={(event) => updateDraftCursor(event.currentTarget)}
           onselect={(event) => updateDraftCursor(event.currentTarget)}
           onscroll={(event) => updateComposerScroll(event.currentTarget)}
+          onfocus={() => showEmojiPicker = false}
           disabled={!canSend}
           placeholder={codexAvailable
             ? isDirectMessage
@@ -251,20 +288,49 @@
         ></textarea>
       </div>
       <div class="composer-toolbar">
-        <div class="format-tools">
-          <button aria-label="Attachments are unavailable in this V1 prototype" title="Attachments are unavailable in this V1 prototype" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg></button>
-          <span class="toolbar-line"></span>
-          <button class="format-bold" aria-label="Rich-text editing is unavailable in this V1 prototype" title="Rich-text editing is unavailable in this V1 prototype" disabled>B</button>
-          <button class="format-italic" aria-label="Rich-text editing is unavailable in this V1 prototype" title="Rich-text editing is unavailable in this V1 prototype" disabled>I</button>
+        <div class="composer-left-tools">
+          <span title="Attachments are unavailable in this V1 prototype">
+            <button class="attachment-button" aria-label="Attachments are unavailable in this V1 prototype" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+            </button>
+          </span>
+          <span class="toolbar-line" aria-hidden="true"></span>
+          <span title="Rich-text editing is unavailable in this V1 prototype">
+            <button class="formatting-button" aria-label="Rich-text editing is unavailable in this V1 prototype" disabled>
+              <span aria-hidden="true">Aa</span>
+            </button>
+          </span>
         </div>
-        <div class="send-tools">
-          <button aria-label="Emoji" disabled>☺</button>
-          <button class="send-button" class:ready={draft.trim().length > 0 && canSend} onclick={() => void sendMessage()} disabled={!canSend || draft.trim().length === 0} aria-label="Send message">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+        <div class="composer-right-tools">
+          {#if !isDirectMessage}
+            <button class="composer-icon-button mention-button" onclick={() => void startMention()} disabled={!canSend} aria-label="Mention an invited agent" title="Mention an invited agent">
+              <span aria-hidden="true">@</span>
+            </button>
+          {/if}
+          <button
+            class="composer-icon-button"
+            onclick={() => showEmojiPicker = !showEmojiPicker}
+            disabled={!canSend}
+            aria-label="Choose an emoji"
+            aria-haspopup="dialog"
+            aria-expanded={showEmojiPicker}
+            title="Choose an emoji"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8.5 14.5c.9 1.25 2.1 1.9 3.5 1.9s2.6-.65 3.5-1.9"/><path d="M9 10h.01M15 10h.01"/></svg>
+          </button>
+          <button class="send-button" class:ready={draft.trim().length > 0 && canSend} onclick={() => void sendMessage()} disabled={!canSend || draft.trim().length === 0} aria-label="Send message" title="Send message">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 14-7-4.6 14-3.1-5.1Z"/><path d="m11.3 13.9 7.7-8.9"/></svg>
           </button>
         </div>
       </div>
     </div>
+    {#if showEmojiPicker}
+      <div class="emoji-picker" role="dialog" aria-label="Choose an emoji">
+        {#each quickEmojis as emoji (emoji)}
+          <button type="button" onclick={() => void chooseEmoji(emoji)} onmousedown={(event) => event.preventDefault()} aria-label={`Add ${emoji} to message`}>{emoji}</button>
+        {/each}
+      </div>
+    {/if}
     {#if canSend && activeMention}
       <!-- Keyboard- and pointer-selectable invited-agent mention suggestions. -->
       <div class="mention-menu" id="agent-mention-menu" role="listbox" aria-label="Mention an invited agent">
@@ -285,14 +351,4 @@
       </div>
     {/if}
   </div>
-  <!-- Dispatch shortcut guidance changes with Codex availability. -->
-  <p class="compose-hint">
-    {#if codexAvailable && isDirectMessage}
-      Messages in this direct conversation are sent to {activeChannelName} · <kbd>Enter</kbd> sends · <kbd>Shift + Enter</kbd> adds a new line
-    {:else if codexAvailable}
-      Type <kbd>@</kbd> to choose an invited agent · <kbd>Enter</kbd> sends · <kbd>Shift + Enter</kbd> adds a new line
-    {:else}
-      Read-only while Codex is unavailable. Recheck Codex to enable dispatch.
-    {/if}
-  </p>
 </div>

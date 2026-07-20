@@ -194,33 +194,39 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .load-earlier:disabled { cursor: default; opacity: .7; }
 
 /* MessageComposer.svelte */
-.composer-wrap { padding: 9px 37px 14px; }
+.composer-wrap { padding: 8px 42px 18px; }
 .composer-container { position: relative; }
-.composer { overflow: hidden; border: 1px solid #dcd8e0; border-radius: 8px; box-shadow: 0 1px 2px rgba(25,15,32,.03); transition: border-color .15s, box-shadow .15s; }
+.composer { overflow: hidden; border: 1px solid #b9b7ba; border-radius: 8px; background: #fff; box-shadow: 0 1px 1px rgba(29,28,29,.04); transition: border-color .12s, box-shadow .12s; }
 .composer.disabled { background: #f8f7f9; }
-.composer:focus-within { border-color: #7d608d; box-shadow: 0 0 0 2px rgba(111,72,135,.1); }
-.composer-input-layer { position: relative; height: 56px; overflow: hidden; }
-.composer-text-layer { position: absolute; z-index: 0; inset: 0; overflow: hidden; padding: 14px 15px 6px; color: #37333c; font-size: 13px; line-height: 20px; overflow-wrap: break-word; pointer-events: none; white-space: pre-wrap; }
-.mention-token { border-radius: 3px; color: #275f9c; background: #dceeff; }
-.composer-input { position: relative; z-index: 1; line-height: 20px; }
-.composer-input.mention-overlay { color: transparent; caret-color: #37333c; background: transparent; }
+.composer:focus-within { border-color: #1d1c1d; box-shadow: 0 0 0 1px #1d1c1d; }
+.composer.disabled:focus-within { border-color: #b9b7ba; box-shadow: none; }
+.composer-input-layer { position: relative; height: 76px; overflow: hidden; }
+.composer-text-layer { position: absolute; z-index: 0; inset: 0; overflow: hidden; padding: 13px 15px 7px; color: #1d1c1d; font-family: "Slack-Lato", Lato, "Helvetica Neue", Arial, sans-serif; font-size: 15px; line-height: 22px; overflow-wrap: break-word; pointer-events: none; white-space: pre-wrap; }
+.mention-token { border-radius: 3px; color: #1264a3; background: #d3e6f6; }
+.composer-input { position: relative; z-index: 1; display: block; width: 100%; height: 76px; resize: none; border: 0; outline: none; padding: 13px 15px 7px; color: #1d1c1d; background: #fff; font-family: "Slack-Lato", Lato, "Helvetica Neue", Arial, sans-serif; font-size: 15px; line-height: 22px; }
+.composer-input.mention-overlay { color: transparent; caret-color: #1d1c1d; background: transparent; }
 .composer-input.mention-overlay::selection { color: transparent; background: rgba(124, 159, 203, .32); }
-textarea { display: block; width: 100%; height: 56px; resize: none; border: 0; outline: none; padding: 14px 15px 6px; color: #37333c; background: #fff; font-size: 13px; }
-textarea:disabled { cursor: not-allowed; color: #96919a; background: #f8f7f9; }
-textarea::placeholder { color: #95919a; }
-.composer-toolbar { display: flex; align-items: center; justify-content: space-between; height: 38px; padding: 0 6px 4px 8px; }
-.format-tools, .send-tools { display: flex; align-items: center; gap: 1px; }
-.composer-toolbar button { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 4px; color: #74717a; background: transparent; }
-.composer-toolbar button:hover { background: #f1eff3; color: #46424d; }
-.composer-toolbar svg { width: 16px; height: 16px; }
-.toolbar-line { width: 1px; height: 17px; margin: 0 4px; background: #e2dfe5; }
-.format-bold { font-family: Georgia, serif; font-size: 16px; font-weight: 800; }.format-italic { font-family: Georgia, serif; font-size: 16px; font-style: italic; font-weight: 700; }
-.send-tools { gap: 3px; }.send-tools > button:nth-child(2) { font-size: 20px; line-height: 1; }
-.send-button { margin-left: 3px; color: #b4b0b8 !important; background: #f1eff3 !important; }.send-button.ready { color: white !important; background: #4a895c !important; }.send-button.ready:hover { background: #39764c !important; }
-.composer-toolbar button:disabled { cursor: default; opacity: .55; }
-.send-button svg { fill: currentColor; stroke: white; stroke-width: 1.4; }
-.compose-hint { margin: 7px 0 0 2px; color: #a09ba5; font-size: 10px; } kbd { padding: 1px 3px; border: 1px solid #dfdbe2; border-radius: 3px; background: #faf9fb; font-family: inherit; font-size: 9px; }
-.mention-menu { position: absolute; z-index: 3; bottom: calc(100% + 7px); left: 0; display: grid; width: min(340px, 100%); overflow: hidden; border: 1px solid #dcd6e0; border-radius: 7px; box-shadow: 0 7px 20px rgba(47,34,56,.15); background: #fff; }
+.composer-input:disabled { cursor: not-allowed; color: #96919a; background: #f8f7f9; }
+.composer-input::placeholder { color: #616061; opacity: 1; }
+.composer:focus-within .composer-input::placeholder { color: #868686; }
+.composer-toolbar { display: flex; align-items: center; justify-content: space-between; min-height: 42px; padding: 3px 6px 6px 8px; }
+.composer-left-tools, .composer-right-tools { display: flex; align-items: center; gap: 4px; }
+.composer-toolbar button { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 4px; color: #616061; background: transparent; }
+.composer-toolbar button:hover:not(:disabled) { color: #1d1c1d; background: #f2f2f2; }
+.composer-toolbar button:focus-visible, .emoji-picker button:focus-visible { outline: 2px solid #1264a3; outline-offset: 1px; }
+.composer-toolbar button:disabled { cursor: default; opacity: .42; }
+.composer-toolbar svg { width: 18px; height: 18px; stroke-width: 1.8; }
+.attachment-button { width: 24px !important; height: 24px !important; border: 1px solid currentColor !important; border-radius: 4px !important; }
+.attachment-button svg { width: 16px; height: 16px; }
+.toolbar-line { width: 1px; height: 20px; margin: 0 2px; background: #ddd; }
+.formatting-button { width: 31px !important; font-family: "Slack-Lato", Lato, "Helvetica Neue", Arial, sans-serif; font-size: 14px; font-weight: 700; letter-spacing: 0; }
+.mention-button { font-family: "Slack-Lato", Lato, "Helvetica Neue", Arial, sans-serif; font-size: 18px; font-weight: 700; line-height: 1; }
+.send-button { width: 32px !important; height: 30px !important; margin-left: 2px; color: #a3a3a3 !important; background: #e8e8e8 !important; }
+.send-button.ready { color: #fff !important; background: #007a5a !important; }.send-button.ready:hover { background: #006c50 !important; }
+.send-button svg { width: 18px; height: 18px; stroke-width: 1.8; }.send-button.ready svg { fill: rgba(255,255,255,.08); }
+.emoji-picker { position: absolute; z-index: 4; right: 42px; bottom: 49px; display: grid; grid-template-columns: repeat(3, 34px); gap: 2px; border: 1px solid #d1d0d1; border-radius: 6px; padding: 5px; box-shadow: 0 4px 12px rgba(29,28,29,.18); background: #fff; }
+.emoji-picker button { display: grid; place-items: center; width: 34px; height: 32px; border-radius: 4px; padding: 0; background: transparent; font-size: 17px; }.emoji-picker button:hover { background: #f2f2f2; }
+.mention-menu { position: absolute; z-index: 3; bottom: calc(100% + 8px); left: 0; display: grid; width: min(340px, 100%); overflow: hidden; border: 1px solid #d1d0d1; border-radius: 6px; box-shadow: 0 4px 12px rgba(29,28,29,.18); background: #fff; }
 .mention-option { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px; padding: 6px 8px; color: #4a434e; background: #fff; text-align: left; }
 .mention-option:hover, .mention-option.active { background: #f4edf7; }
 .mention-avatar { width: 28px; height: 28px; border-radius: 7px; font-size: 10px; }

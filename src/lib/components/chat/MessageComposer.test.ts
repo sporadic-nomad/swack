@@ -56,4 +56,25 @@ describe("MessageComposer", () => {
 
     expect(onSend).toHaveBeenCalledWith("Please review this, @Manual agent two thanks.", ["agent-two"]);
   });
+
+  it("inserts a mention from the composer toolbar", async () => {
+    render(MessageComposer, { props: props() });
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message general" });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Mention an invited agent" }));
+
+    expect(textarea.value).toBe("@");
+    expect(screen.getByRole("button", { name: /Manual agent two/i })).toBeTruthy();
+  });
+
+  it("adds an emoji from the composer picker", async () => {
+    render(MessageComposer, { props: props() });
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message general" });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Choose an emoji" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Add 👍 to message" }));
+
+    expect(textarea.value).toBe("👍");
+    expect(screen.queryByRole("dialog", { name: "Choose an emoji" })).toBeNull();
+  });
 });
