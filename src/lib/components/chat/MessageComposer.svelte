@@ -259,6 +259,14 @@
   <!-- Editable draft with Slack-like utility and dispatch controls. -->
   <div class="composer-container">
     <div class="composer" class:disabled={!canSend}>
+      <!-- Rich-text storage is not part of the V1 message contract. Keep the
+           limited toolbar visible so the future formatting surface has a home. -->
+      <div class="composer-format-toolbar" aria-label="Unavailable rich-text formatting actions">
+        <span title="Rich-text editing is unavailable in this V1 prototype"><button class="format-action format-bold" aria-label="Bold is unavailable" disabled>B</button></span>
+        <span title="Rich-text editing is unavailable in this V1 prototype"><button class="format-action format-italic" aria-label="Italic is unavailable" disabled>I</button></span>
+        <span title="Rich-text editing is unavailable in this V1 prototype"><button class="format-action format-underline" aria-label="Underline is unavailable" disabled>U</button></span>
+        <span title="Rich-text editing is unavailable in this V1 prototype"><button class="format-action format-strikethrough" aria-label="Strikethrough is unavailable" disabled>S</button></span>
+      </div>
       <div class="composer-input-layer">
         {#if hasResolvedMentions}
           <!-- The textarea remains the accessible editor; this layer only paints resolved tokens. -->
@@ -294,19 +302,11 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
             </button>
           </span>
-          <span class="toolbar-line" aria-hidden="true"></span>
           <span title="Rich-text editing is unavailable in this V1 prototype">
             <button class="formatting-button" aria-label="Rich-text editing is unavailable in this V1 prototype" disabled>
               <span aria-hidden="true">Aa</span>
             </button>
           </span>
-        </div>
-        <div class="composer-right-tools">
-          {#if !isDirectMessage}
-            <button class="composer-icon-button mention-button" onclick={() => void startMention()} disabled={!canSend} aria-label="Mention an invited agent" title="Mention an invited agent">
-              <span aria-hidden="true">@</span>
-            </button>
-          {/if}
           <button
             class="composer-icon-button"
             onclick={() => showEmojiPicker = !showEmojiPicker}
@@ -318,9 +318,20 @@
           >
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8.5 14.5c.9 1.25 2.1 1.9 3.5 1.9s2.6-.65 3.5-1.9"/><path d="M9 10h.01M15 10h.01"/></svg>
           </button>
+          {#if !isDirectMessage}
+            <button class="composer-icon-button mention-button" onclick={() => void startMention()} disabled={!canSend} aria-label="Mention an invited agent" title="Mention an invited agent">
+              <span aria-hidden="true">@</span>
+            </button>
+          {/if}
+        </div>
+        <div class="composer-right-tools">
           <button class="send-button" class:ready={draft.trim().length > 0 && canSend} onclick={() => void sendMessage()} disabled={!canSend || draft.trim().length === 0} aria-label="Send message" title="Send message">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 14-7-4.6 14-3.1-5.1Z"/><path d="m11.3 13.9 7.7-8.9"/></svg>
           </button>
+          <span class="send-divider" aria-hidden="true"></span>
+          <span title="Additional send options are unavailable in this V1 prototype">
+            <button class="send-options-button" aria-label="Additional send options are unavailable in this V1 prototype" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button>
+          </span>
         </div>
       </div>
     </div>
