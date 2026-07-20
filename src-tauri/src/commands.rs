@@ -74,9 +74,11 @@ pub async fn list_agent_users(
 #[tauri::command]
 pub async fn delete_agent_user(
     request: DeleteAgentUserRequest,
+    app: AppHandle,
     database: State<'_, SqlitePool>,
+    runtime_manager: State<'_, RuntimeManager>,
 ) -> CommandResult<DeleteAgentUserResponse> {
-    AgentUserService::new(database.inner())
+    AgentUserService::with_post_commit_dependencies(database.inner(), &app, runtime_manager.inner())
         .delete_agent_user(request)
         .await
 }
