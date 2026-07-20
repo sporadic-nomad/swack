@@ -19,7 +19,7 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
 | ID | Task | Status | Depends on |
 | --- | --- | --- | --- |
 | [T00](./tasks/00-resolve-agent-output-addressing.md) | Resolve agent-output addressing | complete | — |
-| [T01](./tasks/01-create-v2-baseline-migration.md) | Create the V2 baseline migration | not started | — |
+| [T01](./tasks/01-create-v2-baseline-migration.md) | Create the V2 baseline migration | complete | — |
 | [T02](./tasks/02-switch-database-startup-to-v2.md) | Switch database startup to V2 | not started | T01 |
 | [T03](./tasks/03-update-v2-database-test-support.md) | Update database test support | not started | T01, T02 |
 | [T04](./tasks/04-add-public-agent-role-summary.md) | Add public agent role summaries | not started | T01 |
