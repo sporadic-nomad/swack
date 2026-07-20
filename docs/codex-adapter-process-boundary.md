@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: Codex adapter process boundary
-description: Codex turns use AppState's verified executable, fixed V1 argument arrays, and stdin-only prompt delivery.
+description: Codex turns use AppState's verified executable, fixed V1 argument arrays, app-data diagnostics, and stdin-only prompt delivery.
 tags: [backend, codex, process-safety, runtime]
 timestamp: 2026-07-19T00:00:00Z
 ---
@@ -32,7 +32,7 @@ sequence is:
 
 ```text
 --sandbox danger-full-access --ask-for-approval never exec \
-  --json --model <model> --cd <canonical-directory> -
+  --json --model <model> --skip-git-repo-check --cd <canonical-directory> -
 ```
 
 For a persisted provider session with a selected working context, the exact
@@ -40,17 +40,21 @@ sequence is:
 
 ```text
 --sandbox danger-full-access --ask-for-approval never exec resume \
-  --json --model <model> --cd <canonical-directory> <provider-session-id> -
+  --json --model <model> --skip-git-repo-check --cd <canonical-directory> \
+  <provider-session-id> -
 ```
 
 For a direct message without a selected context, the adapter omits the `--cd`
 pair and sets the child process cwd to Swack's canonical app-data
 `general-codex` directory. This neutral directory prevents the process from
 inheriting the desktop launch directory; it is not a sandbox or security
-boundary. The trailing `-` selects stdin. The prompt is written to that stdin
-pipe and the pipe is explicitly closed after the write. Prompt text, transcript
-messages, and profile instructions never appear in the executable arguments.
-V1 does not use either `--dangerously-bypass-approvals-and-sandbox` flag.
+boundary. `--skip-git-repo-check` is part of every V1 turn because Swack has
+already validated or selected the working context and direct-message general
+chat can intentionally run outside a Git repository. The trailing `-` selects
+stdin. The prompt is written to that stdin pipe and the pipe is explicitly
+closed after the write. Prompt text, transcript messages, and profile
+instructions never appear in the executable arguments. V1 does not use either
+`--dangerously-bypass-approvals-and-sandbox` flag.
 
 When a saved-session resume returns the narrow `SessionUnavailable` category,
 the runtime clears that provider-only ID and runs the same durable job through
@@ -95,14 +99,14 @@ Malformed JSON, a malformed known event, or either limit becomes the finite
 `OutputInvalid` or `OutputLimitExceeded` adapter error; raw lines are discarded
 immediately after parsing.
 
-The installed `codex-cli 0.144.5` protocol supplies `thread.started`,
-`item.*`, `turn.completed`, `turn.failed`, and `error` records. The adapter
-keeps only the bounded session ID and final agent message. It emits text solely
-as transient `TextDelta` records, maps supported tool item types to static
-compact labels, and emits finite completion/failure categories. It never reads
-command text, aggregated tool output, MCP arguments/results, or other
-provider-only fields into normalized events. Unknown well-formed event types
-are debug-logged and ignored so a compatible newer CLI event cannot fail an
+The supported Codex JSONL protocol supplies `thread.started`, `item.*`,
+`turn.completed`, `turn.failed`, and `error` records. The adapter keeps only
+the bounded session ID and final agent message. It emits text solely as
+transient `TextDelta` records, maps supported tool item types to static compact
+labels, and emits finite completion/failure categories. It never reads command
+text, aggregated tool output, MCP arguments/results, or other provider-only
+fields into normalized events. Unknown well-formed event types are
+debug-logged and ignored so a compatible newer CLI event cannot fail an
 otherwise healthy turn.
 
 Stderr is consumed in fixed-size chunks. It produces only a fixed diagnostic
@@ -114,6 +118,12 @@ recognizes a nearby missing saved session, thread, or conversation pattern
 returns `SessionUnavailable`, allowing the runtime to rebuild the provider
 session on the next task. The same provider text from a new `exec` invocation
 remains `ProcessFailed`.
+
+Swack writes app logs to `logs/swack.log` under Tauri's app-data directory.
+Adapter diagnostics in that file include stable IDs, finite error categories,
+process-exit state, and redacted stderr presence summaries; they do not
+include prompts, transcript text, raw stdout, raw stderr, command output, or
+user-selected paths.
 
 # Citations
 

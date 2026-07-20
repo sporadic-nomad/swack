@@ -25,6 +25,8 @@ decisions that should remain discoverable across implementation work.
   discovery, rechecks, and read-only behavior when the CLI is unavailable.
 * [Typed Tauri commands and live-event delivery](./tauri-command-events.md) -
   Stable command results plus post-commit durable and transient event rules.
+* [Local diagnostics](./local-diagnostics.md) - Redacted app-data log file
+  location and diagnostic content boundaries.
 * [Prepared-turn context and prompt boundaries](./prepared-turn-context.md) -
   Provider-neutral context assembly and fixed prompt authority boundaries.
 * [Codex adapter process boundary](./codex-adapter-process-boundary.md) -

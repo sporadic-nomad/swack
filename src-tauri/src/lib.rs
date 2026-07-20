@@ -10,21 +10,116 @@ pub mod repositories;
 pub mod runtime;
 pub mod turn_context;
 
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
 use tauri::Manager;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::{fmt, EnvFilter};
 
-fn initialize_logging() {
+const LOG_DIRECTORY_NAME: &str = "logs";
+const LOG_FILE_NAME: &str = "swack.log";
+const DEFAULT_LOG_FILTER: &str = "swack_lib=debug,tauri=warn,sqlx=warn";
+
+#[derive(Clone)]
+struct SharedLogWriter {
+    file: Arc<Mutex<File>>,
+}
+
+struct SharedLogFile {
+    file: Arc<Mutex<File>>,
+}
+
+impl<'a> MakeWriter<'a> for SharedLogWriter {
+    type Writer = SharedLogFile;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        SharedLogFile {
+            file: self.file.clone(),
+        }
+    }
+}
+
+impl Write for SharedLogFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.file
+            .lock()
+            .expect("Swack log file lock must not be poisoned")
+            .write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file
+            .lock()
+            .expect("Swack log file lock must not be poisoned")
+            .flush()
+    }
+}
+
+fn default_log_filter() -> EnvFilter {
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER))
+}
+
+fn open_log_file(app_data_directory: &Path) -> io::Result<(SharedLogWriter, PathBuf)> {
+    let log_directory = app_data_directory.join(LOG_DIRECTORY_NAME);
+    fs::create_dir_all(&log_directory)?;
+    let log_file_path = log_directory.join(LOG_FILE_NAME);
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_file_path)?;
+
+    Ok((
+        SharedLogWriter {
+            file: Arc::new(Mutex::new(file)),
+        },
+        log_file_path,
+    ))
+}
+
+fn initialize_file_logging(app_data_directory: &Path) -> Result<PathBuf, io::Error> {
+    let (writer, log_file_path) = open_log_file(app_data_directory)?;
     let _ = fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(default_log_filter())
+        .with_ansi(false)
+        .with_writer(writer)
         .try_init();
+    Ok(log_file_path)
+}
+
+fn initialize_stderr_logging() {
+    let _ = fmt().with_env_filter(default_log_filter()).try_init();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    initialize_logging();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            let app_data_directory = app
+                .path()
+                .app_data_dir()
+                .expect("failed to resolve Swack's app-data directory for logging");
+            match initialize_file_logging(&app_data_directory) {
+                Ok(log_file_path) => {
+                    tracing::info!(
+                        log_file = %log_file_path.display(),
+                        "Swack file logging initialized"
+                    );
+                }
+                Err(error) => {
+                    initialize_stderr_logging();
+                    tracing::warn!(
+                        error = %error,
+                        "Swack file logging failed; using stderr logging"
+                    );
+                }
+            }
+
             let initialized_database =
                 tauri::async_runtime::block_on(database::open_app_database(app.handle()))
                     .expect("failed to initialize Swack's local database");

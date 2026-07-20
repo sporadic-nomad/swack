@@ -33,6 +33,7 @@ const CODEX_EXEC_ARGUMENT: &str = "exec";
 const CODEX_RESUME_ARGUMENT: &str = "resume";
 const CODEX_JSON_ARGUMENT: &str = "--json";
 const CODEX_MODEL_ARGUMENT: &str = "--model";
+const CODEX_SKIP_GIT_REPO_CHECK_ARGUMENT: &str = "--skip-git-repo-check";
 const CODEX_DIRECTORY_ARGUMENT: &str = "--cd";
 const STDIN_PROMPT_ARGUMENT: &str = "-";
 const MAX_MODEL_LENGTH: usize = 256;
@@ -515,11 +516,26 @@ impl CodexAdapter {
         session: &AgentSession,
         turn: &PreparedTurn,
     ) -> Result<Child, AgentError> {
+        tracing::debug!(
+            agent_session_id = %session.id,
+            channel_id = %turn.channel.id,
+            is_resume = session.provider_session_id.is_some(),
+            has_working_directory = turn.channel.working_directory.is_some(),
+            model = %turn.agent.model,
+            "Spawning Codex turn"
+        );
         let command_spec = self.command_spec(session, turn).await?;
         let mut command = command_spec.into_command();
         self.configure_child_process(&mut command, turn);
 
-        command.spawn().map_err(|_| AgentError::ProcessStartFailed)
+        command.spawn().map_err(|error| {
+            tracing::debug!(
+                agent_session_id = %session.id,
+                error = %error,
+                "Codex process spawn failed"
+            );
+            AgentError::ProcessStartFailed
+        })
     }
 
     /// Applies fixed process configuration after command arguments are built.
@@ -593,6 +609,11 @@ impl CodingAgentAdapter for CodexAdapter {
             let normalized_output = match await_reader_task(stdout_task).await {
                 Ok(normalized_output) => normalized_output,
                 Err(error) => {
+                    tracing::debug!(
+                        agent_session_id = %session.id,
+                        error = ?error,
+                        "Codex stdout normalization failed"
+                    );
                     let stderr_diagnostic = abort_child_and_join_stderr(&child, stderr_task).await;
                     stderr_diagnostic.log_failure_summary();
                     return Err(stderr_diagnostic.prefer_session_unavailable(error));
@@ -613,6 +634,11 @@ impl CodingAgentAdapter for CodexAdapter {
                     return Err(AgentError::ProcessFailed);
                 }
             };
+            tracing::debug!(
+                agent_session_id = %session.id,
+                process_succeeded,
+                "Codex process exited"
+            );
             finalize_turn_after_process_exit(
                 normalized_output,
                 stderr_diagnostic,
@@ -750,10 +776,6 @@ where
         normalize_stdout_line(&line, &mut output, &sink, is_resumed_session)?;
     }
 
-    if !output.completed {
-        return Err(AgentError::OutputInvalid);
-    }
-
     Ok(output)
 }
 
@@ -794,6 +816,9 @@ fn finalize_turn_after_process_exit(
     if !process_succeeded {
         stderr_diagnostic.log_failure_summary();
         return Err(stderr_diagnostic.failure_error());
+    }
+    if !output.completed {
+        tracing::debug!("Codex stdout ended without a turn.completed event.");
     }
 
     let turn_result = output.into_turn_result()?;
@@ -1597,6 +1622,7 @@ fn turn_arguments(model: String, working_directory: Option<PathBuf>) -> Vec<OsSt
         OsString::from(CODEX_JSON_ARGUMENT),
         OsString::from(CODEX_MODEL_ARGUMENT),
         OsString::from(model),
+        OsString::from(CODEX_SKIP_GIT_REPO_CHECK_ARGUMENT),
     ];
     if let Some(working_directory) = working_directory {
         arguments.push(OsString::from(CODEX_DIRECTORY_ARGUMENT));
@@ -1709,6 +1735,7 @@ mod tests {
                 "--json",
                 "--model",
                 "gpt-5-codex",
+                "--skip-git-repo-check",
                 "--cd",
                 working_directory.as_str(),
                 "-",
@@ -1744,6 +1771,7 @@ mod tests {
                 "--json",
                 "--model",
                 "gpt-5-codex",
+                "--skip-git-repo-check",
                 "--cd",
                 working_directory.as_str(),
                 "0197e716-6578-74a0-b1d1-17f5f961ed3a",
@@ -1778,6 +1806,7 @@ mod tests {
                 "--json",
                 "--model",
                 "gpt-5-codex",
+                "--skip-git-repo-check",
                 "-",
             ]
         );
@@ -2001,6 +2030,28 @@ mod tests {
 
         assert_eq!(result, Err(AgentError::OutputInvalid));
         assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_stdout_with_failed_exit_is_a_process_failure() {
+        let (sink, mut receiver) = AgentEventSink::channel();
+        let output = consume_jsonl_output_fixture(b"", sink.clone(), false)
+            .await
+            .expect("empty stdout is finalized after process status is known");
+
+        let result = finalize_turn_after_process_exit(
+            output,
+            StderrDiagnostic {
+                saw_output: true,
+                session_unavailable: false,
+            },
+            false,
+            &sink,
+        );
+
+        assert_eq!(result, Err(AgentError::ProcessFailed));
+        drop(sink);
+        assert!(receiver.recv().await.is_none());
     }
 
     #[tokio::test]

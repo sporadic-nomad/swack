@@ -77,6 +77,12 @@ session `failed`. Later jobs remain durable `queued` rows but cannot be claimed
 until an explicit retry requeues the failed or interrupted oldest job. This
 preserves per-session FIFO order.
 
+If Codex exits unsuccessfully before stdout contains a `turn.completed` record,
+the adapter records the finite `process_failed` category after checking the
+process exit state. A successful process whose stdout is malformed, excessive,
+or missing the required terminal completion remains `output_invalid` or
+`output_limit_exceeded` as appropriate.
+
 The finite `input_limit_exceeded` category records a pre-process refusal when
 the newly delivered message backlog cannot fit Swack's bounded prompt-context
 budget, or when a legacy durable value fails pre-render validation (including a

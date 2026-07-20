@@ -32,7 +32,9 @@ leave it unset for a general conversation; Swack does not silently borrow the
 currently selected channel's directory. When unset, Codex runs without a
 `--cd` argument but starts in Swack's neutral app-data `general-codex`
 directory rather than the desktop launch directory. That directory is not a
-sandbox or security boundary.
+sandbox or security boundary. Swack also passes Codex's
+`--skip-git-repo-check` flag for every turn, so this neutral direct-message
+directory and user-selected non-repository contexts can run.
 
 `create_direct_message` is availability-gated, creates the backing channel,
 membership, idle session, and mapping in one transaction, and returns the
