@@ -227,7 +227,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .mention-button { font-family: "Slack-Lato", Lato, "Helvetica Neue", Arial, sans-serif; font-size: 18px; font-weight: 700; line-height: 1; }
 .send-button { width: 32px !important; height: 30px !important; margin-left: 2px; color: #a3a3a3 !important; background: transparent !important; }
 .send-button.ready { color: #fff !important; background: #007a5a !important; }.send-button.ready:hover { background: #006c50 !important; }
-.send-button svg { width: 22px; height: 22px; stroke-width: 1.8; }.send-button.ready svg { fill: rgba(255,255,255,.08); }
+.send-button svg { width: 22px; height: 22px; transform: translate(-1px, 1px); stroke-width: 1.8; }.send-button.ready svg { fill: rgba(255,255,255,.08); }
 .emoji-picker { position: absolute; z-index: 4; right: 74px; bottom: 43px; display: grid; grid-template-columns: repeat(3, 34px); gap: 2px; border: 1px solid #d1d0d1; border-radius: 6px; padding: 5px; box-shadow: 0 4px 12px rgba(29,28,29,.18); background: #fff; }
 .emoji-picker button { display: grid; place-items: center; width: 34px; height: 32px; border-radius: 4px; padding: 0; background: transparent; font-size: 17px; }.emoji-picker button:hover { background: #f2f2f2; }
 .mention-menu { position: absolute; z-index: 3; bottom: calc(100% + 8px); left: 0; display: grid; width: min(340px, 100%); overflow: hidden; border: 1px solid #d1d0d1; border-radius: 6px; box-shadow: 0 4px 12px rgba(29,28,29,.18); background: #fff; }
