@@ -87,12 +87,14 @@
 
   <!-- Canonical saved events, followed by non-persisted live agent output. -->
   <div class="message-list" aria-busy={isLoadingTranscript}>
-    {#if isLoadingTranscript}
-      <p class="empty-transcript">Loading saved history…</p>
-    {:else if selectedChannel && transcript.length === 0}
-      <p class="empty-transcript">No saved events in this conversation yet.</p>
-    {:else if !selectedChannel}
+    {#if !selectedChannel}
       <p class="empty-transcript">Select a channel or direct message from the sidebar to browse its saved history.</p>
+    {:else if transcript.length === 0 && isLoadingTranscript}
+      <!-- Only an initial empty read replaces the empty-state copy. Refreshes
+        keep keyed message nodes mounted so their scroll position is stable. -->
+      <p class="empty-transcript">Loading saved history…</p>
+    {:else if transcript.length === 0}
+      <p class="empty-transcript">No saved events in this conversation yet.</p>
     {:else}
       {#if hasOlderTranscriptEvents}
         <button
