@@ -25,7 +25,7 @@ from local rendering and interaction concerns.
 
 | Component | Owns | Receives from the route |
 | --- | --- | --- |
-| `ChatSidebar.svelte` | Workspace and direct-message navigation, accessible channel and agent creation entries, the agent context menu, a keyboard-operable desktop resize control, and compact-width navigation layout. | Channel/direct-message/agent summaries, the local sidebar width, and selection/reload/create-channel/create-agent/direct-message/delete-agent/resize callbacks. |
+| `ChatSidebar.svelte` | Workspace and direct-message navigation, accessible channel and agent creation entries, workspace-channel and agent context menus, a keyboard-operable desktop resize control, and compact-width navigation layout. | Channel/direct-message/agent summaries, the local sidebar width, and selection/reload/create-channel/create-agent/direct-message/delete-agent/delete-channel/resize callbacks. |
 | `ChannelHeader.svelte` | Conversation title, availability indicator, channel invitation, and panel controls. | Selected-channel summary, direct-message identity, availability snapshot, and callbacks. |
 | `ChannelTranscript.svelte` | Rendering canonical chat messages, already-validated live output, and transient agent-working indicators while omitting runtime lifecycle records; it scrolls to the bottom after a successful local post. | Read-only transcript and activity data plus load/recheck callbacks and a one-shot local-post scroll request. |
 | `MessageComposer.svelte` | Draft text, mention-menu selection, keyboard navigation, resolved-mention highlighting, and mention-to-agent-ID resolution. | Invited members, direct-message forced target, dispatch state, and one typed submit callback. |
@@ -81,10 +81,12 @@ profile; channel creation, direct-message creation, and invitations remain
 unavailable in that state.
 
 Workspace-channel deletion is an exception to availability-gated writes: it
-removes only local durable data, so it remains available offline. Bind its
-confirmation dialog to the selected workspace channel's ID, invalidate old
-detail reads after success, clear the local selected-channel state, and reload
-canonical workspace navigation. Never offer this action for a direct message.
+removes only local durable data, so it remains available offline. The sidebar
+channel context menu must bind its confirmation dialog to the channel name that
+opened it, including an unselected channel; the header control binds to the
+currently selected channel. Invalidate old detail reads after success, clear
+local selected-channel state when applicable, and reload canonical workspace
+navigation. Never offer this action for a direct message.
 
 ## Change mentioning or dispatch
 

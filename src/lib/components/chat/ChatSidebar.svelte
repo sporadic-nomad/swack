@@ -19,6 +19,7 @@
     onOpenCreateAgent: () => void;
     onOpenDirectMessage: (agentUserId: string) => void;
     onOpenDeleteAgent: (agentUserId: string) => void;
+    onOpenDeleteChannel: (channelId: string) => void;
   };
 
   let {
@@ -37,7 +38,8 @@
     onOpenCreateChannel,
     onOpenCreateAgent,
     onOpenDirectMessage,
-    onOpenDeleteAgent
+    onOpenDeleteAgent,
+    onOpenDeleteChannel
   }: Props = $props();
 
   // Navigation only: durable selection and reload behavior stay in the route.
@@ -47,18 +49,34 @@
   let agentContextMenuElement = $state<HTMLElement | undefined>(undefined);
   let agentContextMenuItem = $state<HTMLButtonElement | undefined>(undefined);
   let agentContextMenuTrigger = $state<HTMLButtonElement | undefined>(undefined);
+  let channelContextMenu = $state<{ channelId: string; x: number; y: number } | null>(null);
+  let channelContextMenuElement = $state<HTMLElement | undefined>(undefined);
+  let channelContextMenuItem = $state<HTMLButtonElement | undefined>(undefined);
+  let channelContextMenuTrigger = $state<HTMLButtonElement | undefined>(undefined);
 
   $effect(() => {
     if (agentContextMenu) agentContextMenuItem?.focus();
   });
 
+  $effect(() => {
+    if (channelContextMenu) channelContextMenuItem?.focus();
+  });
+
   function openAgentContextMenu(event: MouseEvent, agentUserId: string) {
     event.preventDefault();
+    closeChannelContextMenu();
     agentContextMenuTrigger = event.currentTarget as HTMLButtonElement;
     agentContextMenu = { agentUserId, x: event.clientX, y: event.clientY };
   }
 
-  function preventAgentTextSelection(event: MouseEvent) {
+  function openChannelContextMenu(event: MouseEvent, channelId: string) {
+    event.preventDefault();
+    closeAgentContextMenu();
+    channelContextMenuTrigger = event.currentTarget as HTMLButtonElement;
+    channelContextMenu = { channelId, x: event.clientX, y: event.clientY };
+  }
+
+  function preventSecondaryClickSelection(event: MouseEvent) {
     if (event.button === 2) event.preventDefault();
   }
 
@@ -71,14 +89,35 @@
     agentContextMenu = { agentUserId, x: bounds.right, y: bounds.bottom };
   }
 
+  function openChannelContextMenuFromKeyboard(event: KeyboardEvent, channelId: string) {
+    if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+    event.preventDefault();
+    const target = event.currentTarget as HTMLElement;
+    const bounds = target.getBoundingClientRect();
+    closeAgentContextMenu();
+    channelContextMenuTrigger = target as HTMLButtonElement;
+    channelContextMenu = { channelId, x: bounds.right, y: bounds.bottom };
+  }
+
   function closeAgentContextMenu(returnFocus = false) {
     agentContextMenu = null;
     if (returnFocus) agentContextMenuTrigger?.focus();
   }
 
+  function closeChannelContextMenu(returnFocus = false) {
+    channelContextMenu = null;
+    if (returnFocus) channelContextMenuTrigger?.focus();
+  }
+
   function dismissAgentContextMenuFromPointer(event: PointerEvent) {
+    if (event.button === 2) event.preventDefault();
     if (!agentContextMenu || agentContextMenuElement?.contains(event.target as Node)) return;
     closeAgentContextMenu();
+  }
+
+  function dismissChannelContextMenuFromPointer(event: PointerEvent) {
+    if (!channelContextMenu || channelContextMenuElement?.contains(event.target as Node)) return;
+    closeChannelContextMenu();
   }
 
   function dismissAgentContextMenuFromFocus(event: FocusEvent) {
@@ -86,10 +125,31 @@
     closeAgentContextMenu();
   }
 
+  function dismissChannelContextMenuFromFocus(event: FocusEvent) {
+    if (!channelContextMenu || channelContextMenuElement?.contains(event.relatedTarget as Node | null)) return;
+    closeChannelContextMenu();
+  }
+
   function dismissAgentContextMenuFromKeyboard(event: KeyboardEvent) {
     if (event.key !== "Escape" || !agentContextMenu) return;
     event.preventDefault();
     closeAgentContextMenu(true);
+  }
+
+  function dismissChannelContextMenuFromKeyboard(event: KeyboardEvent) {
+    if (event.key !== "Escape" || !channelContextMenu) return;
+    event.preventDefault();
+    closeChannelContextMenu(true);
+  }
+
+  function dismissContextMenusFromPointer(event: PointerEvent) {
+    dismissAgentContextMenuFromPointer(event);
+    dismissChannelContextMenuFromPointer(event);
+  }
+
+  function dismissContextMenusFromKeyboard(event: KeyboardEvent) {
+    dismissAgentContextMenuFromKeyboard(event);
+    if (!event.defaultPrevented) dismissChannelContextMenuFromKeyboard(event);
   }
 
   function clampSidebarWidth(width: number): number {
@@ -145,8 +205,9 @@
 </script>
 
 <svelte:window
-  onpointerdown={dismissAgentContextMenuFromPointer}
-  onkeydown={dismissAgentContextMenuFromKeyboard}
+  onmousedown={preventSecondaryClickSelection}
+  onpointerdown={dismissContextMenusFromPointer}
+  onkeydown={dismissContextMenusFromKeyboard}
 />
 
 <aside class="sidebar" aria-label="Workspace navigation" bind:this={sidebarElement}>
@@ -198,7 +259,15 @@
             <button
               class:active={selectedChannelId === channel.channel.id}
               class="channel"
-              onclick={() => onSelectChannel(channel.channel.id)}
+              type="button"
+              onclick={() => {
+                closeChannelContextMenu();
+                onSelectChannel(channel.channel.id);
+              }}
+              oncontextmenu={(event) => openChannelContextMenu(event, channel.channel.id)}
+              onkeydown={(event) => openChannelContextMenuFromKeyboard(event, channel.channel.id)}
+              aria-label={`Open channel ${channel.channel.name}`}
+              aria-haspopup="menu"
             >
               <span class="hash">#</span>{channel.channel.name}
               {#if channel.members.length > 0}<span class="unread">{channel.members.length}</span>{/if}
@@ -206,6 +275,26 @@
           {/each}
         {/if}
       </div>
+      {#if channelContextMenu}
+        <div
+          class="agent-context-menu"
+          role="menu"
+          aria-label="Channel actions"
+          style={`left: ${channelContextMenu.x}px; top: ${channelContextMenu.y}px`}
+          bind:this={channelContextMenuElement}
+          onfocusout={dismissChannelContextMenuFromFocus}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            bind:this={channelContextMenuItem}
+            onclick={() => {
+              onOpenDeleteChannel(channelContextMenu!.channelId);
+              closeChannelContextMenu();
+            }}
+          >Delete channel</button>
+        </div>
+      {/if}
     </section>
 
     <!-- Every agent has at most one durable direct message; selecting an agent
@@ -240,7 +329,6 @@
             closeAgentContextMenu();
             onOpenDirectMessage(agentUser.id);
           }}
-          onmousedown={preventAgentTextSelection}
           oncontextmenu={(event) => openAgentContextMenu(event, agentUser.id)}
           onkeydown={(event) => openAgentContextMenuFromKeyboard(event, agentUser.id)}
           aria-label={`Message ${agentUser.display_name}`}

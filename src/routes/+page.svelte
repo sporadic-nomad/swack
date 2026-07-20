@@ -730,11 +730,16 @@
     clearCreateChannelError();
   }
 
-  function openDeleteChannelDialog() {
-    if (!selectedChannel || isDirectMessage) return;
-    deleteDialogChannelId = selectedChannel.channel.id;
+  function openDeleteChannelDialog(channelId: string) {
+    if (!channels.some(({ channel }) => channel.id === channelId)) return;
+    deleteDialogChannelId = channelId;
     deleteChannelError = null;
     showDeleteChannelDialog = true;
+  }
+
+  function openSelectedChannelDeleteDialog() {
+    if (!selectedChannel || isDirectMessage) return;
+    openDeleteChannelDialog(selectedChannel.channel.id);
   }
 
   function closeDeleteChannelDialog() {
@@ -878,6 +883,7 @@
     onOpenCreateAgent={() => showCreateAgentDialog = true}
     onOpenDirectMessage={openDirectMessage}
     onOpenDeleteAgent={openDeleteAgentDialog}
+    onOpenDeleteChannel={openDeleteChannelDialog}
   />
 
   <!-- Main channel surface: header, durable transcript, and local composer. -->
@@ -891,7 +897,7 @@
       {availability}
       {isRechecking}
       onOpenInvite={openInviteAgentDialog}
-      onOpenDelete={openDeleteChannelDialog}
+      onOpenDelete={openSelectedChannelDeleteDialog}
       onRecheckAvailability={() => void recheckAvailability()}
       onToggleMembers={() => showMembers = !showMembers}
     />

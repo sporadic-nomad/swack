@@ -12,11 +12,14 @@ Swack supports permanent deletion of **workspace channels**. Direct messages
 are deliberately excluded: their private one-agent mapping has a separate
 durable lifecycle and the UI does not offer a delete control for them.
 
-The channel header exposes an accessible **Delete channel** control only for a
-workspace channel. It opens a focused native confirmation dialog bound to that
-channel's identity; switching selection cannot retarget a dialog already open.
-The dialog clearly states that deletion cannot be undone and does not close by
-Escape or another dismissal action while the request is in flight.
+Each workspace channel name in the sidebar exposes an accessible context menu
+through right-click, the Context Menu key, or Shift+F10. Its **Delete channel**
+action opens a focused native confirmation dialog bound to that channel's
+identity, so it can safely target an unselected channel and switching selection
+cannot retarget a dialog already open. The channel-header control provides the
+same confirmation for the currently selected workspace channel. The dialog
+clearly states that deletion cannot be undone and does not close by Escape or
+another dismissal action while the request is in flight.
 
 # Durable behavior
 
