@@ -1,6 +1,6 @@
 # T26 — Publish runtime terminal outcomes
 
-**Status:** not started  
+**Status:** complete
 **Depends on:** T15, T21, T25
 
 ## Goal
@@ -20,3 +20,12 @@ Reconcile successful runtime completions and wake only true downstream work.
 
 - The UI receives canonical reconciliation for each terminal state.
 - Runtime publication order is commit, publish, then wake.
+
+## Completion note
+
+2026-07-21 — Runtime terminal paths now publish only records returned by the
+committed repository transaction. Visible output emits its message, terminal
+lifecycle event, and session/job reconciliations before waking exactly the
+newly queued recipient sessions. Stale, exact no-reply, and cap-suppressed
+successes emit only their terminal reconciliation and never fan out or wake
+downstream work. Focused runtime coverage passes.
