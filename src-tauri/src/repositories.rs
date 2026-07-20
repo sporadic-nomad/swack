@@ -4673,6 +4673,239 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_visible_completions_stop_at_the_channel_ceiling_and_fan_out_only_the_commit(
+    ) {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, _first_agent, first_session) = create_invited_session(&pool).await;
+        let second_agent = agent_user("Second agent", 2);
+        insert_agent_user(&pool, &second_agent)
+            .await
+            .expect("second agent insertion should succeed");
+        let second_session =
+            invite_agent_to_channel(&pool, &invitation(channel.id, second_agent.id, 3))
+                .await
+                .expect("second invitation should succeed")
+                .session;
+        let prompt_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "Coordinate the final review.", 4),
+        )
+        .await
+        .expect("prompt message should persist");
+
+        let first_job = insert_queued_job(&pool, first_session.id, prompt_message.seq, 5).await;
+        let second_job = insert_queued_job(&pool, second_session.id, prompt_message.seq, 5).await;
+        let first_running = mark_claimed_agent_job_running(
+            &pool,
+            claim_oldest_queued_agent_job(&pool, first_session.id, timestamp(6))
+                .await
+                .expect("first job claim should succeed")
+                .expect("first queued job should exist"),
+            timestamp(7),
+        )
+        .await
+        .expect("first job should begin running")
+        .expect("first claimed job should transition to running");
+        let second_running = mark_claimed_agent_job_running(
+            &pool,
+            claim_oldest_queued_agent_job(&pool, second_session.id, timestamp(6))
+                .await
+                .expect("second job claim should succeed")
+                .expect("second queued job should exist"),
+            timestamp(7),
+        )
+        .await
+        .expect("second job should begin running")
+        .expect("second claimed job should transition to running");
+
+        for running in [&first_running, &second_running] {
+            accept_running_agent_turn_input(
+                &pool,
+                running,
+                0,
+                Some(prompt_message.seq),
+                running.job.delivery_through_seq,
+                timestamp(7),
+            )
+            .await
+            .expect("accepted context should advance the running delivery")
+            .expect("the prepared delivery contains the prompt message");
+        }
+
+        sqlx::query("UPDATE channels SET consecutive_agent_message_count = 9 WHERE id = ?")
+            .bind(channel.id.to_string())
+            .execute(&pool)
+            .await
+            .expect("the test should begin one message below the ceiling");
+
+        let (first_result, second_result) = tokio::join!(
+            complete_running_agent_turn(
+                &pool,
+                &first_running,
+                "First final response".to_owned(),
+                None,
+                timestamp(8),
+            ),
+            complete_running_agent_turn(
+                &pool,
+                &second_running,
+                "Second final response".to_owned(),
+                None,
+                timestamp(8),
+            ),
+        );
+        let results = [first_result, second_result];
+        let committed = results
+            .iter()
+            .filter_map(|result| result.as_ref().ok())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            committed.len(),
+            1,
+            "the conditional update admits exactly one tenth agent message"
+        );
+        assert_eq!(
+            results
+                .iter()
+                .find_map(|result| result.as_ref().err())
+                .expect("one concurrent completion must lose the ceiling race"),
+            &AppError::conflict(),
+            "the competing completion must lose the conditional ceiling update"
+        );
+
+        let committed = committed[0];
+        assert!(matches!(
+            &committed.message.payload,
+            ChannelEventPayload::Message(MessageEventPayload { addressed_agent_user_ids, .. })
+                if addressed_agent_user_ids.is_empty()
+        ));
+        assert_eq!(
+            committed.downstream_deliveries.len(),
+            1,
+            "only the persisted message creates recipient delivery work"
+        );
+        assert_ne!(
+            committed.downstream_deliveries[0].session.id, committed.session.id,
+            "the authoring session never receives its own visible output"
+        );
+
+        assert_eq!(
+            get_channel_delivery_state(&pool, channel.id)
+                .await
+                .expect("channel delivery state should remain readable"),
+            (0, 10),
+            "the durable count never exceeds the ten-message ceiling"
+        );
+        let events = list_channel_event_page(
+            &pool,
+            channel.id,
+            &EventPageRequest {
+                cursor: None,
+                direction: EventPageDirection::After,
+                limit: Some(20),
+            },
+        )
+        .await
+        .expect("channel events should remain readable");
+        assert_eq!(
+            events
+                .events
+                .iter()
+                .filter(|event| event.author_type == EventAuthorType::AgentUser)
+                .count(),
+            1,
+            "the losing completion writes neither visible text nor a second final event"
+        );
+        assert!(
+            get_agent_job(&pool, first_job.id)
+                .await
+                .expect("first job should remain readable")
+                .status
+                == AgentJobStatus::Completed
+                || get_agent_job(&pool, second_job.id)
+                    .await
+                    .expect("second job should remain readable")
+                    .status
+                    == AgentJobStatus::Completed,
+            "the admitted output completes its running delivery"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_terminal_outcomes_leave_the_agent_message_ceiling_unchanged() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, _agent, session) = create_invited_session(&pool).await;
+        let prompt_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "No visible reply is needed.", 3),
+        )
+        .await
+        .expect("prompt message should persist");
+        let queued_job = insert_queued_job(&pool, session.id, prompt_message.seq, 4).await;
+        let running = mark_claimed_agent_job_running(
+            &pool,
+            claim_oldest_queued_agent_job(&pool, session.id, timestamp(5))
+                .await
+                .expect("job claim should succeed")
+                .expect("queued job should exist"),
+            timestamp(6),
+        )
+        .await
+        .expect("job should begin running")
+        .expect("claimed job should transition to running");
+        accept_running_agent_turn_input(
+            &pool,
+            &running,
+            0,
+            Some(prompt_message.seq),
+            running.job.delivery_through_seq,
+            timestamp(7),
+        )
+        .await
+        .expect("accepted prompt should advance the delivery")
+        .expect("the prepared delivery contains the prompt message");
+        sqlx::query("UPDATE channels SET consecutive_agent_message_count = 4 WHERE id = ?")
+            .bind(channel.id.to_string())
+            .execute(&pool)
+            .await
+            .expect("the test should set a nonzero agent message count");
+
+        let completed = complete_running_agent_turn_silently(&pool, &running, None, timestamp(8))
+            .await
+            .expect("a silent terminal outcome should complete");
+        assert_eq!(completed.job.id, queued_job.id);
+        assert_eq!(completed.job.status, AgentJobStatus::Completed);
+        assert_eq!(completed.session.status, AgentSessionStatus::Idle);
+        assert_eq!(
+            get_channel_delivery_state(&pool, channel.id)
+                .await
+                .expect("channel delivery state should remain readable"),
+            (0, 4),
+            "a system-only terminal outcome does not consume an agent-message slot"
+        );
+        let events = list_channel_event_page(
+            &pool,
+            channel.id,
+            &EventPageRequest {
+                cursor: None,
+                direction: EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .expect("channel events should remain readable");
+        assert_eq!(
+            events
+                .events
+                .iter()
+                .map(ChannelEvent::event_type)
+                .collect::<Vec<_>>(),
+            vec![ChannelEventType::Message, ChannelEventType::TurnFinished],
+            "silent completion produces only its compact system lifecycle event"
+        );
+    }
+
+    #[tokio::test]
     async fn rebuilding_a_running_session_clears_only_provider_context_and_audits_it() {
         let (_temporary_directory, pool) = open_repository_test_database().await;
         let (channel, _agent, session) = create_invited_session(&pool).await;
