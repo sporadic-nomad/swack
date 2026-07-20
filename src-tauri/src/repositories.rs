@@ -95,6 +95,25 @@ pub struct CreatedMemberJoinedActivity {
     pub jobs: Vec<AgentJob>,
 }
 
+/// One invitation and all of its initial durable delivery effects.
+///
+/// Membership, the joined event, bootstrap delivery, and roster refreshes are
+/// committed together so observers can never see a member without the work
+/// that initializes its agent session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedJoinedAgentInvitation {
+    pub member: ChannelMember,
+    pub session: AgentSession,
+    pub activity: CreatedMemberJoinedActivity,
+}
+
+/// Committed membership activity and downstream deliveries from deactivation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeactivatedAgentUser {
+    pub events: Vec<ChannelEvent>,
+    pub deliveries: Vec<QueuedAgentDelivery>,
+}
+
 /// Values allocated by the service for a channel-backed direct message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewDirectMessage {
@@ -110,6 +129,18 @@ pub enum DirectMessageCreation {
     Created {
         channel: Channel,
         invitation: CreatedAgentInvitation,
+    },
+    Existing {
+        channel_id: ChannelId,
+    },
+}
+
+/// A direct-message creation result that also carries its joined delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectMessageDeliveryCreation {
+    Created {
+        channel: Channel,
+        invitation: CreatedJoinedAgentInvitation,
     },
     Existing {
         channel_id: ChannelId,
@@ -412,7 +443,10 @@ pub async fn get_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId) -> Ap
 /// A deleted profile stays referenced by immutable messages and sessions, but it
 /// cannot be selected for new conversations or turn dispatch. The immediate
 /// transaction serializes this state change with posts, retries, and workers.
-pub async fn deactivate_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId) -> AppResult<()> {
+pub async fn deactivate_agent_user(
+    pool: &SqlitePool,
+    agent_user_id: AgentUserId,
+) -> AppResult<DeactivatedAgentUser> {
     let mut transaction = pool
         .begin_with("BEGIN IMMEDIATE")
         .await
@@ -446,6 +480,8 @@ pub async fn deactivate_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId
     .await
     .map_err(AppError::from)?;
     let occurred_at = Timestamp::now()?;
+    let mut events = Vec::with_capacity(memberships.len());
+    let mut deliveries = Vec::new();
     for membership in memberships {
         let channel_id = decode_channel_id(&membership, "channel_id")?;
         let session_id = decode_agent_session_id(&membership, "session_id")?;
@@ -471,7 +507,7 @@ pub async fn deactivate_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId
         .execute(&mut *transaction)
         .await
         .map_err(AppError::from)?;
-        let _ = append_activity_and_coalesce_deliveries(
+        let member_deliveries = append_activity_and_coalesce_deliveries(
             &mut transaction,
             &event,
             DeliveryReason::MembershipChanged,
@@ -480,6 +516,8 @@ pub async fn deactivate_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId
             None,
         )
         .await?;
+        events.push(event);
+        deliveries.extend(member_deliveries);
     }
 
     let updated =
@@ -493,7 +531,7 @@ pub async fn deactivate_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId
     }
 
     transaction.commit().await.map_err(AppError::from)?;
-    Ok(())
+    Ok(DeactivatedAgentUser { events, deliveries })
 }
 
 /// Verifies that a profile is still available for a mutable agent workflow.
@@ -871,6 +909,37 @@ pub async fn invite_agent_to_channel(
     Ok(created)
 }
 
+/// Creates an invitation together with its durable joined delivery in one
+/// immediate transaction.
+pub async fn invite_agent_to_channel_with_joined_delivery(
+    pool: &SqlitePool,
+    invitation: &NewAgentInvitation,
+    occurred_at: Timestamp,
+) -> AppResult<CreatedJoinedAgentInvitation> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+    let created = invite_agent_to_channel_in_transaction(&mut transaction, invitation).await?;
+    let activity = append_member_joined_activity_in_transaction(
+        &mut transaction,
+        created.member.channel_id,
+        created.member.agent_user_id,
+        created.session.id,
+        occurred_at,
+    )
+    .await?;
+    let session =
+        get_agent_session_by_id_in_transaction(&mut transaction, created.session.id).await?;
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(CreatedJoinedAgentInvitation {
+        member: created.member,
+        session,
+        activity,
+    })
+}
+
 async fn invite_agent_to_channel_in_transaction(
     transaction: &mut Transaction<'_, Sqlite>,
     invitation: &NewAgentInvitation,
@@ -989,6 +1058,68 @@ pub async fn create_direct_message(
     Ok(DirectMessageCreation::Created {
         channel,
         invitation,
+    })
+}
+
+/// Creates a direct message and its joined delivery as one durable unit.
+pub async fn create_direct_message_with_joined_delivery(
+    pool: &SqlitePool,
+    direct_message: &NewDirectMessage,
+    occurred_at: Timestamp,
+) -> AppResult<DirectMessageDeliveryCreation> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+    ensure_active_agent_user_in_transaction(&mut transaction, direct_message.agent_user_id).await?;
+
+    if let Some(row) = sqlx::query("SELECT channel_id FROM direct_messages WHERE agent_user_id = ?")
+        .bind(direct_message.agent_user_id.to_string())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(AppError::from)?
+    {
+        let channel_id = decode_channel_id(&row, "channel_id")?;
+        transaction.commit().await.map_err(AppError::from)?;
+        return Ok(DirectMessageDeliveryCreation::Existing { channel_id });
+    }
+
+    let channel = insert_channel_in_transaction(&mut transaction, &direct_message.channel).await?;
+    let created = invite_agent_to_channel_in_transaction(
+        &mut transaction,
+        &NewAgentInvitation {
+            channel_id: channel.id,
+            agent_user_id: direct_message.agent_user_id,
+            agent_session_id: direct_message.agent_session_id,
+            joined_at: direct_message.joined_at.clone(),
+        },
+    )
+    .await?;
+    sqlx::query("INSERT INTO direct_messages (channel_id, agent_user_id) VALUES (?, ?)")
+        .bind(channel.id.to_string())
+        .bind(direct_message.agent_user_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+    let activity = append_member_joined_activity_in_transaction(
+        &mut transaction,
+        channel.id,
+        direct_message.agent_user_id,
+        created.session.id,
+        occurred_at,
+    )
+    .await?;
+    let session =
+        get_agent_session_by_id_in_transaction(&mut transaction, created.session.id).await?;
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(DirectMessageDeliveryCreation::Created {
+        channel,
+        invitation: CreatedJoinedAgentInvitation {
+            member: created.member,
+            session,
+            activity,
+        },
     })
 }
 
@@ -1296,8 +1427,29 @@ pub async fn append_member_joined_activity(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(AppError::from)?;
-    ensure_active_joining_session_in_transaction(
+    let activity = append_member_joined_activity_in_transaction(
         &mut transaction,
+        channel_id,
+        agent_user_id,
+        joining_session_id,
+        occurred_at,
+    )
+    .await?;
+    transaction.commit().await.map_err(AppError::from)?;
+    Ok(activity)
+}
+
+/// Appends joined activity and its coalesced deliveries in a caller-owned
+/// membership transaction.
+async fn append_member_joined_activity_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    channel_id: ChannelId,
+    agent_user_id: AgentUserId,
+    joining_session_id: AgentSessionId,
+    occurred_at: Timestamp,
+) -> AppResult<CreatedMemberJoinedActivity> {
+    ensure_active_joining_session_in_transaction(
+        transaction,
         channel_id,
         agent_user_id,
         joining_session_id,
@@ -1308,9 +1460,9 @@ pub async fn append_member_joined_activity(
     // bootstrap history while leaving the join event and all later activity
     // eligible to be delivered as new work.
     let history_through_seq =
-        latest_message_sequence_in_transaction(&mut transaction, channel_id).await?;
+        latest_message_sequence_in_transaction(transaction, channel_id).await?;
     let event = append_channel_event(
-        &mut transaction,
+        transaction,
         &NewChannelEvent {
             id: ChannelEventId::new(),
             channel_id,
@@ -1328,11 +1480,11 @@ pub async fn append_member_joined_activity(
     )
     .bind(occurred_at.as_datetime())
     .bind(channel_id.to_string())
-    .execute(&mut *transaction)
+    .execute(&mut **transaction)
     .await
     .map_err(AppError::from)?;
     let mut deliveries = append_activity_and_coalesce_deliveries(
-        &mut transaction,
+        transaction,
         &event,
         DeliveryReason::MembershipChanged,
         &occurred_at,
@@ -1343,7 +1495,7 @@ pub async fn append_member_joined_activity(
     let eligible_at =
         Timestamp::try_from(*occurred_at.as_datetime() + chrono::Duration::seconds(1))?;
     let joining_job = insert_queued_agent_job(
-        &mut transaction,
+        transaction,
         &NewQueuedAgentJob {
             id: AgentJobId::new(),
             agent_session_id: joining_session_id,
@@ -1358,15 +1510,13 @@ pub async fn append_member_joined_activity(
     sqlx::query("UPDATE agent_sessions SET status = 'queued', updated_at = ? WHERE id = ? AND status = 'idle'")
         .bind(occurred_at.as_datetime())
         .bind(joining_session_id.to_string())
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await
         .map_err(AppError::from)?;
     deliveries.push(QueuedAgentDelivery {
         job: joining_job,
-        session: get_agent_session_by_id_in_transaction(&mut transaction, joining_session_id)
-            .await?,
+        session: get_agent_session_by_id_in_transaction(transaction, joining_session_id).await?,
     });
-    transaction.commit().await.map_err(AppError::from)?;
     Ok(CreatedMemberJoinedActivity {
         event,
         jobs: deliveries
@@ -1736,26 +1886,6 @@ pub async fn get_oldest_queued_agent_job(
     row.as_ref().map(decode_agent_job).transpose()
 }
 
-async fn get_oldest_queued_agent_job_in_transaction(
-    transaction: &mut Transaction<'_, Sqlite>,
-    agent_session_id: AgentSessionId,
-) -> AppResult<Option<AgentJob>> {
-    let row = sqlx::query(
-        "SELECT id, agent_session_id, delivery_through_seq, delivery_reasons, bootstrap_history_through_seq, eligible_at, status, attempt_count, failure_json, \
-                started_at, finished_at, created_at \
-         FROM agent_jobs \
-         WHERE agent_session_id = ? AND status = 'queued' \
-         ORDER BY created_at ASC, id ASC \
-         LIMIT 1",
-    )
-    .bind(agent_session_id.to_string())
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(AppError::from)?;
-
-    row.as_ref().map(decode_agent_job).transpose()
-}
-
 /// Lists queued jobs for one session in durable FIFO order.
 pub async fn list_queued_agent_jobs(
     pool: &SqlitePool,
@@ -1782,8 +1912,13 @@ pub async fn earliest_queued_delivery_deadline(
     agent_session_id: AgentSessionId,
 ) -> AppResult<Option<Timestamp>> {
     let row = sqlx::query(
-        "SELECT eligible_at FROM agent_jobs WHERE agent_session_id = ? AND status = 'queued' \
-         ORDER BY eligible_at ASC, created_at ASC, id ASC LIMIT 1",
+        "SELECT agent_jobs.eligible_at \
+         FROM agent_jobs \
+         INNER JOIN agent_sessions ON agent_sessions.id = agent_jobs.agent_session_id \
+         WHERE agent_jobs.agent_session_id = ? \
+           AND agent_jobs.status = 'queued' \
+           AND agent_sessions.status IN ('idle', 'queued') \
+         ORDER BY agent_jobs.eligible_at ASC, agent_jobs.created_at ASC, agent_jobs.id ASC LIMIT 1",
     )
     .bind(agent_session_id.to_string())
     .fetch_optional(pool)
@@ -2620,35 +2755,72 @@ pub async fn list_prepared_delivery_activity_events(
     channel_id: ChannelId,
     after_sequence: u64,
     through_sequence: u64,
+    maximum_message_bytes: usize,
+    maximum_total_message_bytes: usize,
     maximum_events: usize,
 ) -> AppResult<Vec<ChannelEvent>> {
-    let row_limit = i64::try_from(
-        maximum_events
-            .checked_add(1)
-            .ok_or_else(AppError::prepared_turn_context_limit)?,
-    )
-    .map_err(|_| AppError::prepared_turn_context_limit())?;
+    let (
+        maximum_message_bytes,
+        maximum_total_message_bytes,
+        maximum_events,
+        row_limit,
+        oversized_text_bytes,
+    ) = prepared_delivery_message_limits(
+        maximum_message_bytes,
+        maximum_total_message_bytes,
+        maximum_events,
+    )?;
     let rows = sqlx::query(
-        "SELECT id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at \
-         FROM channel_events \
-         WHERE channel_id = ? AND seq > ? AND seq <= ? \
-           AND json_extract(body_json, '$.type') IN ('message', 'member_joined', 'member_left') \
-         ORDER BY seq ASC LIMIT ?",
+        "WITH candidate_activity AS ( \
+             SELECT id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at, \
+                    CASE \
+                      WHEN json_extract(body_json, '$.type') = 'message' \
+                           AND json_type(body_json, '$.text') = 'text' \
+                      THEN MIN(length(CAST(json_extract(body_json, '$.text') AS BLOB)), ?) \
+                      WHEN json_extract(body_json, '$.type') = 'message' THEN ? \
+                      ELSE 0 \
+                    END AS message_text_bytes \
+             FROM channel_events \
+             WHERE channel_id = ? AND seq > ? AND seq <= ? \
+               AND json_extract(body_json, '$.type') IN ('message', 'member_joined', 'member_left') \
+             ORDER BY seq ASC LIMIT ? \
+         ), measured_activity AS ( \
+             SELECT id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at, \
+                    message_text_bytes, \
+                    row_number() OVER (ORDER BY seq ASC) AS row_position, \
+                    sum(message_text_bytes) OVER (ORDER BY seq ASC ROWS UNBOUNDED PRECEDING) \
+                      AS cumulative_message_text_bytes \
+             FROM candidate_activity \
+         ) \
+         SELECT id, channel_id, seq, author_type, author_agent_user_id, created_at, \
+                message_text_bytes, row_position, cumulative_message_text_bytes, \
+                CASE \
+                  WHEN row_position <= ? \
+                      AND message_text_bytes <= ? \
+                      AND cumulative_message_text_bytes <= ? \
+                  THEN body_json \
+                  ELSE NULL \
+                END AS body_json \
+         FROM measured_activity ORDER BY seq ASC",
     )
+    .bind(oversized_text_bytes)
+    .bind(oversized_text_bytes)
     .bind(channel_id.to_string())
     .bind(u64_to_i64(after_sequence)?)
     .bind(u64_to_i64(through_sequence)?)
     .bind(row_limit)
+    .bind(maximum_events)
+    .bind(maximum_message_bytes)
+    .bind(maximum_total_message_bytes)
     .fetch_all(pool)
     .await
     .map_err(AppError::from)?;
-    if rows.len() > maximum_events {
-        return Err(AppError::prepared_turn_context_limit());
-    }
-    rows.iter()
-        .map(decode_channel_event)
-        .collect::<AppResult<Vec<_>>>()
-        .map_err(|_| AppError::prepared_turn_context_limit())
+    decode_bounded_prepared_delivery_events(
+        &rows,
+        maximum_message_bytes,
+        maximum_total_message_bytes,
+        maximum_events,
+    )
 }
 
 /// Reads only bounded historical messages preceding a joined-session boundary.
@@ -2656,34 +2828,132 @@ pub async fn list_prepared_delivery_history_messages(
     pool: &SqlitePool,
     channel_id: ChannelId,
     through_sequence: u64,
+    maximum_message_bytes: usize,
+    maximum_total_message_bytes: usize,
     maximum_messages: usize,
 ) -> AppResult<Vec<ChannelEvent>> {
-    let row_limit = i64::try_from(
-        maximum_messages
-            .checked_add(1)
-            .ok_or_else(AppError::prepared_turn_context_limit)?,
-    )
-    .map_err(|_| AppError::prepared_turn_context_limit())?;
+    let (
+        maximum_message_bytes,
+        maximum_total_message_bytes,
+        maximum_messages,
+        row_limit,
+        oversized_text_bytes,
+    ) = prepared_delivery_message_limits(
+        maximum_message_bytes,
+        maximum_total_message_bytes,
+        maximum_messages,
+    )?;
     let rows = sqlx::query(
-        "SELECT id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at \
-         FROM channel_events \
-         WHERE channel_id = ? AND seq <= ? \
-           AND json_extract(body_json, '$.type') = 'message' \
-         ORDER BY seq ASC LIMIT ?",
+        "WITH candidate_messages AS ( \
+             SELECT id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at, \
+                    CASE \
+                      WHEN json_type(body_json, '$.text') = 'text' \
+                      THEN MIN(length(CAST(json_extract(body_json, '$.text') AS BLOB)), ?) \
+                      ELSE ? \
+                    END AS message_text_bytes \
+             FROM channel_events \
+             WHERE channel_id = ? AND seq <= ? \
+               AND json_extract(body_json, '$.type') = 'message' \
+             ORDER BY seq ASC LIMIT ? \
+         ), measured_messages AS ( \
+             SELECT id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at, \
+                    message_text_bytes, \
+                    row_number() OVER (ORDER BY seq ASC) AS row_position, \
+                    sum(message_text_bytes) OVER (ORDER BY seq ASC ROWS UNBOUNDED PRECEDING) \
+                      AS cumulative_message_text_bytes \
+             FROM candidate_messages \
+         ) \
+         SELECT id, channel_id, seq, author_type, author_agent_user_id, created_at, \
+                message_text_bytes, row_position, cumulative_message_text_bytes, \
+                CASE \
+                  WHEN row_position <= ? \
+                      AND message_text_bytes <= ? \
+                      AND cumulative_message_text_bytes <= ? \
+                  THEN body_json \
+                  ELSE NULL \
+                END AS body_json \
+         FROM measured_messages ORDER BY seq ASC",
     )
+    .bind(oversized_text_bytes)
+    .bind(oversized_text_bytes)
     .bind(channel_id.to_string())
     .bind(u64_to_i64(through_sequence)?)
     .bind(row_limit)
+    .bind(maximum_messages)
+    .bind(maximum_message_bytes)
+    .bind(maximum_total_message_bytes)
     .fetch_all(pool)
     .await
     .map_err(AppError::from)?;
-    if rows.len() > maximum_messages {
-        return Err(AppError::prepared_turn_context_limit());
-    }
+    decode_bounded_prepared_delivery_events(
+        &rows,
+        maximum_message_bytes,
+        maximum_total_message_bytes,
+        maximum_messages,
+    )
+}
+
+/// Converts common prepared-delivery input limits to checked SQLite bindings.
+fn prepared_delivery_message_limits(
+    maximum_message_bytes: usize,
+    maximum_total_message_bytes: usize,
+    maximum_events: usize,
+) -> AppResult<(i64, i64, i64, i64, i64)> {
+    let maximum_message_bytes = i64::try_from(maximum_message_bytes)
+        .map_err(|_| AppError::prepared_turn_context_limit())?;
+    let maximum_total_message_bytes = i64::try_from(maximum_total_message_bytes)
+        .map_err(|_| AppError::prepared_turn_context_limit())?;
+    let maximum_events =
+        i64::try_from(maximum_events).map_err(|_| AppError::prepared_turn_context_limit())?;
+    let row_limit = maximum_events
+        .checked_add(1)
+        .ok_or_else(AppError::prepared_turn_context_limit)?;
+    let oversized_text_bytes = maximum_total_message_bytes
+        .checked_add(1)
+        .ok_or_else(AppError::prepared_turn_context_limit)?;
+
+    Ok((
+        maximum_message_bytes,
+        maximum_total_message_bytes,
+        maximum_events,
+        row_limit,
+        oversized_text_bytes,
+    ))
+}
+
+/// Rejects an overflow or oversized prepared-delivery row before decoding JSON.
+///
+/// The query intentionally returns `NULL` instead of the raw JSON payload for
+/// invalid rows, so arbitrary message text cannot be retained in Rust before a
+/// context-limit refusal is returned.
+fn decode_bounded_prepared_delivery_events(
+    rows: &[SqliteRow],
+    maximum_message_bytes: i64,
+    maximum_total_message_bytes: i64,
+    maximum_events: i64,
+) -> AppResult<Vec<ChannelEvent>> {
     rows.iter()
-        .map(decode_channel_event)
-        .collect::<AppResult<Vec<_>>>()
-        .map_err(|_| AppError::prepared_turn_context_limit())
+        .map(|row| {
+            let row_position = decode_sequence(decode_i64(row, "row_position")?)?;
+            let message_text_bytes = decode_i64(row, "message_text_bytes")?;
+            let cumulative_message_text_bytes = decode_i64(row, "cumulative_message_text_bytes")?;
+            if row_position > maximum_events as u64
+                || message_text_bytes < 0
+                || message_text_bytes > maximum_message_bytes
+                || cumulative_message_text_bytes < 0
+                || cumulative_message_text_bytes > maximum_total_message_bytes
+            {
+                return Err(AppError::prepared_turn_context_limit());
+            }
+
+            let body_json = row
+                .try_get::<Option<String>, _>("body_json")
+                .map_err(AppError::from)?
+                .ok_or_else(AppError::prepared_turn_context_limit)?;
+            let event = decode_channel_event_with_payload_json(row, body_json)?;
+            Ok(event)
+        })
+        .collect()
 }
 
 /// Reads public delivery metadata that is intentionally absent from sidebar DTOs.
@@ -3054,6 +3324,14 @@ fn decode_member_summary(row: &SqliteRow) -> AppResult<Option<ChannelMemberSumma
 
 fn decode_channel_event(row: &SqliteRow) -> AppResult<ChannelEvent> {
     let payload_json = decode_string(row, "body_json")?;
+    decode_channel_event_with_payload_json(row, payload_json)
+}
+
+/// Decodes an event after a prepared-delivery query conditionally exposes JSON.
+fn decode_channel_event_with_payload_json(
+    row: &SqliteRow,
+    payload_json: String,
+) -> AppResult<ChannelEvent> {
     let payload: ChannelEventPayload =
         serde_json::from_str(&payload_json).map_err(|_| AppError::internal())?;
     let event = ChannelEvent {

@@ -1,42 +1,55 @@
 ---
 type: Decision
-title: Prepared-turn context and prompt boundaries
-description: Each agent turn loads only newly completed messages and renders them as quoted data beneath fixed Swack and profile instructions.
+title: Prepared delivery context and prompt boundaries
+description: Each agent delivery loads bounded historical and current activity as quoted data beneath fixed Swack and profile instructions.
 tags: [backend, agents, context, prompt-safety]
 timestamp: 2026-07-19T00:00:00Z
 ---
 
 # Decision
 
-`turn_context::load_prepared_turn` builds an internal, provider-neutral
-`PreparedTurn` from the durable session, agent job, channel, immutable agent
-user, and canonical transcript. It receives durable session and job IDs,
-reloads both rows, verifies that they belong together and share an active
-`starting` or `running` lifecycle state, then derives the trigger sequence from
-the job. The delivery cursor and trigger sequence therefore never come from a
+`turn_context::load_prepared_delivery` builds an internal, provider-neutral
+`PreparedDelivery` from the durable session, claimed delivery job, channel,
+immutable agent user, participant directory, and canonical transcript. It
+receives durable session and job IDs, reloads both rows, and verifies that they
+belong together and share an active `starting` or `running` lifecycle state.
+The activity cursor and delivery high-water therefore never come from a
 caller-owned DTO.
 
-Only final canonical `message` events with a sequence greater than
-`last_delivered_seq` are included. They retain ascending sequence order and
-author identity, including completed messages written by the agent receiving
-the turn. Tool and turn lifecycle events are not context. An empty new-context
-range has no delivery-cursor candidate, so it cannot advance past a non-message
-event.
+## Delivery sections
+
+A joined delivery may contain two separately bounded sections:
+
+- **Historical messages** are final canonical `message` events at or before
+  `bootstrap_history_through_seq`. They establish context for a new provider
+  session but are explicitly non-actionable: historical address metadata never
+  creates a reply obligation.
+- **Current activity** contains final messages and typed `member_joined` or
+  `member_left` events in ascending canonical order. It begins strictly after
+  the session's activity cursor and, for a joined delivery, after the bootstrap
+  boundary; it never exceeds the claimed delivery high-water sequence.
+
+Tool and turn lifecycle events are not context. The current public participant
+directory, including immutable role summaries, is read alongside the claimed
+delivery. A visible reply is required only for a current message that addresses
+the receiving agent, or for a current local-user message in that agent's
+direct-message channel.
 
 If a saved provider session is rebuilt, the runtime clears this cursor before
 loading the replacement turn. The ordinary message-only query then produces
 the complete canonical transcript for the fresh provider conversation; it
 still excludes the rebuild audit and every tool, failure, and system event.
 
-Before rendering, V1 asks SQLite for at most 1,025 ascending completed-message
-rows: 1,024 candidates plus one overflow row. SQLite measures each JSON text
-field as UTF-8 bytes before returning it to Rust and returns text only when the
-row is within the 32 KiB per-message and 256 KiB aggregate source budgets.
-This leaves room for escaped prompt markup while ensuring an undelivered
-backlog or legacy oversized row cannot allocate an unbounded stdin prompt. If
-the byte or row budget is exceeded, no Codex process is started; the runtime
-records the finite `input_limit_exceeded` turn failure instead of exposing the
-transcript data.
+Before rendering, each historical and current section asks SQLite for at most
+1,025 ascending candidates: 1,024 rows plus one overflow row. SQLite measures
+each message text field as UTF-8 bytes before returning the associated JSON to
+Rust and exposes it only when the row is within the 32 KiB per-message and
+256 KiB aggregate source budgets. The row, per-message, and aggregate limits
+apply independently to historical messages and current activity. This leaves
+room for escaped prompt markup while ensuring an undelivered backlog or legacy
+oversized row cannot allocate an unbounded stdin prompt. If either section
+exceeds its budget, no Codex process is started; the runtime records the finite
+`input_limit_exceeded` turn failure instead of exposing the transcript data.
 
 The durable channel and agent profile are also revalidated against their
 creation rules immediately before prompt rendering. A selected channel
@@ -64,9 +77,21 @@ prompt. Process command construction remains in the provider adapter boundary.
 
 # Related documents
 
-- [SQLite repository layer](./repository-layer.md) - The message-only,
-  cursor-based repository read used to assemble a prepared turn.
+- [SQLite repository layer](./repository-layer.md) - The bounded,
+  high-water-capped repository reads used to assemble a prepared delivery.
 - [Typed Tauri commands and live-event delivery](./tauri-command-events.md) -
   Durable transcript events and transient delivery responsibilities.
 - [Provider session resume and transcript rebuild](./provider-session-rebuild.md) -
   Why a fresh provider turn resets its durable delivery cursor.
+
+## Asynchronous prepared deliveries
+
+`PreparedDelivery` separates bounded pre-join message history from newly
+delivered `message`, `member_joined`, and `member_left` activity through the
+claimed high-water. It also carries current public participant roles, delivery
+reasons, the channel mode, the autonomous-message count, and whether a visible
+reply is required. History is explicitly non-actionable.
+
+The message cursor advances only through delivered messages; the activity
+cursor advances through membership-only work too. SQLite applies independent
+row, per-message-byte, and aggregate-byte bounds before text reaches Rust.

@@ -56,11 +56,13 @@ an allocation/read race between concurrent channel writers.
 Transcript reads use `seq` keysets only. `before` pages are newest-first and
 strictly precede their cursor; `after` pages are oldest-first and strictly
 follow it. They request one extra record to report a continuation and never
-use offset pagination. The prepared-turn context read selects only typed
-`message` events after a session's delivery cursor, in ascending sequence
-order, and asks SQLite for one bounded overflow row while measuring raw UTF-8
-message bytes before text crosses into Rust. Lifecycle and tool events cannot
-become Codex context.
+use offset pagination. Prepared-delivery reads use the claimed job's
+high-water sequence: a joined delivery reads message-only history through its
+bootstrap boundary, while current activity reads messages plus typed membership
+events after the effective activity cursor. Both sections are ascending,
+bounded independently by row count, per-message bytes, and aggregate message
+bytes before JSON crosses into Rust. Lifecycle and tool events cannot become
+Codex context.
 
 Channel transcript reads first validate the channel, so a valid channel with no
 events is distinguishable from an unknown channel. They also load the invited
@@ -128,3 +130,16 @@ provider process without requeuing or incrementing the job.
   current-schema SQLite instances for repository tests.
 - [Provider session resume and transcript rebuild](./provider-session-rebuild.md) -
   Provider-only context recovery under the running-job guard.
+
+## Asynchronous delivery contract
+
+The repository allocates canonical message and membership sequences and
+coalesces each activity into at most one queued delivery per active session.
+Each job has a high-water sequence, canonical reason set, optional joined
+history boundary, and durable `eligible_at` deadline. New activity advances
+that row, unions reasons, and restarts its quiet window; activity during a
+running turn creates one future queued delivery instead.
+
+Invitation, first direct-message creation, and agent deactivation each commit
+their membership event and recipient deliveries in the same transaction. The
+service publishes returned records and wakes recipients only after commit.

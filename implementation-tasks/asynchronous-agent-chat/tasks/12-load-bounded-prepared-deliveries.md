@@ -1,6 +1,6 @@
 # T12 — Load bounded prepared deliveries
 
-**Status:** not started  
+**Status:** complete
 **Depends on:** T04, T05, T06, T11
 
 ## Goal
@@ -23,3 +23,13 @@ Load exactly the durable context covered by a claimed delivery.
   accurate visible-reply requirement.
 - Rows beyond the claimed high-water or configured bounds cannot enter a
   provider prompt.
+
+## Completion note
+
+2026-07-21 — Prepared-delivery loading now reads the claimed durable job and
+session, quotes joined-session history separately from current bounded activity,
+and excludes bootstrap history from reply-obligation checks. Current activity
+is capped by the delivery high-water sequence and includes typed membership
+changes in canonical order. SQLite enforces row, per-message, and aggregate
+message-byte limits separately for history and current activity before message
+JSON is exposed to Rust. Focused turn-context tests pass.

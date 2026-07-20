@@ -30,7 +30,7 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
 | [T09](./tasks/09-add-recipient-validation-and-snapshots.md) | Add recipient validation and snapshots | complete | T04, T05, T06 |
 | [T10](./tasks/10-coalesce-activity-deliveries.md) | Coalesce activity deliveries | complete | T06, T09 |
 | [T11](./tasks/11-create-joined-deliveries-with-history.md) | Create joined deliveries with history | complete | T05, T10 |
-| [T12](./tasks/12-load-bounded-prepared-deliveries.md) | Load bounded prepared deliveries | not started | T04, T05, T06, T11 |
+| [T12](./tasks/12-load-bounded-prepared-deliveries.md) | Load bounded prepared deliveries | complete | T04, T05, T06, T11 |
 | [T13](./tasks/13-acknowledge-deliveries-and-complete-stale-work.md) | Acknowledge deliveries and complete stale work | not started | T12 |
 | [T14](./tasks/14-commit-visible-agent-output-with-ceiling.md) | Commit visible agent output with ceiling | not started | T05, T10, T13 |
 | [T15](./tasks/15-finish-silent-and-cap-suppressed-deliveries.md) | Finish silent and cap-suppressed deliveries | not started | T13, T14 |
