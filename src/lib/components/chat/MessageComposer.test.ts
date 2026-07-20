@@ -77,4 +77,11 @@ describe("MessageComposer", () => {
     expect(textarea.value).toBe("👍");
     expect(screen.queryByRole("dialog", { name: "Choose an emoji" })).toBeNull();
   });
+
+  it("keeps the formatting actions in a dedicated header without inactive send options", () => {
+    render(MessageComposer, { props: props() });
+
+    expect(screen.getByRole("toolbar", { name: "Unavailable rich-text formatting actions" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Additional send options are unavailable in this V1 prototype" })).toBeNull();
+  });
 });

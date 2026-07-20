@@ -261,7 +261,7 @@
     <div class="composer" class:disabled={!canSend}>
       <!-- Rich-text storage is not part of the V1 message contract. Keep the
            limited toolbar visible so the future formatting surface has a home. -->
-      <div class="composer-format-toolbar" aria-label="Unavailable rich-text formatting actions">
+      <div class="composer-format-toolbar" role="toolbar" aria-label="Unavailable rich-text formatting actions">
         <span title="Rich-text editing is unavailable in this V1 prototype"><button class="format-action format-bold" aria-label="Bold is unavailable" disabled>B</button></span>
         <span title="Rich-text editing is unavailable in this V1 prototype"><button class="format-action format-italic" aria-label="Italic is unavailable" disabled>I</button></span>
         <span title="Rich-text editing is unavailable in this V1 prototype"><button class="format-action format-underline" aria-label="Underline is unavailable" disabled>U</button></span>
@@ -328,10 +328,6 @@
           <button class="send-button" class:ready={draft.trim().length > 0 && canSend} onclick={() => void sendMessage()} disabled={!canSend || draft.trim().length === 0} aria-label="Send message" title="Send message">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 14-7-4.6 14-3.1-5.1Z"/><path d="m11.3 13.9 7.7-8.9"/></svg>
           </button>
-          <span class="send-divider" aria-hidden="true"></span>
-          <span title="Additional send options are unavailable in this V1 prototype">
-            <button class="send-options-button" aria-label="Additional send options are unavailable in this V1 prototype" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button>
-          </span>
         </div>
       </div>
     </div>
