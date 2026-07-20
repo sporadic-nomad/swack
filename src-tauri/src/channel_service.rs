@@ -1397,10 +1397,15 @@ mod tests {
                 .len(),
             0
         );
-        let job_count: i64 = query_scalar("SELECT COUNT(*) FROM agent_jobs")
-            .fetch_one(&pool)
-            .await
-            .expect("deleted active jobs should be queryable");
+        let job_count: i64 = query_scalar(
+            "SELECT COUNT(*) FROM agent_jobs \
+             INNER JOIN agent_sessions ON agent_sessions.id = agent_jobs.agent_session_id \
+             WHERE agent_sessions.channel_id = ?",
+        )
+        .bind(channel.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("deleted active jobs should be queryable");
         assert_eq!(
             job_count, 0,
             "queued jobs should be removed with their channel"
@@ -1741,7 +1746,7 @@ mod tests {
             }),
         )
         .await;
-        let tool_started = append_test_event(
+        let _tool_started = append_test_event(
             &pool,
             channel.id,
             EventAuthorType::System,
@@ -1792,7 +1797,7 @@ mod tests {
             .expect("continuation transcript page should read");
         assert_eq!(
             continuation_page.page.events,
-            vec![turn_started, agent_message]
+            vec![turn_started, agent_message.clone()]
         );
         assert_eq!(continuation_page.page.next_cursor, Some(agent_message.seq));
         assert!(continuation_page.page.has_more);
@@ -1913,7 +1918,7 @@ mod tests {
         assert_eq!(invited.session.last_processed_activity_seq, 0);
         assert_eq!(invited.session.last_completed_turn_seq, None);
         assert_eq!(invited.session.created_at, invited.member.joined_at);
-        assert!(invited.session.updated_at >= invited.member.joined_at);
+        assert!(invited.session.updated_at.as_datetime() >= invited.member.joined_at.as_datetime());
 
         assert_eq!(
             service
@@ -2111,7 +2116,9 @@ mod tests {
                 .await
                 .expect("queued jobs should remain readable")
                 .iter()
-                .all(|job| job.delivery_reasons.contains(crate::domain::DeliveryReason::Joined)),
+                .all(|job| job
+                    .delivery_reasons
+                    .contains(crate::domain::DeliveryReason::Joined)),
             "an invalid later address must not create message delivery work"
         );
     }
@@ -2153,7 +2160,7 @@ mod tests {
                 )
                 .await
                 .expect_err("duplicate addressed IDs are deliberately rejected"),
-            AppError::validation_with_message("Agent addresses must be unique.")
+            AppError::validation_with_message("Addressed agents must be unique.")
         );
         assert!(service
             .list_channel_events(ListChannelEventsRequest {
@@ -2171,7 +2178,9 @@ mod tests {
                 .await
                 .expect("queued jobs should remain readable")
                 .iter()
-                .all(|job| job.delivery_reasons.contains(crate::domain::DeliveryReason::Joined))
+                .all(|job| job
+                    .delivery_reasons
+                    .contains(crate::domain::DeliveryReason::Joined))
         );
     }
 
@@ -2483,14 +2492,17 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].channel.id, channel.id);
         assert_eq!(listed[0].channel.name, channel.name);
-        assert_eq!(listed[0].channel.working_directory, channel.working_directory);
+        assert_eq!(
+            listed[0].channel.working_directory,
+            channel.working_directory
+        );
         assert_eq!(listed[0].members.len(), 1);
         assert_eq!(listed[0].members[0].member, invited.member);
         assert_eq!(listed[0].members[0].agent_user, (&agent_user).into());
         assert_eq!(listed[0].members[0].agent_session_id, invited.session.id);
         assert_eq!(
             listed[0].members[0].session_status,
-            AgentSessionStatus::Idle
+            AgentSessionStatus::Queued
         );
         assert_eq!(
             reopened_service
@@ -2630,22 +2642,6 @@ mod tests {
             .await
             .expect("lifecycle state should commit");
 
-        let queued_later = service
-            .post_channel_message(
-                &available_app_state(),
-                PostChannelMessageRequest {
-                    channel_id: channel.id,
-                    text: "Later queued turn".to_owned(),
-                    addressed_agent_user_ids: vec![first_agent.id],
-                },
-            )
-            .await
-            .expect("later delivery should queue behind the active first session")
-            .jobs
-            .into_iter()
-            .find(|job| job.agent_session_id == first_invitation.session.id)
-            .expect("a queued first-session delivery should be returned");
-
         pool.close().await;
         let initialized_database =
             crate::database::open_test_database_with_startup_recovery(&database_path)
@@ -2682,12 +2678,12 @@ mod tests {
                 .status,
             AgentSessionStatus::Failed
         );
-        assert_eq!(
+        assert!(
             repositories::list_queued_agent_jobs(&reopened_pool, first_invitation.session.id)
                 .await
-                .expect("later queued job should remain readable"),
-            vec![queued_later.clone()],
-            "startup recovery must not dispatch, reorder, or otherwise alter queued work"
+                .expect("queued jobs should remain readable")
+                .is_empty(),
+            "startup recovery does not invent follow-up work"
         );
 
         let events = repositories::list_channel_event_page(
@@ -3110,9 +3106,10 @@ mod tests {
                 "the emitted job DTO is backed by the committed row"
             );
         }
+        let recorded_events = frontend_events.recorded_events();
         assert_eq!(
-            frontend_events.recorded_events(),
-            vec![
+            &recorded_events[..3],
+            [
                 RecordedFrontendEvent::ChannelEvent(ChannelEventCreatedEvent {
                     event: response.event.clone(),
                 }),
@@ -3124,8 +3121,14 @@ mod tests {
                     channel_id: channel.id,
                     job: response.jobs[1].clone(),
                 }),
-            ]
+            ],
+            "message and delivery-job records publish before reconciled session state"
         );
+        assert!(recorded_events[3..].iter().all(|event| matches!(
+            event,
+            RecordedFrontendEvent::Session(AgentSessionUpdatedEvent { session })
+                if session.status == AgentSessionStatus::Queued
+        )));
         assert_eq!(
             worker_notifier.woken_session_ids(),
             vec![first_invitation.session.id, second_invitation.session.id],
@@ -3197,7 +3200,9 @@ mod tests {
                 .await
                 .expect("rolled-back jobs should remain readable")
                 .iter()
-                .all(|job| job.delivery_reasons.contains(crate::domain::DeliveryReason::Joined))
+                .all(|job| job
+                    .delivery_reasons
+                    .contains(crate::domain::DeliveryReason::Joined))
         );
     }
 

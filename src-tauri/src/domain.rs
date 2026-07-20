@@ -1832,10 +1832,9 @@ mod tests {
             timestamp.clone(),
         )
         .expect("ordered cursors should form a valid session");
-        let decoded_session = serde_json::from_value::<AgentSession>(
-            serde_json::to_value(&valid_session).unwrap(),
-        )
-        .expect("the non-serialized provider ID should default on a DTO round trip");
+        let decoded_session =
+            serde_json::from_value::<AgentSession>(serde_json::to_value(&valid_session).unwrap())
+                .expect("the non-serialized provider ID should default on a DTO round trip");
         assert_eq!(decoded_session.provider_session_id, None);
         assert_eq!(decoded_session.last_processed_activity_seq, 3);
         assert!(AgentJob::new(

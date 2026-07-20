@@ -22,7 +22,7 @@ use tokio::{
 use crate::{
     app_state::{AppState, VerifiedCodexExecutable},
     domain::{AgentFailureCode, AgentSession, PreparedDelivery, ToolOutcome},
-    turn_context::render_prepared_delivery_prompt,
+    turn_context::{render_delivery_envelope, render_session_bootstrap, NO_REPLY_MARKER},
 };
 
 const CODEX_SANDBOX_ARGUMENT: &str = "--sandbox";
@@ -560,7 +560,15 @@ impl CodingAgentAdapter for CodexAdapter {
         process_supervisor: Arc<dyn TurnProcessSupervisor>,
     ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
         Box::pin(async move {
-            let prompt = render_prepared_delivery_prompt(&turn);
+            let prompt = if session.provider_session_id.is_some() {
+                render_delivery_envelope(&turn)
+            } else {
+                format!(
+                    "{}\n{}",
+                    render_session_bootstrap(&turn),
+                    render_delivery_envelope(&turn)
+                )
+            };
             let is_resumed_session = session.provider_session_id.is_some();
             let child = Arc::new(ManagedCodexChild::new(
                 self.spawn_turn(session, &turn).await?,
@@ -956,7 +964,11 @@ fn normalize_item_event(
             return Err(AgentError::OutputLimitExceeded);
         }
         let text = text.to_owned();
-        sink.emit(AgentEvent::TextDelta { text: text.clone() })?;
+        // Optional silence is an exact private protocol token. It is never a
+        // transient delta, so it cannot flash in the UI or enter a transcript.
+        if text != NO_REPLY_MARKER {
+            sink.emit(AgentEvent::TextDelta { text: text.clone() })?;
+        }
         output.final_text = text;
         return Ok(());
     }
@@ -1705,6 +1717,7 @@ mod tests {
             PreparedDeliveryMessage, PreparedDeliveryMessageAuthor, PreparedDeliveryMessageRange,
             Timestamp,
         },
+        turn_context::render_prepared_delivery_prompt,
     };
 
     #[tokio::test]

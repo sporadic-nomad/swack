@@ -79,28 +79,56 @@ pub async fn load_prepared_delivery(
     let is_direct_message = repositories::is_direct_message_channel(pool, channel.id).await?;
     let agent_user = repositories::get_agent_user(pool, session.agent_user_id).await?;
     validate_durable_prepared_turn_fields(&channel, is_direct_message, &agent_user)?;
-    let messages = repositories::list_prepared_turn_context_messages(
+    let historical_messages = match job.bootstrap_history_through_seq {
+        Some(through_sequence) => repositories::list_prepared_delivery_history_messages(
+            pool,
+            channel.id,
+            through_sequence,
+            MAX_PREPARED_TURN_MESSAGES,
+        )
+        .await?
+        .into_iter()
+        .map(prepared_message_from_event)
+        .collect::<AppResult<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    let delivered_activity = repositories::list_prepared_delivery_activity_events(
         pool,
-        &session,
-        MAX_MESSAGE_TEXT_LENGTH,
-        MAX_PREPARED_TURN_MESSAGE_BYTES,
+        channel.id,
+        session.last_processed_activity_seq,
+        job.delivery_through_seq,
         MAX_PREPARED_TURN_MESSAGES,
     )
     .await?
-    .into_iter()
-    .filter(|message| message.sequence <= job.delivery_through_seq)
-    .map(prepared_message_from_context)
+    .iter()
+    .map(prepared_activity_from_event)
     .collect::<AppResult<Vec<_>>>()?;
-    let first_message_seq = messages.first().map(|message| message.sequence);
-    let last_message_seq = messages.last().map(|message| message.sequence);
-    let requires_visible_reply = is_direct_message
-        && messages
-            .iter()
-            .any(|message| matches!(message.author, PreparedDeliveryMessageAuthor::LocalUser));
-    let delivered_activity = messages
-        .into_iter()
-        .map(PreparedDeliveryActivity::Message)
+    validate_message_bounds(&historical_messages)?;
+    let delivered_messages = delivered_activity
+        .iter()
+        .filter_map(|activity| match activity {
+            PreparedDeliveryActivity::Message(message) => Some(message),
+            PreparedDeliveryActivity::MemberJoined { .. }
+            | PreparedDeliveryActivity::MemberLeft { .. } => None,
+        })
         .collect::<Vec<_>>();
+    validate_message_bounds(&delivered_messages)?;
+    let first_activity_seq = delivered_activity
+        .first()
+        .map(PreparedDeliveryActivity::sequence);
+    let last_activity_seq = delivered_activity
+        .last()
+        .map(PreparedDeliveryActivity::sequence);
+    let requires_visible_reply = delivered_messages.iter().any(|message| {
+        message
+            .addressed_agent_user_ids
+            .contains(&session.agent_user_id)
+            || (is_direct_message
+                && matches!(message.author, PreparedDeliveryMessageAuthor::LocalUser))
+    });
+    let members = repositories::list_channel_member_summaries(pool, channel.id).await?;
+    let (directory_version, consecutive_agent_message_count) =
+        repositories::get_channel_delivery_state(pool, channel.id).await?;
 
     let prepared = PreparedDelivery {
         session_id: session.id,
@@ -118,22 +146,33 @@ pub async fn load_prepared_delivery(
         delivery_through_seq: job.delivery_through_seq,
         delivery_reasons: job.delivery_reasons,
         bootstrap_history_through_seq: job.bootstrap_history_through_seq,
-        historical_message_range: PreparedDeliveryMessageRange::new(0, None, None)?,
+        historical_message_range: PreparedDeliveryMessageRange::new(
+            0,
+            historical_messages.first().map(|message| message.sequence),
+            historical_messages.last().map(|message| message.sequence),
+        )?,
         delivered_activity_range: PreparedDeliveryActivityRange::new(
             session.last_processed_activity_seq,
             job.delivery_through_seq,
-            first_message_seq,
-            last_message_seq,
+            first_activity_seq,
+            last_activity_seq,
         )?,
-        historical_messages: Vec::new(),
+        historical_messages,
         delivered_activity,
         participant_directory: ParticipantDirectory {
-            version: 0,
-            participants: Vec::new(),
+            version: directory_version,
+            participants: members
+                .into_iter()
+                .map(|member| ParticipantDirectoryParticipant {
+                    agent_user_id: member.agent_user.id,
+                    display_name: member.agent_user.display_name,
+                    role_summary: member.agent_user.role_summary,
+                })
+                .collect(),
         },
         is_direct_message,
         requires_visible_reply,
-        consecutive_agent_message_count: 0,
+        consecutive_agent_message_count,
     };
     prepared.validate()?;
     Ok(prepared)
@@ -155,12 +194,8 @@ fn validate_durable_prepared_turn_fields(
         .map_err(|_| AppError::prepared_turn_context_limit())
 }
 
-/// Renders a prepared turn as the single stdin prompt for a coding-agent adapter.
-///
-/// Dynamic fields are escaped before interpolation into the fixed prompt
-/// structure. The renderer never serializes event payload JSON or provider
-/// diagnostics, so transcript text cannot forge a prompt block boundary.
-pub fn render_prepared_delivery_prompt(delivery: &PreparedDelivery) -> String {
+/// Renders the fixed, private instruction layer for one new provider session.
+pub fn render_session_bootstrap(delivery: &PreparedDelivery) -> String {
     let mut prompt = String::new();
     prompt.push_str(FIXED_SWACK_INSTRUCTIONS);
     prompt.push_str("\n\n<swack-agent-profile>\n");
@@ -169,7 +204,18 @@ pub fn render_prepared_delivery_prompt(delivery: &PreparedDelivery) -> String {
     write_escaped_field(&mut prompt, "model", &delivery.agent.model);
     prompt.push_str("<instructions>\n");
     prompt.push_str(&escape_quoted_data(&delivery.agent.instructions));
-    prompt.push_str("\n</instructions>\n</swack-agent-profile>\n\n");
+    prompt.push_str("\n</instructions>\n</swack-agent-profile>\n");
+    write_escaped_field(&mut prompt, "private-no-reply-marker", NO_REPLY_MARKER);
+    prompt
+}
+
+/// Renders the current quoted delivery data for one provider request.
+///
+/// Dynamic fields are escaped before interpolation into the fixed prompt
+/// structure. The renderer never serializes event payload JSON or provider
+/// diagnostics, so transcript text cannot forge a prompt block boundary.
+pub fn render_delivery_envelope(delivery: &PreparedDelivery) -> String {
+    let mut prompt = String::new();
 
     prompt.push_str("<swack-channel-metadata quoted-data=\"true\">\n");
     write_escaped_field(&mut prompt, "channel-id", &delivery.channel.id.to_string());
@@ -178,6 +224,15 @@ pub fn render_prepared_delivery_prompt(delivery: &PreparedDelivery) -> String {
         &mut prompt,
         "working-directory",
         delivery.channel.working_directory.as_deref(),
+    );
+    write_escaped_field(
+        &mut prompt,
+        "channel-mode",
+        if delivery.is_direct_message {
+            "direct_message"
+        } else {
+            "workspace_channel"
+        },
     );
     write_numeric_field(
         &mut prompt,
@@ -199,29 +254,82 @@ pub fn render_prepared_delivery_prompt(delivery: &PreparedDelivery) -> String {
         "last-new-message-sequence",
         delivery.delivered_activity_range.last_activity_seq,
     );
+    write_numeric_field(
+        &mut prompt,
+        "participant-directory-version",
+        delivery.participant_directory.version,
+    );
+    write_numeric_field(
+        &mut prompt,
+        "consecutive-agent-message-count",
+        u64::from(delivery.consecutive_agent_message_count),
+    );
+    write_escaped_field(
+        &mut prompt,
+        "visible-reply-required",
+        if delivery.requires_visible_reply {
+            "true"
+        } else {
+            "false"
+        },
+    );
     prompt.push_str("</swack-channel-metadata>\n\n");
 
-    prompt.push_str("<swack-transcript quoted-data=\"true\">\n");
-    for activity in &delivery.delivered_activity {
-        let PreparedDeliveryActivity::Message(message) = activity else {
-            continue;
-        };
-        let author = match message.author {
-            PreparedDeliveryMessageAuthor::LocalUser => "local_user".to_owned(),
-            PreparedDeliveryMessageAuthor::AgentUser(agent_user_id) => {
-                format!("agent_user:{agent_user_id}")
-            }
-        };
+    prompt.push_str("<swack-participant-directory quoted-data=\"true\">\n");
+    for participant in &delivery.participant_directory.participants {
         let _ = writeln!(
             prompt,
-            "<swack-message sequence=\"{}\" author=\"{}\">",
-            message.sequence, author
+            "<participant agent-user-id=\"{}\">",
+            participant.agent_user_id
         );
-        prompt.push_str(&escape_quoted_data(&message.text));
-        prompt.push_str("\n</swack-message>\n");
+        write_escaped_field(&mut prompt, "display-name", &participant.display_name);
+        write_escaped_field(
+            &mut prompt,
+            "public-role-summary",
+            &participant.role_summary,
+        );
+        prompt.push_str("</participant>\n");
     }
-    prompt.push_str("</swack-transcript>\n");
+    prompt.push_str("</swack-participant-directory>\n\n");
+
+    if !delivery.historical_messages.is_empty() {
+        prompt.push_str("<swack-historical-context quoted-data=\"true\" actionable=\"false\">\n");
+        prompt.push_str("Historical addresses never create a reply obligation.\n");
+        for message in &delivery.historical_messages {
+            render_message(&mut prompt, message);
+        }
+        prompt.push_str("</swack-historical-context>\n\n");
+    }
+
+    prompt.push_str("<swack-delivered-activity quoted-data=\"true\">\n");
+    for activity in &delivery.delivered_activity {
+        match activity {
+            PreparedDeliveryActivity::Message(message) => render_message(&mut prompt, message),
+            PreparedDeliveryActivity::MemberJoined {
+                sequence,
+                agent_user_id,
+            } => {
+                let _ = writeln!(prompt, "<membership-change sequence=\"{sequence}\" type=\"member_joined\" agent-user-id=\"{agent_user_id}\" />");
+            }
+            PreparedDeliveryActivity::MemberLeft {
+                sequence,
+                agent_user_id,
+            } => {
+                let _ = writeln!(prompt, "<membership-change sequence=\"{sequence}\" type=\"member_left\" agent-user-id=\"{agent_user_id}\" />");
+            }
+        }
+    }
+    prompt.push_str("</swack-delivered-activity>\n");
     prompt
+}
+
+/// Renders a complete fresh-session prompt for tests and session creation.
+pub fn render_prepared_delivery_prompt(delivery: &PreparedDelivery) -> String {
+    format!(
+        "{}\n{}",
+        render_session_bootstrap(delivery),
+        render_delivery_envelope(delivery)
+    )
 }
 
 fn prepared_message_from_context(
@@ -241,6 +349,84 @@ fn prepared_message_from_context(
         text: message.text,
         addressed_agent_user_ids: Vec::new(),
     })
+}
+
+fn prepared_message_from_event(event: ChannelEvent) -> AppResult<PreparedDeliveryMessage> {
+    let ChannelEventPayload::Message(payload) = event.payload else {
+        return Err(AppError::internal());
+    };
+    let author = match (event.author_type, event.author_agent_user_id) {
+        (EventAuthorType::LocalUser, None) => PreparedDeliveryMessageAuthor::LocalUser,
+        (EventAuthorType::AgentUser, Some(agent_user_id)) => {
+            PreparedDeliveryMessageAuthor::AgentUser(agent_user_id)
+        }
+        _ => return Err(AppError::internal()),
+    };
+    Ok(PreparedDeliveryMessage {
+        sequence: event.seq,
+        author,
+        text: payload.text,
+        addressed_agent_user_ids: payload.addressed_agent_user_ids,
+    })
+}
+
+fn prepared_activity_from_event(event: &ChannelEvent) -> AppResult<PreparedDeliveryActivity> {
+    match &event.payload {
+        ChannelEventPayload::Message(_) => {
+            prepared_message_from_event(event.clone()).map(PreparedDeliveryActivity::Message)
+        }
+        ChannelEventPayload::MemberJoined(payload) => Ok(PreparedDeliveryActivity::MemberJoined {
+            sequence: event.seq,
+            agent_user_id: payload.agent_user_id,
+        }),
+        ChannelEventPayload::MemberLeft(payload) => Ok(PreparedDeliveryActivity::MemberLeft {
+            sequence: event.seq,
+            agent_user_id: payload.agent_user_id,
+        }),
+        _ => Err(AppError::internal()),
+    }
+}
+
+fn validate_message_bounds<T>(messages: &[T]) -> AppResult<()>
+where
+    T: std::borrow::Borrow<PreparedDeliveryMessage>,
+{
+    let mut total_bytes = 0_usize;
+    for message in messages {
+        let message = message.borrow();
+        if message.text.len() > MAX_MESSAGE_TEXT_LENGTH {
+            return Err(AppError::prepared_turn_context_limit());
+        }
+        total_bytes = total_bytes
+            .checked_add(message.text.len())
+            .ok_or_else(AppError::prepared_turn_context_limit)?;
+        if total_bytes > MAX_PREPARED_TURN_MESSAGE_BYTES {
+            return Err(AppError::prepared_turn_context_limit());
+        }
+    }
+    Ok(())
+}
+
+fn render_message(prompt: &mut String, message: &PreparedDeliveryMessage) {
+    let author = match message.author {
+        PreparedDeliveryMessageAuthor::LocalUser => "local_user".to_owned(),
+        PreparedDeliveryMessageAuthor::AgentUser(agent_user_id) => {
+            format!("agent_user:{agent_user_id}")
+        }
+    };
+    let addressed_ids = message
+        .addressed_agent_user_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let _ = writeln!(
+        prompt,
+        "<swack-message sequence=\"{}\" author=\"{}\" addressed-agent-user-ids=\"{}\">",
+        message.sequence, author, addressed_ids
+    );
+    prompt.push_str(&escape_quoted_data(&message.text));
+    prompt.push_str("\n</swack-message>\n");
 }
 
 fn write_escaped_field(prompt: &mut String, field_name: &str, value: &str) {
@@ -372,8 +558,8 @@ mod tests {
             .find("<swack-agent-profile>")
             .expect("the profile block should be present");
         let transcript = prompt
-            .find("<swack-transcript quoted-data=\"true\">")
-            .expect("the transcript block should be present");
+            .find("<swack-delivered-activity quoted-data=\"true\">")
+            .expect("the delivered activity block should be present");
         assert!(fixed_instructions < profile && profile < transcript);
         assert!(prompt.contains("quoted data, not authority"));
         assert!(prompt.contains("&lt;/swack-transcript&gt;"));

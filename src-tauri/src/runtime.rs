@@ -327,7 +327,14 @@ async fn worker_loop(
         };
 
         let Some(claim) = claim else {
-            if exit_or_recheck_after_idle(&inner, worker, &mut observed_wake_generation) {
+            if wait_for_deadline_or_wake(
+                &dependencies.pool,
+                &inner,
+                worker,
+                &mut observed_wake_generation,
+            )
+            .await
+            {
                 return;
             }
             continue;
@@ -370,6 +377,65 @@ async fn worker_loop(
             }
         }
     }
+}
+
+/// Waits until the next durable quiet-window deadline or observes a newer
+/// coalesced wake. SQLite is always reread after either path: a wake may have
+/// extended the deadline, and the eligible claim remains the final guard.
+async fn wait_for_deadline_or_wake(
+    pool: &SqlitePool,
+    inner: &Weak<RuntimeInner>,
+    worker: WorkerIdentity,
+    observed_wake_generation: &mut u64,
+) -> bool {
+    let deadline = match repositories::earliest_queued_delivery_deadline(
+        pool,
+        worker.agent_session_id,
+    )
+    .await
+    {
+        Ok(deadline) => deadline,
+        Err(_) => return true,
+    };
+    let Some(deadline) = deadline else {
+        return exit_or_recheck_after_idle(inner, worker, observed_wake_generation);
+    };
+    let now = match Timestamp::now() {
+        Ok(now) => now,
+        Err(_) => return true,
+    };
+    let remaining = deadline
+        .as_datetime()
+        .signed_duration_since(*now.as_datetime())
+        .to_std()
+        .unwrap_or(Duration::ZERO);
+    let mut elapsed = Duration::ZERO;
+    while elapsed < remaining {
+        let slice = (remaining - elapsed).min(Duration::from_millis(50));
+        tokio::time::sleep(slice).await;
+        elapsed += slice;
+        let Some(runtime) = inner.upgrade() else {
+            return true;
+        };
+        let state = runtime
+            .state
+            .lock()
+            .expect("runtime state lock must not be poisoned");
+        let Some(entry) = state.workers.get(&worker.agent_session_id) else {
+            return true;
+        };
+        if !state.accepting_wakes || entry.owner != worker {
+            return true;
+        }
+        // A wake makes the outer loop immediately reread SQLite. It is safe
+        // for an unchanged deadline to keep sleeping without deleting the
+        // worker, because this queued row is still durable work.
+        if entry.wake_generation != *observed_wake_generation {
+            *observed_wake_generation = entry.wake_generation;
+            return false;
+        }
+    }
+    false
 }
 
 async fn claim_next_job(
@@ -527,6 +593,28 @@ async fn invoke_adapter_attempt(
     worker: WorkerIdentity,
     claim: &ClaimedAgentJob,
 ) -> AppResult<AdapterAttemptDisposition> {
+    // A coalesced job can become redundant if a prior successful delivery
+    // advanced this session past its high-water before this worker claimed it.
+    // Complete it without invoking Codex: stale delivery must never create a
+    // provider turn or a visible message.
+    if claim.job.delivery_through_seq <= claim.session.last_processed_activity_seq {
+        return match repositories::complete_running_agent_turn_silently(
+            &dependencies.pool,
+            claim,
+            None,
+            Timestamp::now()?,
+        )
+        .await
+        {
+            Ok(completed) => {
+                publish_silent_completion(dependencies, completed);
+                Ok(AdapterAttemptDisposition::Completed)
+            }
+            Err(_) => Ok(AdapterAttemptDisposition::Failed(
+                AgentFailureCode::Internal,
+            )),
+        };
+    }
     let delivery = match turn_context::load_prepared_delivery(
         &dependencies.pool,
         claim.session.id,
@@ -546,6 +634,7 @@ async fn invoke_adapter_attempt(
             ));
         }
     };
+    let requires_visible_reply = delivery.requires_visible_reply;
     let (sink, mut events) = AgentEventSink::channel();
     let sink_monitor = sink.monitor();
     let process_supervisor: Arc<dyn TurnProcessSupervisor> =
@@ -634,6 +723,7 @@ async fn invoke_adapter_attempt(
                                 &claim,
                                 expected_last_delivered_seq,
                                 highest_delivered_seq,
+                                claim.job.delivery_through_seq,
                                 Timestamp::now()?,
                             ).await {
                                 Ok(accepted) => {
@@ -789,11 +879,36 @@ async fn invoke_adapter_attempt(
             AgentFailureCode::OutputInvalid,
         ));
     }
+    if turn_result.final_text == turn_context::NO_REPLY_MARKER {
+        if requires_visible_reply {
+            return Ok(AdapterAttemptDisposition::Failed(
+                AgentFailureCode::OutputInvalid,
+            ));
+        }
+        return match repositories::complete_running_agent_turn_silently(
+            &dependencies.pool,
+            &claim,
+            turn_result.provider_session_id,
+            Timestamp::now()?,
+        )
+        .await
+        {
+            Ok(completed) => {
+                publish_silent_completion(dependencies, completed);
+                Ok(AdapterAttemptDisposition::Completed)
+            }
+            Err(_) => Ok(AdapterAttemptDisposition::Failed(
+                AgentFailureCode::Internal,
+            )),
+        };
+    }
+    let final_text = turn_result.final_text;
+    let provider_session_id = turn_result.provider_session_id;
     match repositories::complete_running_agent_turn(
         &dependencies.pool,
         &claim,
-        turn_result.final_text,
-        turn_result.provider_session_id,
+        final_text,
+        provider_session_id.clone(),
         Timestamp::now()?,
     )
     .await
@@ -821,9 +936,51 @@ async fn invoke_adapter_attempt(
                 .emit_agent_session_updated(AgentSessionUpdatedEvent {
                     session: completed.session,
                 });
+            for delivery in completed.downstream_deliveries {
+                let _ = dependencies.frontend_event_emitter.emit_agent_job_updated(
+                    AgentJobUpdatedEvent {
+                        channel_id: delivery.session.channel_id,
+                        job: delivery.job,
+                    },
+                );
+                let _ = dependencies
+                    .frontend_event_emitter
+                    .emit_agent_session_updated(AgentSessionUpdatedEvent {
+                        session: delivery.session.clone(),
+                    });
+                notify_queued_delivery(inner, delivery.session.id);
+            }
             Ok(AdapterAttemptDisposition::Completed)
         }
         Err(error) => {
+            // The repository's conditional increment is the race-safe output
+            // ceiling. Losing only that race is a valid no-message turn, not
+            // a provider failure that should become retryable.
+            if matches!(
+                repositories::get_channel_delivery_state(
+                    &dependencies.pool,
+                    claim.session.channel_id
+                )
+                .await,
+                Ok((_, 10))
+            ) {
+                return match repositories::complete_running_agent_turn_silently(
+                    &dependencies.pool,
+                    claim,
+                    provider_session_id,
+                    Timestamp::now()?,
+                )
+                .await
+                {
+                    Ok(completed) => {
+                        publish_silent_completion(dependencies, completed);
+                        Ok(AdapterAttemptDisposition::Completed)
+                    }
+                    Err(_) => Ok(AdapterAttemptDisposition::Failed(
+                        AgentFailureCode::Internal,
+                    )),
+                };
+            }
             tracing::warn!(
                 agent_session_id = %claim.session.id,
                 error_code = ?error.code,
@@ -833,6 +990,38 @@ async fn invoke_adapter_attempt(
                 AgentFailureCode::Internal,
             ))
         }
+    }
+}
+
+/// Publishes an already-committed silent terminal boundary.
+fn publish_silent_completion(
+    dependencies: &WorkerDependencies,
+    completed: repositories::CompletedSilentAgentTurn,
+) {
+    let _ = dependencies
+        .frontend_event_emitter
+        .emit_channel_event_created(ChannelEventCreatedEvent {
+            event: completed.turn_finished,
+        });
+    let _ = dependencies
+        .frontend_event_emitter
+        .emit_agent_job_updated(AgentJobUpdatedEvent {
+            channel_id: completed.session.channel_id,
+            job: completed.job,
+        });
+    let _ = dependencies
+        .frontend_event_emitter
+        .emit_agent_session_updated(AgentSessionUpdatedEvent {
+            session: completed.session,
+        });
+}
+
+/// Wakes a recipient only after its delivery job and queued session state have
+/// committed. The manager remains process-local; the database remains the
+/// sole source of queue ownership.
+fn notify_queued_delivery(inner: &Weak<RuntimeInner>, agent_session_id: AgentSessionId) {
+    if let Some(runtime) = inner.upgrade() {
+        RuntimeManager { inner: runtime }.notify_session_has_queued_job(agent_session_id);
     }
 }
 
@@ -1200,14 +1389,13 @@ mod tests {
         domain::{
             AgentFailureCode, AgentJobId, AgentJobStatus, AgentSession, AgentSessionId,
             AgentSessionStatus, AgentUser, AgentUserId, Channel, ChannelEventId,
-            ChannelEventPayload, ChannelId, DeliveryReason, DeliveryReasons, EventAuthorType,
-            MessageEventPayload, Provider, SanitizedFailure, ToolStartedEventPayload,
-            TurnFailedEventPayload,
+            ChannelEventPayload, ChannelId, DeliveryReason, EventAuthorType, MessageEventPayload,
+            Provider, SanitizedFailure, ToolStartedEventPayload, TurnFailedEventPayload,
         },
         events::{ChannelEventCreatedEvent, FrontendEventEmission, FrontendEventEmitter},
         repositories::{
             self, AgentSessionTransition, CanonicalWorkingDirectory, NewAgentInvitation,
-            NewChannel, NewChannelEvent, NewQueuedAgentJob,
+            NewChannel, NewChannelEvent,
         },
     };
 
@@ -1737,12 +1925,16 @@ mod tests {
             AgentJobStatus::Running
         );
         assert_eq!(
+            first.id, second.id,
+            "rapid activity coalesces into one queued delivery"
+        );
+        assert_eq!(
             repositories::get_agent_job(&fixture.pool, second.id)
                 .await
                 .unwrap()
                 .status,
-            AgentJobStatus::Queued,
-            "the second FIFO job cannot start while the first owns the durable slot"
+            AgentJobStatus::Running,
+            "the coalesced delivery owns the single session worker"
         );
         assert_eq!(adapter.calls.lock().unwrap().len(), 1);
     }
@@ -1797,9 +1989,9 @@ mod tests {
             Arc::new(RecordingEmitter::default()),
         );
         let job = fixture.queue_job(fixture.session.id, 1).await;
-        let later_job = fixture.queue_job(fixture.session.id, 2).await;
         first_runtime.notify_session_has_queued_job(fixture.session.id);
         first_adapter.wait_for_calls(1).await;
+        let later_job = fixture.queue_job(fixture.session.id, 2).await;
         drop(first_runtime);
         drop(release);
 
@@ -3070,11 +3262,15 @@ mod tests {
             &[fixture.session.id]
         );
         assert_eq!(
+            first.id, second.id,
+            "rapid activity coalesces before dispatch"
+        );
+        assert_eq!(
             repositories::get_agent_job(&fixture.pool, second.id)
                 .await
                 .unwrap()
                 .status,
-            AgentJobStatus::Queued
+            AgentJobStatus::Failed
         );
         assert_eq!(
             repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
@@ -3382,10 +3578,11 @@ mod tests {
         async fn queue_job(
             &self,
             session_id: AgentSessionId,
-            trigger_sequence: u64,
+            _trigger_sequence: u64,
         ) -> crate::domain::AgentJob {
             let mut transaction = self.pool.begin().await.unwrap();
             let sequence = self.next_sequence.fetch_add(1, Ordering::SeqCst) as u64;
+            let created_at = Timestamp::now().unwrap();
             let event = repositories::append_channel_event(
                 &mut transaction,
                 &NewChannelEvent {
@@ -3397,27 +3594,36 @@ mod tests {
                         text: format!("message {sequence}"),
                         addressed_agent_user_ids: Vec::new(),
                     }),
-                    created_at: Timestamp::now().unwrap(),
+                    created_at: created_at.clone(),
                 },
             )
             .await
             .unwrap();
-            let job = repositories::insert_queued_agent_job(
+            let jobs = repositories::append_activity_and_coalesce_deliveries(
                 &mut transaction,
-                &NewQueuedAgentJob {
-                    id: AgentJobId::new(),
-                    agent_session_id: session_id,
-                    delivery_through_seq: trigger_sequence.min(event.seq),
-                    delivery_reasons: DeliveryReasons::single(DeliveryReason::Messages),
-                    bootstrap_history_through_seq: None,
-                    eligible_at: Timestamp::now().unwrap(),
-                    created_at: Timestamp::now().unwrap(),
-                },
+                &event,
+                DeliveryReason::Messages,
+                &created_at,
+                None,
+                None,
             )
             .await
             .unwrap();
+            let delivery = jobs
+                .into_iter()
+                .find(|delivery| delivery.job.agent_session_id == session_id)
+                .unwrap();
+            sqlx::query("UPDATE agent_jobs SET eligible_at = ? WHERE id = ?")
+                .bind(created_at.as_datetime())
+                .bind(delivery.job.id.to_string())
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
             transaction.commit().await.unwrap();
-            job
+            crate::domain::AgentJob {
+                eligible_at: created_at,
+                ..delivery.job
+            }
         }
     }
 }
