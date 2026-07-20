@@ -41,3 +41,5 @@ decisions that should remain discoverable across implementation work.
   canonical transcript/live-turn reconciliation.
 * [Frontend UI map](./frontend-ui-map.md) - Component ownership, data-flow
   rules, and the safe path for common Svelte UI changes.
+* [Desktop window configuration](./desktop-window-configuration.md) - Native
+  launch-window defaults, including Swack's maximized startup behavior.
