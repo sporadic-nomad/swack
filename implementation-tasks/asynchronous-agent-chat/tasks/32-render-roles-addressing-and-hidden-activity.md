@@ -1,6 +1,6 @@
 # T32 — Render roles, addressing, and hidden activity
 
-**Status:** not started  
+**Status:** complete
 **Depends on:** T04, T05, T08
 
 ## Goal
