@@ -851,6 +851,12 @@
     if (eventChannelId !== selectedChannelId) return;
 
     if (event.name === "channel-event-created") {
+      // A lifecycle record is the durable fallback when its matching live job
+      // notification was missed. Remember its terminal state so an older
+      // queued update cannot keep the activity indicator alive after the
+      // canonical reconciliation completes.
+      const lifecycleJob = jobDisplayFromEvent(event.payload.event);
+      if (lifecycleJob) knownJobs = { ...knownJobs, [lifecycleJob.id]: lifecycleJob };
       const completedSessionId = terminalSessionId(event.payload.event);
       if (completedSessionId) clearAgentOutputAfterReconciliation(completedSessionId);
     } else if (event.name === "agent-job-updated") {
