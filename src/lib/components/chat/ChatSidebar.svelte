@@ -107,11 +107,8 @@
     </button>
   </div>
 
-  <!-- V1 navigation placeholders remain disabled until their workflows exist. -->
   <nav class="primary-nav" aria-label="Primary navigation">
     <button class="nav-item active"><span class="nav-icon">⌂</span>Home</button>
-    <button class="nav-item" disabled><span class="nav-icon mention">@</span>Mentions</button>
-    <button class="nav-item" disabled><span class="nav-icon">☷</span>Threads</button>
   </nav>
 
   <div class="sidebar-divider"></div>
