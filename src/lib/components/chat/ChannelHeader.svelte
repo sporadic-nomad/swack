@@ -45,14 +45,38 @@
   <!-- Route-backed invitation, availability, and member-panel controls. -->
   <div class="header-actions">
     {#if selectedChannel && !isDirectMessage}
-      <button class="invite-control" onclick={onOpenInvite} aria-haspopup="dialog" aria-controls="channel-invite">Invite agent</button>
+      <button
+        class="invite-control"
+        onclick={onOpenInvite}
+        aria-label="Invite agent"
+        aria-haspopup="dialog"
+        aria-controls="channel-invite"
+        title="Invite agent"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M15 19a6 6 0 0 0-12 0"/>
+          <circle cx="9" cy="8" r="4"/>
+          <path d="M19 8v6"/>
+          <path d="M16 11h6"/>
+        </svg>
+      </button>
     {/if}
     {#if availability?.state === "unavailable"}
       <button class="availability-control" onclick={onRecheckAvailability} disabled={isRechecking}>
         {isRechecking ? "Checking…" : "Codex unavailable · Recheck"}
       </button>
     {:else if availability?.state === "available"}
-      <span class="availability-ready" title={`Codex ${availability.version}`}>Codex ready</span>
+      <span
+        class="availability-ready"
+        role="status"
+        aria-label={`Codex ready, version ${availability.version}`}
+        title={`Codex ${availability.version} ready`}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/>
+          <path d="M20 6 9 17l-5-5"/>
+        </svg>
+      </span>
     {/if}
     <button class="member-stack" onclick={onToggleMembers} aria-label="Toggle member list">
       {#each activeMembers.slice(0, 3) as member, index (member.agent_user.id)}
