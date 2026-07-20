@@ -843,25 +843,6 @@ async fn invoke_adapter_attempt(
     };
 
     let sink_boundary_failure = sink_monitor.failure_code().map(AgentError::failure_code);
-    if let Ok(mut debug_file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/var/folders/6b/wsdr89m92zgc0nkh6y1t52vc0000gn/T/tmp.wJJKnha0Vs/debug.txt")
-    {
-        let _ = std::io::Write::write_fmt(
-            &mut debug_file,
-            format_args!(
-                "runtime_failure={runtime_failure:?} sink_failure={sink_boundary_failure:?} result={:?} protocol={protocol_state:?} reported_provider={}\n",
-                result.as_ref().map(|outcome| {
-                    outcome
-                        .as_ref()
-                        .map(|_| ())
-                        .map_err(|error| error.failure_code())
-                }),
-                reported_provider_session_id.is_some(),
-            ),
-        );
-    }
     if let Some(failure_code) = runtime_failure.or(sink_boundary_failure) {
         return Ok(AdapterAttemptDisposition::Failed(failure_code));
     }
@@ -2405,6 +2386,80 @@ mod tests {
             vec![crate::domain::ChannelEventType::TurnFinished],
             "silent completion publishes only its compact terminal audit"
         );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn membership_only_acceptance_advances_only_the_activity_cursor() {
+        let fixture = RuntimeFixture::new().await;
+        let joining_session = fixture.create_second_session().await;
+        let activity = repositories::append_member_joined_activity(
+            &fixture.pool,
+            fixture.channel.id,
+            joining_session.agent_user_id,
+            joining_session.id,
+            Timestamp::now().unwrap(),
+        )
+        .await
+        .unwrap();
+        let job = activity
+            .jobs
+            .iter()
+            .find(|job| job.agent_session_id == fixture.session.id)
+            .cloned()
+            .expect("existing session should receive the membership delivery");
+        let eligible_at = Timestamp::now().unwrap();
+        sqlx::query("UPDATE agent_jobs SET eligible_at = ? WHERE id = ?")
+            .bind(eligible_at.as_datetime())
+            .bind(job.id.to_string())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    final_text: turn_context::NO_REPLY_MARKER.to_owned(),
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Completed).await;
+
+        let accepted = repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted.last_delivered_message_seq, 0,
+            "membership activity must not fabricate a message delivery cursor"
+        );
+        assert_eq!(
+            accepted.last_processed_activity_seq, activity.event.seq,
+            "the accepted membership high-water advances the activity cursor"
+        );
+        let observed_turn = adapter
+            .observed_calls
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("the membership delivery should invoke the adapter once");
+        assert!(observed_turn.turn.historical_messages.is_empty());
+        assert!(matches!(
+            observed_turn.turn.delivered_activity.as_slice(),
+            [crate::domain::PreparedDeliveryActivity::MemberJoined { .. }]
+        ));
 
         runtime.shutdown().await;
     }
