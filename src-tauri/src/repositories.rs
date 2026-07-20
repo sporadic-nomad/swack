@@ -490,12 +490,49 @@ pub async fn get_channel(pool: &SqlitePool, channel_id: ChannelId) -> AppResult<
     decode_channel(&row)
 }
 
-/// Permanently removes one inactive workspace channel and all of its contents.
+/// Returns the sessions that belong to one workspace channel.
+///
+/// This validates the workspace-channel boundary before a caller cancels its
+/// in-memory workers. Direct messages deliberately remain outside this
+/// operation because their one-agent mapping is a separate durable
+/// conversation contract.
+pub async fn list_workspace_channel_agent_session_ids(
+    pool: &SqlitePool,
+    channel_id: ChannelId,
+) -> AppResult<Vec<AgentSessionId>> {
+    let workspace_channel: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM channels \
+         WHERE id = ? \
+         AND NOT EXISTS ( \
+             SELECT 1 FROM direct_messages WHERE direct_messages.channel_id = channels.id \
+         ) \
+         LIMIT 1",
+    )
+    .bind(channel_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)?;
+    if workspace_channel.is_none() {
+        return Err(AppError::not_found());
+    }
+
+    let rows = sqlx::query("SELECT id FROM agent_sessions WHERE channel_id = ?")
+        .bind(channel_id.to_string())
+        .fetch_all(pool)
+        .await
+        .map_err(AppError::from)?;
+
+    rows.iter()
+        .map(|row| decode_agent_session_id(row, "id"))
+        .collect()
+}
+
+/// Permanently removes one workspace channel and all of its contents.
 ///
 /// Direct messages deliberately remain outside this operation because their
-/// one-agent mapping is a separate durable conversation contract. Active jobs
-/// are rejected before any deletion so a live runtime worker cannot later try
-/// to update records that no longer exist.
+/// one-agent mapping is a separate durable conversation contract. Jobs are
+/// deleted regardless of their state; command callers stop any matching
+/// in-memory workers before this transaction removes their durable records.
 pub async fn delete_workspace_channel(pool: &SqlitePool, channel_id: ChannelId) -> AppResult<()> {
     let mut transaction = pool
         .begin_with("BEGIN IMMEDIATE")
@@ -516,21 +553,6 @@ pub async fn delete_workspace_channel(pool: &SqlitePool, channel_id: ChannelId) 
     .map_err(AppError::from)?;
     if workspace_channel.is_none() {
         return Err(AppError::not_found());
-    }
-
-    let has_active_job: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM agent_jobs \
-         JOIN agent_sessions ON agent_sessions.id = agent_jobs.agent_session_id \
-         WHERE agent_sessions.channel_id = ? \
-         AND agent_jobs.status IN ('queued', 'starting', 'running') \
-         LIMIT 1",
-    )
-    .bind(channel_id.to_string())
-    .fetch_optional(&mut *transaction)
-    .await
-    .map_err(AppError::from)?;
-    if has_active_job.is_some() {
-        return Err(AppError::channel_has_active_turn());
     }
 
     // The schema deliberately uses restrictive foreign keys for immutable

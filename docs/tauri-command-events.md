@@ -73,10 +73,11 @@ The V1 channel command surface has exactly these operations:
   requires Codex availability before its write.
 - `delete_channel` accepts only a workspace `channel_id` and permanently
   removes that channel's events, jobs, sessions, and invitations in one
-  transaction. It remains available while Codex is unavailable because it
-  never starts or wakes a runtime worker. Direct messages and channels with a
-  queued, starting, or running job are rejected through the existing safe
-  errors; active work returns “The channel has an active agent turn.”
+  transaction. It first cancels and reaps every active channel worker and
+  provider process, then removes jobs regardless of their durable state. It
+  remains available while Codex is unavailable because it never starts or
+  wakes a runtime worker. Direct messages are rejected without interrupting
+  their private turns.
 - `list_channels` accepts an empty request and returns one consistent SQLite
   snapshot of each persisted channel with every invited agent's identity and
   current durable session summary, plus direct-message summaries separately.

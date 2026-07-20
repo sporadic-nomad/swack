@@ -1,5 +1,10 @@
 <script lang="ts">
-  import type { AgentUser, ChannelSummary, DirectMessageSummary } from "$lib/tauri-client";
+  import type {
+    AgentUser,
+    ChannelSummary,
+    DeleteConfirmationDiagnosticStage,
+    DirectMessageSummary
+  } from "$lib/tauri-client";
   import { colorFor, initials } from "./chat-ui";
 
   type Props = {
@@ -18,6 +23,11 @@
     onOpenCreateChannel: () => void;
     onOpenCreateAgent: () => void;
     onOpenDirectMessage: (agentUserId: string) => void;
+    onDeleteContextMenuDiagnostic: (
+      target: "agent" | "channel",
+      targetId: string,
+      stage: DeleteConfirmationDiagnosticStage
+    ) => void;
     onOpenDeleteAgent: (agentUserId: string) => void;
     onOpenDeleteChannel: (channelId: string) => void;
   };
@@ -38,6 +48,7 @@
     onOpenCreateChannel,
     onOpenCreateAgent,
     onOpenDirectMessage,
+    onDeleteContextMenuDiagnostic,
     onOpenDeleteAgent,
     onOpenDeleteChannel
   }: Props = $props();
@@ -53,6 +64,9 @@
   let channelContextMenuElement = $state<HTMLElement | undefined>(undefined);
   let channelContextMenuItem = $state<HTMLButtonElement | undefined>(undefined);
   let channelContextMenuTrigger = $state<HTMLButtonElement | undefined>(undefined);
+  // WebKit can move focus away from a button during pointer-down. Keep the
+  // menu mounted until that pointer activation can deliver its click event.
+  let contextMenuItemPointerActivation: "agent" | "channel" | null = null;
 
   $effect(() => {
     if (agentContextMenu) agentContextMenuItem?.focus();
@@ -62,18 +76,26 @@
     if (channelContextMenu) channelContextMenuItem?.focus();
   });
 
+  function clearTextSelection() {
+    window.getSelection()?.removeAllRanges();
+  }
+
   function openAgentContextMenu(event: MouseEvent, agentUserId: string) {
     event.preventDefault();
+    clearTextSelection();
     closeChannelContextMenu();
     agentContextMenuTrigger = event.currentTarget as HTMLButtonElement;
     agentContextMenu = { agentUserId, x: event.clientX, y: event.clientY };
+    onDeleteContextMenuDiagnostic("agent", agentUserId, "context_menu_opened");
   }
 
   function openChannelContextMenu(event: MouseEvent, channelId: string) {
     event.preventDefault();
+    clearTextSelection();
     closeAgentContextMenu();
     channelContextMenuTrigger = event.currentTarget as HTMLButtonElement;
     channelContextMenu = { channelId, x: event.clientX, y: event.clientY };
+    onDeleteContextMenuDiagnostic("channel", channelId, "context_menu_opened");
   }
 
   function preventSecondaryClickSelection(event: MouseEvent) {
@@ -87,6 +109,7 @@
     const bounds = target.getBoundingClientRect();
     agentContextMenuTrigger = target as HTMLButtonElement;
     agentContextMenu = { agentUserId, x: bounds.right, y: bounds.bottom };
+    onDeleteContextMenuDiagnostic("agent", agentUserId, "context_menu_opened");
   }
 
   function openChannelContextMenuFromKeyboard(event: KeyboardEvent, channelId: string) {
@@ -97,36 +120,65 @@
     closeAgentContextMenu();
     channelContextMenuTrigger = target as HTMLButtonElement;
     channelContextMenu = { channelId, x: bounds.right, y: bounds.bottom };
+    onDeleteContextMenuDiagnostic("channel", channelId, "context_menu_opened");
   }
 
   function closeAgentContextMenu(returnFocus = false) {
     agentContextMenu = null;
+    if (contextMenuItemPointerActivation === "agent") contextMenuItemPointerActivation = null;
     if (returnFocus) agentContextMenuTrigger?.focus();
   }
 
   function closeChannelContextMenu(returnFocus = false) {
     channelContextMenu = null;
+    if (contextMenuItemPointerActivation === "channel") contextMenuItemPointerActivation = null;
     if (returnFocus) channelContextMenuTrigger?.focus();
+  }
+
+  function beginContextMenuItemPointerActivation(
+    target: "agent" | "channel",
+    targetId: string
+  ) {
+    contextMenuItemPointerActivation = target;
+    onDeleteContextMenuDiagnostic(target, targetId, "context_menu_item_pointer_down");
+  }
+
+  function finishContextMenuItemPointerActivation() {
+    contextMenuItemPointerActivation = null;
   }
 
   function dismissAgentContextMenuFromPointer(event: PointerEvent) {
     if (event.button === 2) event.preventDefault();
     if (!agentContextMenu || agentContextMenuElement?.contains(event.target as Node)) return;
+    onDeleteContextMenuDiagnostic(
+      "agent", agentContextMenu.agentUserId, "context_menu_dismissed_by_pointer"
+    );
     closeAgentContextMenu();
   }
 
   function dismissChannelContextMenuFromPointer(event: PointerEvent) {
     if (!channelContextMenu || channelContextMenuElement?.contains(event.target as Node)) return;
+    onDeleteContextMenuDiagnostic(
+      "channel", channelContextMenu.channelId, "context_menu_dismissed_by_pointer"
+    );
     closeChannelContextMenu();
   }
 
   function dismissAgentContextMenuFromFocus(event: FocusEvent) {
     if (!agentContextMenu || agentContextMenuElement?.contains(event.relatedTarget as Node | null)) return;
+    if (contextMenuItemPointerActivation === "agent") return;
+    onDeleteContextMenuDiagnostic(
+      "agent", agentContextMenu.agentUserId, "context_menu_dismissed_by_focus"
+    );
     closeAgentContextMenu();
   }
 
   function dismissChannelContextMenuFromFocus(event: FocusEvent) {
     if (!channelContextMenu || channelContextMenuElement?.contains(event.relatedTarget as Node | null)) return;
+    if (contextMenuItemPointerActivation === "channel") return;
+    onDeleteContextMenuDiagnostic(
+      "channel", channelContextMenu.channelId, "context_menu_dismissed_by_focus"
+    );
     closeChannelContextMenu();
   }
 
@@ -211,6 +263,8 @@
 <svelte:window
   onmousedown={preventSecondaryClickSelection}
   onpointerdown={dismissContextMenusFromPointer}
+  onpointerup={finishContextMenuItemPointerActivation}
+  onpointercancel={finishContextMenuItemPointerActivation}
   onkeydown={dismissContextMenusFromKeyboard}
 />
 
@@ -292,6 +346,9 @@
             type="button"
             role="menuitem"
             bind:this={channelContextMenuItem}
+            onpointerdown={() => beginContextMenuItemPointerActivation(
+              "channel", channelContextMenu!.channelId
+            )}
             onclick={() => {
               onOpenDeleteChannel(channelContextMenu!.channelId);
               closeChannelContextMenu();
@@ -357,6 +414,9 @@
             type="button"
             role="menuitem"
             bind:this={agentContextMenuItem}
+            onpointerdown={() => beginContextMenuItemPointerActivation(
+              "agent", agentContextMenu!.agentUserId
+            )}
             onclick={() => {
               onOpenDeleteAgent(agentContextMenu!.agentUserId);
               closeAgentContextMenu();

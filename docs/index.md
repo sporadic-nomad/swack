@@ -47,7 +47,7 @@ decisions that should remain discoverable across implementation work.
 * [Agent deletion](./agent-deletion.md) - Durable agent deactivation,
   active-turn protection, and sidebar confirmation behavior.
 * [Workspace channel deletion](./workspace-channel-deletion.md) - Permanent
-  workspace-channel deletion, active-turn protection, and reconciliation.
+  workspace-channel deletion, active-turn cancellation, and reconciliation.
 * [Frontend UI map](./frontend-ui-map.md) - Component ownership, data-flow
   rules, and the safe path for common Svelte UI changes.
 * [Desktop window configuration](./desktop-window-configuration.md) - Native

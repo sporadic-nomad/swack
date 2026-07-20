@@ -121,6 +121,22 @@ Follow these rules when working with the wiki:
   room events immutable and restart-safe; follow the decisions in
   `BACKEND_ARCHITECTURE.md`.
 
+## Pitfalls
+
+### WebKit context-menu activation
+
+- In the macOS Tauri WebView, activating a custom context-menu item can emit
+  `pointerdown`, then move focus outside the menu and emit `focusout`, before
+  the item receives `click`.
+- Do not synchronously unmount a custom context menu from `focusout` while one
+  of its items is being activated by a pointer. Keep the menu mounted through
+  the pointer gesture and clear the activation guard on `pointerup` or
+  `pointercancel`; otherwise the item disappears and its action never runs.
+- A test that calls only `fireEvent.click()` does not reproduce this WebKit
+  behavior. Context-menu action tests must cover the sequence `pointerdown`, a
+  later `focusout`, `pointerup`, and `click`, and verify the route-level result
+  such as the confirmation dialog opening.
+
 ## Local development and validation
 
 Install dependencies and run the desktop app:

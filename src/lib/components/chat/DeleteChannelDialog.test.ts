@@ -20,6 +20,7 @@ function renderDialog(overrides: Partial<{
   isDeletingChannel: boolean;
   onClose: () => void;
   onDeleteChannel: (channelId: string) => Promise<boolean>;
+  onDialogDiagnostic: () => void;
 }> = {}) {
   const props = {
     open: true,
@@ -28,6 +29,7 @@ function renderDialog(overrides: Partial<{
     isDeletingChannel: false,
     onClose: vi.fn(),
     onDeleteChannel: vi.fn().mockResolvedValue(true),
+    onDialogDiagnostic: vi.fn(),
     ...overrides
   };
 
@@ -44,6 +46,9 @@ describe("DeleteChannelDialog", () => {
 
     expect(onDeleteChannel).toHaveBeenCalledWith("channel-1");
     expect(onClose).toHaveBeenCalled();
+    expect(
+      screen.getByText("This cannot be undone. Any active agent turns will be stopped before the channel is deleted.")
+    ).toBeTruthy();
   });
 
   it("prevents Escape dismissal while deletion is in flight", () => {

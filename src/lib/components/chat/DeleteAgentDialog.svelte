@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { AgentUser, AppError } from "$lib/tauri-client";
+  import type { AgentUser, AppError, DeleteConfirmationDiagnosticStage } from "$lib/tauri-client";
 
   type Props = {
     open: boolean;
@@ -8,6 +8,7 @@
     isDeletingAgent: boolean;
     onClose: () => void;
     onDeleteAgent: (agentUserId: string) => Promise<boolean>;
+    onDialogDiagnostic: (stage: DeleteConfirmationDiagnosticStage, dialogOpen: boolean) => void;
   };
 
   let {
@@ -16,19 +17,27 @@
     error,
     isDeletingAgent,
     onClose,
-    onDeleteAgent
+    onDeleteAgent,
+    onDialogDiagnostic
   }: Props = $props();
 
   // The route fixes the target profile when opening this dialog so a later
   // sidebar update cannot redirect an irreversible action to another agent.
-  let dialog = $state<HTMLDialogElement | null>(null);
+  let dialog = $state<HTMLElement | null>(null);
   let isSubmitting = $state(false);
   let isDeleting = $derived(isDeletingAgent || isSubmitting);
 
+  function reportDialogDiagnostic(stage: DeleteConfirmationDiagnosticStage, dialogOpen = open) {
+    onDialogDiagnostic(stage, dialogOpen);
+  }
+
   $effect(() => {
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    else if (!open && dialog.open) dialog.close();
+    if (open) {
+      reportDialogDiagnostic("dialog_opened", true);
+      queueMicrotask(() => dialog?.focus());
+    } else {
+      reportDialogDiagnostic("native_closed", false);
+    }
   });
 
   function dismiss() {
@@ -37,6 +46,12 @@
 
   function preventInFlightDismissal(event: Event) {
     if (isDeleting) event.preventDefault();
+  }
+
+  function dismissFromKeyboard(event: KeyboardEvent) {
+    if (!open || event.key !== "Escape" || isDeleting) return;
+    event.preventDefault();
+    onClose();
   }
 
   async function deleteAgent() {
@@ -50,43 +65,49 @@
   }
 </script>
 
-<dialog
-  id="delete-agent"
-  class="delete-agent-dialog"
-  bind:this={dialog}
-  aria-labelledby="delete-agent-title"
-  oncancel={preventInFlightDismissal}
-  onclose={onClose}
->
-  <div class="setup-heading">
-    <div>
-      <h2 id="delete-agent-title">Delete {agentUser?.display_name ?? "agent"}?</h2>
-      <p>This removes the agent from direct messages and prevents new turns. Existing channel history is retained.</p>
-    </div>
-    <button
-      class="close-setup"
-      type="button"
-      onclick={dismiss}
-      disabled={isDeleting}
-      aria-label="Close delete agent"
-    >×</button>
+<svelte:window onkeydown={dismissFromKeyboard} />
+
+{#if open}
+  <div class="delete-confirmation-backdrop">
+    <dialog
+      id="delete-agent"
+      class="delete-agent-dialog"
+      bind:this={dialog}
+      aria-labelledby="delete-agent-title"
+      open
+      oncancel={preventInFlightDismissal}
+    >
+      <div class="setup-heading">
+        <div>
+          <h2 id="delete-agent-title">Delete {agentUser?.display_name ?? "agent"}?</h2>
+          <p>This removes the agent from direct messages and prevents new turns. Existing channel history is retained.</p>
+        </div>
+        <button
+          class="close-setup"
+          type="button"
+          onclick={dismiss}
+          disabled={isDeleting}
+          aria-label="Close delete agent"
+        >×</button>
+      </div>
+
+      <section class="setup-form delete-agent-form" aria-label="Delete agent confirmation">
+        <p class="delete-channel-warning">This cannot be undone. Wait for any active agent turn to finish before deleting the agent.</p>
+        {#if error}<p class="form-error" role="alert">{error.message}</p>{/if}
+        <div class="delete-channel-actions">
+          <button class="delete-channel-cancel" type="button" onclick={dismiss} disabled={isDeleting}>Cancel</button>
+          <button class="delete-channel-submit" type="button" onclick={() => void deleteAgent()} disabled={isDeleting}>
+            {isDeleting ? "Deleting agent…" : "Delete agent"}
+          </button>
+        </div>
+      </section>
+
+      {#if isDeleting}
+        <div class="create-agent-overlay" role="status" aria-label="Deleting agent">
+          <span class="create-agent-spinner" aria-hidden="true"></span>
+          Deleting agent…
+        </div>
+      {/if}
+    </dialog>
   </div>
-
-  <section class="setup-form delete-agent-form" aria-label="Delete agent confirmation">
-    <p class="delete-channel-warning">This cannot be undone. Wait for any active agent turn to finish before deleting the agent.</p>
-    {#if error}<p class="form-error" role="alert">{error.message}</p>{/if}
-    <div class="delete-channel-actions">
-      <button class="delete-channel-cancel" type="button" onclick={dismiss} disabled={isDeleting}>Cancel</button>
-      <button class="delete-channel-submit" type="button" onclick={() => void deleteAgent()} disabled={isDeleting}>
-        {isDeleting ? "Deleting agent…" : "Delete agent"}
-      </button>
-    </div>
-  </section>
-
-  {#if isDeleting}
-    <div class="create-agent-overlay" role="status" aria-label="Deleting agent">
-      <span class="create-agent-spinner" aria-hidden="true"></span>
-      Deleting agent…
-    </div>
-  {/if}
-</dialog>
+{/if}

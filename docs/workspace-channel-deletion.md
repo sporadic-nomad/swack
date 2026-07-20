@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: Workspace channel deletion
-description: Workspace channels can be permanently removed only after explicit confirmation and when no agent turn is active.
+description: Workspace channels can be permanently removed after explicit confirmation, canceling any active agent turns.
 tags: [channels, deletion, frontend, sqlite]
 timestamp: 2026-07-20T00:00:00Z
 ---
@@ -27,16 +27,15 @@ another dismissal action while the request is in flight.
 workspace channel ID. It is available even when Codex is unavailable because
 it removes local records and neither starts nor wakes a provider runtime.
 
-The repository owns one immediate SQLite transaction. It first confirms that
-the ID belongs to a workspace channel, then rejects deletion with the standard
-safe conflict message, “The channel has an active agent turn,” while any
-related job is `queued`, `starting`, or `running`. This prevents a runtime
-worker from later updating deleted records.
+The desktop command first confirms that the ID belongs to a workspace channel,
+then stops and reaps every in-memory worker and provider process for that
+channel. This cancellation happens before the repository transaction, so a
+direct-message deletion attempt cannot interrupt its private turn.
 
-For an inactive workspace channel, the transaction removes its jobs, immutable
-events, sessions, invitations, and finally the channel. All dependent rows are
-removed explicitly because the schema uses restrictive foreign keys. Agent
-profiles are global reusable data and are not deleted.
+The repository then owns one immediate SQLite transaction that removes jobs in
+every state, immutable events, sessions, invitations, and finally the channel.
+All dependent rows are removed explicitly because the schema uses restrictive
+foreign keys. Agent profiles are global reusable data and are not deleted.
 
 # Frontend reconciliation
 

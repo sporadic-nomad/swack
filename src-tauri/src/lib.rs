@@ -157,6 +157,7 @@ pub fn run() {
             commands::delete_agent_user,
             commands::create_channel,
             commands::delete_channel,
+            commands::log_delete_confirmation_diagnostic,
             commands::create_direct_message,
             commands::list_channels,
             commands::list_channel_events,

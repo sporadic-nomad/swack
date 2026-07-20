@@ -9,6 +9,7 @@ describe("ChatSidebar", () => {
     const onOpenCreateChannel = vi.fn();
     const onOpenCreateAgent = vi.fn();
     const onOpenDirectMessage = vi.fn();
+    const onDeleteContextMenuDiagnostic = vi.fn();
     const onOpenDeleteAgent = vi.fn();
     const onOpenDeleteChannel = vi.fn();
     render(ChatSidebar, {
@@ -44,6 +45,7 @@ describe("ChatSidebar", () => {
         onOpenCreateChannel,
         onOpenCreateAgent,
         onOpenDirectMessage,
+        onDeleteContextMenuDiagnostic,
         onOpenDeleteAgent,
         onOpenDeleteChannel
       }
@@ -78,7 +80,13 @@ describe("ChatSidebar", () => {
     const primaryMouseDown = new MouseEvent("mousedown", { bubbles: true, button: 0, cancelable: true });
     expect(document.body.dispatchEvent(primaryMouseDown)).toBe(true);
 
+    document.getSelection()?.selectAllChildren(directMessageButton);
+    expect(document.getSelection()?.toString()).toContain("Luna");
     await fireEvent.contextMenu(directMessageButton, { clientX: 120, clientY: 80 });
+    expect(onDeleteContextMenuDiagnostic).toHaveBeenLastCalledWith(
+      "agent", "agent-luna", "context_menu_opened"
+    );
+    expect(document.getSelection()?.toString()).toBe("");
     const deleteAgent = screen.getByRole("menuitem", { name: "Delete agent" });
     expect(document.activeElement).toBe(deleteAgent);
 
@@ -90,14 +98,30 @@ describe("ChatSidebar", () => {
     expect(screen.queryByRole("menuitem", { name: "Delete agent" })).toBeNull();
 
     await fireEvent.contextMenu(directMessageButton, { clientX: 120, clientY: 80 });
-    await fireEvent.click(screen.getByRole("menuitem", { name: "Delete agent" }));
+    const agentDeleteItem = screen.getByRole("menuitem", { name: "Delete agent" });
+    const agentMenu = agentDeleteItem.closest('[role="menu"]');
+    agentDeleteItem.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    await Promise.resolve();
+    agentMenu?.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: null }));
+    expect(screen.getByRole("menuitem", { name: "Delete agent" })).toBe(agentDeleteItem);
+    agentDeleteItem.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0 }));
+    await fireEvent.click(agentDeleteItem);
     expect(onOpenDeleteAgent).toHaveBeenCalledWith("agent-luna");
 
     const workspaceChannel = screen.getByRole("button", { name: "Open channel general" });
     await fireEvent.contextMenu(workspaceChannel, { clientX: 120, clientY: 80 });
+    expect(onDeleteContextMenuDiagnostic).toHaveBeenLastCalledWith(
+      "channel", "channel-general", "context_menu_opened"
+    );
     const deleteChannel = screen.getByRole("menuitem", { name: "Delete channel" });
     expect(document.activeElement).toBe(deleteChannel);
 
+    const channelMenu = deleteChannel.closest('[role="menu"]');
+    deleteChannel.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    await Promise.resolve();
+    channelMenu?.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: null }));
+    expect(screen.getByRole("menuitem", { name: "Delete channel" })).toBe(deleteChannel);
+    deleteChannel.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0 }));
     await fireEvent.click(deleteChannel);
     expect(onOpenDeleteChannel).toHaveBeenCalledWith("channel-general");
   });
@@ -121,6 +145,7 @@ describe("ChatSidebar", () => {
         onOpenCreateChannel: vi.fn(),
         onOpenCreateAgent: vi.fn(),
         onOpenDirectMessage: vi.fn(),
+        onDeleteContextMenuDiagnostic: vi.fn(),
         onOpenDeleteAgent: vi.fn(),
         onOpenDeleteChannel: vi.fn()
       }

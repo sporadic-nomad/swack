@@ -252,11 +252,12 @@ impl<'a> ChannelService<'a> {
         Ok(CreateChannelResponse { channel })
     }
 
-    /// Permanently deletes one inactive workspace channel and its durable contents.
+    /// Permanently deletes one workspace channel and its durable contents.
     ///
     /// This is intentionally available while Codex is unavailable: it only
     /// removes local durable data and never launches or wakes a runtime worker.
-    /// The repository rejects direct messages and channels with active jobs.
+    /// The repository rejects direct messages. Command callers cancel any
+    /// active runtime work before invoking this durable deletion.
     pub async fn delete_channel(
         &self,
         request: DeleteChannelRequest,
@@ -1268,7 +1269,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn channel_deletion_rejects_direct_messages_and_active_turns() {
+    async fn channel_deletion_rejects_direct_messages_and_removes_active_turns() {
         let (temporary_directory, pool) = open_test_database().await;
         let workspace = create_workspace(&temporary_directory, "workspace");
         let service = ChannelService::new(&pool);
@@ -1331,17 +1332,26 @@ mod tests {
                     channel_id: channel.id,
                 })
                 .await
-                .expect_err("queued work must finish before deletion"),
-            AppError::channel_has_active_turn()
+                .expect("queued work must be deleted with its channel")
+                .channel_id,
+            channel.id
         );
         assert_eq!(
             service
                 .list_channels(ListChannelsRequest {})
                 .await
-                .expect("rejected deletion should retain the channel")
+                .expect("deletion should remove the workspace channel")
                 .channels
                 .len(),
-            1
+            0
+        );
+        let job_count: i64 = query_scalar("SELECT COUNT(*) FROM agent_jobs")
+            .fetch_one(&pool)
+            .await
+            .expect("deleted active jobs should be queryable");
+        assert_eq!(
+            job_count, 0,
+            "queued jobs should be removed with their channel"
         );
     }
 

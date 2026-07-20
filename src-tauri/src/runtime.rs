@@ -7,7 +7,7 @@
 //! rows.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
@@ -21,8 +21,8 @@ use crate::{
         AgentEvent, AgentEventSink, CodingAgentAdapter, TurnProcessSupervisor,
     },
     domain::{
-        AgentFailureCode, AgentSessionId, AppError, AppResult, SanitizedFailure, Timestamp,
-        MAX_MESSAGE_TEXT_LENGTH,
+        AgentFailureCode, AgentSessionId, AppError, AppResult, ChannelId, SanitizedFailure,
+        Timestamp, MAX_MESSAGE_TEXT_LENGTH,
     },
     events::{
         AgentJobUpdatedEvent, AgentOutputEvent, AgentSessionUpdatedEvent, ChannelEventCreatedEvent,
@@ -205,6 +205,34 @@ impl RuntimeManager {
         for process in processes {
             process.terminate_and_reap().await;
         }
+    }
+
+    /// Cancels and reaps every worker currently owned by one workspace channel.
+    ///
+    /// The workspace check occurs before runtime ownership is touched, so a
+    /// rejected direct-message deletion cannot interrupt its private turn.
+    /// A subsequent deletion transaction removes the now-unowned job records.
+    pub async fn cancel_workspace_channel(&self, channel_id: ChannelId) -> AppResult<()> {
+        let session_ids = repositories::list_workspace_channel_agent_session_ids(
+            &self.inner.dependencies.pool,
+            channel_id,
+        )
+        .await?;
+        let session_ids = session_ids.into_iter().collect::<HashSet<_>>();
+        if session_ids.is_empty() {
+            return Ok(());
+        }
+        let (tasks, processes) = detach_runtime_ownership_for_sessions(&self.inner, &session_ids);
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+        for process in processes {
+            process.terminate_and_reap().await;
+        }
+        Ok(())
     }
 }
 
@@ -1040,6 +1068,38 @@ fn detach_all_runtime_ownership(
     (tasks, processes)
 }
 
+/// Detaches only workers and child processes belonging to the supplied sessions.
+fn detach_runtime_ownership_for_sessions(
+    inner: &RuntimeInner,
+    session_ids: &HashSet<AgentSessionId>,
+) -> (Vec<JoinHandle<()>>, Vec<Arc<dyn ActiveAgentProcess>>) {
+    let mut state = inner
+        .state
+        .lock()
+        .expect("runtime state lock must not be poisoned");
+    let workers = std::mem::take(&mut state.workers);
+    let mut tasks = Vec::new();
+    for (session_id, mut entry) in workers {
+        if session_ids.contains(&session_id) {
+            if let Some(task) = entry.task.take() {
+                tasks.push(task);
+            }
+        } else {
+            state.workers.insert(session_id, entry);
+        }
+    }
+    let processes = std::mem::take(&mut state.active_processes);
+    let mut detached_processes = Vec::new();
+    for (session_id, entry) in processes {
+        if session_ids.contains(&session_id) {
+            detached_processes.push(entry.process);
+        } else {
+            state.active_processes.insert(session_id, entry);
+        }
+    }
+    (tasks, detached_processes)
+}
+
 /// The adapter-visible process-registration endpoint for one worker identity.
 #[derive(Clone)]
 struct RuntimeTurnProcessSupervisor {
@@ -1466,6 +1526,38 @@ mod tests {
             vec![AgentJobStatus::Starting, AgentJobStatus::Running]
         );
         assert_eq!(runtime.worker_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn workspace_channel_cancellation_stops_its_active_worker() {
+        let fixture = RuntimeFixture::new().await;
+        let (_release, release_receiver) = oneshot::channel();
+        let adapter = Arc::new(BlockingAdapter::new(HashMap::from([(
+            fixture.session.id,
+            release_receiver,
+        )])));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        adapter.wait_for_calls(1).await;
+        runtime
+            .cancel_workspace_channel(fixture.channel.id)
+            .await
+            .expect("workspace worker cancellation should succeed");
+
+        assert_eq!(runtime.worker_count(), 0);
+        assert_eq!(
+            repositories::get_agent_job(&fixture.pool, job.id)
+                .await
+                .expect("cancellation precedes durable deletion")
+                .status,
+            AgentJobStatus::Running
+        );
     }
 
     #[tokio::test]

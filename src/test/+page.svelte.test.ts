@@ -11,6 +11,7 @@ const clientMocks = vi.hoisted(() => ({
   createAgentUser: vi.fn(),
   deleteAgentUser: vi.fn(),
   deleteChannel: vi.fn(),
+  logDeleteConfirmationDiagnostic: vi.fn(),
   listenToFrontendEvents: vi.fn()
 }));
 
@@ -31,7 +32,8 @@ vi.mock("$lib/tauri-client", async (importOriginal) => {
       getAgentSession: clientMocks.getAgentSession,
       createAgentUser: clientMocks.createAgentUser,
       deleteAgentUser: clientMocks.deleteAgentUser,
-      deleteChannel: clientMocks.deleteChannel
+      deleteChannel: clientMocks.deleteChannel,
+      logDeleteConfirmationDiagnostic: clientMocks.logDeleteConfirmationDiagnostic
     }
   };
 });
@@ -61,6 +63,7 @@ describe("the workspace route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     clientMocks.listenToFrontendEvents.mockResolvedValue(() => {});
+    clientMocks.logDeleteConfirmationDiagnostic.mockResolvedValue(undefined);
     clientMocks.getCodexAvailability.mockResolvedValue({
       availability: { state: "unavailable", reason: "not_found" }
     });
@@ -104,7 +107,13 @@ describe("the workspace route", () => {
 
     const agentEntry = await screen.findByRole("button", { name: "Message Atlas" });
     await fireEvent.contextMenu(agentEntry, { clientX: 120, clientY: 80 });
-    await fireEvent.click(await screen.findByRole("menuitem", { name: "Delete agent" }));
+    const deleteAgent = await screen.findByRole("menuitem", { name: "Delete agent" });
+    const agentMenu = deleteAgent.closest('[role="menu"]');
+    deleteAgent.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    await Promise.resolve();
+    agentMenu?.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: null }));
+    deleteAgent.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0 }));
+    await fireEvent.click(deleteAgent);
 
     const confirmation = await screen.findByRole("dialog", { name: "Delete Atlas?" });
     expect(confirmation).toHaveProperty("open", true);
@@ -118,7 +127,13 @@ describe("the workspace route", () => {
 
     const channelEntry = await screen.findByRole("button", { name: "Open channel general" });
     await fireEvent.contextMenu(channelEntry, { clientX: 120, clientY: 80 });
-    await fireEvent.click(await screen.findByRole("menuitem", { name: "Delete channel" }));
+    const deleteChannel = await screen.findByRole("menuitem", { name: "Delete channel" });
+    const channelMenu = deleteChannel.closest('[role="menu"]');
+    deleteChannel.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    await Promise.resolve();
+    channelMenu?.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: null }));
+    deleteChannel.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 0 }));
+    await fireEvent.click(deleteChannel);
 
     const confirmation = await screen.findByRole("dialog", { name: "Delete #general?" });
     expect(confirmation).toHaveProperty("open", true);

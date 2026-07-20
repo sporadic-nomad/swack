@@ -18,6 +18,7 @@ function renderDialog(overrides: Partial<{
   isDeletingAgent: boolean;
   onClose: () => void;
   onDeleteAgent: (agentUserId: string) => Promise<boolean>;
+  onDialogDiagnostic: () => void;
 }> = {}) {
   const props = {
     open: true,
@@ -26,6 +27,7 @@ function renderDialog(overrides: Partial<{
     isDeletingAgent: false,
     onClose: vi.fn(),
     onDeleteAgent: vi.fn().mockResolvedValue(true),
+    onDialogDiagnostic: vi.fn(),
     ...overrides
   };
 

@@ -233,6 +233,26 @@ export type GetCodexAvailabilityRequest = Record<string, never>;
 export type GetCodexAvailabilityResponse = { availability: CodexAvailability };
 export type RecheckCodexAvailabilityRequest = Record<string, never>;
 export type RecheckCodexAvailabilityResponse = { availability: CodexAvailability };
+export type DeleteConfirmationTarget = "agent" | "channel";
+export type DeleteConfirmationDiagnosticStage =
+  | "context_menu_opened"
+  | "context_menu_item_pointer_down"
+  | "context_menu_dismissed_by_pointer"
+  | "context_menu_dismissed_by_focus"
+  | "context_action_selected"
+  | "route_opening"
+  | "route_rejected_missing_target"
+  | "dialog_effect"
+  | "dialog_opened"
+  | "dialog_show_failed"
+  | "route_closing"
+  | "native_closed";
+export type LogDeleteConfirmationDiagnosticRequest = {
+  target: DeleteConfirmationTarget;
+  target_id: Uuid;
+  stage: DeleteConfirmationDiagnosticStage;
+  dialog_open: boolean;
+};
 
 export type ChannelEventCreatedEvent = { event: ChannelEvent };
 export type AgentJobUpdatedEvent = { channel_id: Uuid; job: AgentJob };
@@ -286,7 +306,6 @@ const safeAppErrorMessages: Record<AppErrorCode, readonly string[]> = {
   not_found: ["The requested resource was not found."],
   conflict: [
     "The requested change conflicts with existing data.",
-    "The channel has an active agent turn.",
     "The agent has an active turn."
   ],
   unavailable: ["Codex is currently unavailable."],
@@ -382,6 +401,7 @@ export const tauriClient = {
   deleteAgentUser: (request: DeleteAgentUserRequest) => invokeCommand<DeleteAgentUserRequest, DeleteAgentUserResponse>("delete_agent_user", request),
   createChannel: (request: CreateChannelRequest) => invokeCommand<CreateChannelRequest, CreateChannelResponse>("create_channel", request),
   deleteChannel: (request: DeleteChannelRequest) => invokeCommand<DeleteChannelRequest, DeleteChannelResponse>("delete_channel", request),
+  logDeleteConfirmationDiagnostic: (request: LogDeleteConfirmationDiagnosticRequest) => invokeCommand<LogDeleteConfirmationDiagnosticRequest, void>("log_delete_confirmation_diagnostic", request),
   createDirectMessage: (request: CreateDirectMessageRequest) => invokeCommand<CreateDirectMessageRequest, CreateDirectMessageResponse>("create_direct_message", request),
   listChannels: () => invokeCommand<ListChannelsRequest, ListChannelsResponse>("list_channels", {}),
   listChannelEvents: (request: ListChannelEventsRequest) => invokeCommand<ListChannelEventsRequest, ListChannelEventsResponse>("list_channel_events", request),

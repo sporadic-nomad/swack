@@ -907,6 +907,42 @@ pub struct GetCodexAvailabilityResponse {
 #[serde(deny_unknown_fields)]
 pub struct RecheckCodexAvailabilityRequest {}
 
+/// Identifies the durable record bound to a delete-confirmation diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteConfirmationTarget {
+    Agent,
+    Channel,
+}
+
+/// Marks the frontend lifecycle stage captured for delete-dialog troubleshooting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteConfirmationDiagnosticStage {
+    ContextMenuOpened,
+    ContextMenuItemPointerDown,
+    ContextMenuDismissedByPointer,
+    ContextMenuDismissedByFocus,
+    ContextActionSelected,
+    RouteOpening,
+    RouteRejectedMissingTarget,
+    DialogEffect,
+    DialogOpened,
+    DialogShowFailed,
+    RouteClosing,
+    NativeClosed,
+}
+
+/// Development-only frontend diagnostic for a delete-confirmation lifecycle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogDeleteConfirmationDiagnosticRequest {
+    pub target: DeleteConfirmationTarget,
+    pub target_id: String,
+    pub stage: DeleteConfirmationDiagnosticStage,
+    pub dialog_open: bool,
+}
+
 /// Response containing the availability state after the recheck.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecheckCodexAvailabilityResponse {
@@ -965,14 +1001,6 @@ impl AppError {
         Self {
             code: AppErrorCode::Conflict,
             message: "The requested change conflicts with existing data.",
-        }
-    }
-
-    /// Returns the safe conflict used when a channel still has active agent work.
-    pub const fn channel_has_active_turn() -> Self {
-        Self {
-            code: AppErrorCode::Conflict,
-            message: "The channel has an active agent turn.",
         }
     }
 

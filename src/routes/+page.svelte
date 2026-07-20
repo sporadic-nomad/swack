@@ -17,6 +17,8 @@
     type DirectMessageSummary,
     type CodexAvailability,
     type FrontendEvent,
+    type DeleteConfirmationDiagnosticStage,
+    type DeleteConfirmationTarget,
     type AppError
   } from "$lib/tauri-client";
   import ChannelHeader from "$lib/components/chat/ChannelHeader.svelte";
@@ -698,6 +700,26 @@
     createAgentError = null;
   }
 
+  // This temporary trace writes only the selected durable ID and native dialog
+  // state to the local Rust log. It never includes chat text. The command
+  // safely fails in browser tests, where no Tauri backend exists.
+  function logDeleteConfirmationDiagnostic(
+    target: DeleteConfirmationTarget,
+    targetId: string | null,
+    stage: DeleteConfirmationDiagnosticStage,
+    dialogOpen: boolean
+  ) {
+    if (!targetId) return;
+    void tauriClient.logDeleteConfirmationDiagnostic({
+      target,
+      target_id: targetId,
+      stage,
+      dialog_open: dialogOpen
+    }).catch((error: unknown) => {
+      console.debug("Delete confirmation diagnostic could not reach Tauri.", error);
+    });
+  }
+
   function clearCreateDirectMessageError() {
     createDirectMessageError = null;
   }
@@ -708,13 +730,19 @@
   }
 
   function openDeleteAgentDialog(agentUserId: string) {
-    if (!agentUsers.some(({ id }) => id === agentUserId)) return;
+    logDeleteConfirmationDiagnostic("agent", agentUserId, "context_action_selected", false);
+    if (!agentUsers.some(({ id }) => id === agentUserId)) {
+      logDeleteConfirmationDiagnostic("agent", agentUserId, "route_rejected_missing_target", false);
+      return;
+    }
     deleteDialogAgentUserId = agentUserId;
     deleteAgentError = null;
     showDeleteAgentDialog = true;
+    logDeleteConfirmationDiagnostic("agent", agentUserId, "route_opening", false);
   }
 
   function closeDeleteAgentDialog() {
+    logDeleteConfirmationDiagnostic("agent", deleteDialogAgentUserId, "route_closing", false);
     showDeleteAgentDialog = false;
     deleteDialogAgentUserId = null;
     deleteAgentError = null;
@@ -731,10 +759,15 @@
   }
 
   function openDeleteChannelDialog(channelId: string) {
-    if (!channels.some(({ channel }) => channel.id === channelId)) return;
+    logDeleteConfirmationDiagnostic("channel", channelId, "context_action_selected", false);
+    if (!channels.some(({ channel }) => channel.id === channelId)) {
+      logDeleteConfirmationDiagnostic("channel", channelId, "route_rejected_missing_target", false);
+      return;
+    }
     deleteDialogChannelId = channelId;
     deleteChannelError = null;
     showDeleteChannelDialog = true;
+    logDeleteConfirmationDiagnostic("channel", channelId, "route_opening", false);
   }
 
   function openSelectedChannelDeleteDialog() {
@@ -743,6 +776,7 @@
   }
 
   function closeDeleteChannelDialog() {
+    logDeleteConfirmationDiagnostic("channel", deleteDialogChannelId, "route_closing", false);
     showDeleteChannelDialog = false;
     deleteDialogChannelId = null;
     deleteChannelError = null;
@@ -882,6 +916,9 @@
     onOpenCreateChannel={openCreateChannelDialog}
     onOpenCreateAgent={() => showCreateAgentDialog = true}
     onOpenDirectMessage={openDirectMessage}
+    onDeleteContextMenuDiagnostic={(target, targetId, stage) => logDeleteConfirmationDiagnostic(
+      target, targetId, stage, false
+    )}
     onOpenDeleteAgent={openDeleteAgentDialog}
     onOpenDeleteChannel={openDeleteChannelDialog}
   />
@@ -966,6 +1003,9 @@
   {isDeletingAgent}
   onClose={closeDeleteAgentDialog}
   onDeleteAgent={deleteAgentUser}
+  onDialogDiagnostic={(stage, dialogOpen) => logDeleteConfirmationDiagnostic(
+    "agent", deleteDialogAgentUserId, stage, dialogOpen
+  )}
 />
 
 <!-- A durable channel gets its own focused working-context form. -->
@@ -987,6 +1027,9 @@
   {isDeletingChannel}
   onClose={closeDeleteChannelDialog}
   onDeleteChannel={deleteChannel}
+  onDialogDiagnostic={(stage, dialogOpen) => logDeleteConfirmationDiagnostic(
+    "channel", deleteDialogChannelId, stage, dialogOpen
+  )}
 />
 
 <!-- A first direct message may optionally receive a durable Codex project context. -->

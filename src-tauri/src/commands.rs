@@ -16,9 +16,9 @@ use crate::{
         GetCodexAvailabilityRequest, GetCodexAvailabilityResponse, InviteAgentToChannelRequest,
         InviteAgentToChannelResponse, ListAgentUsersRequest, ListAgentUsersResponse,
         ListChannelEventsRequest, ListChannelEventsResponse, ListChannelsRequest,
-        ListChannelsResponse, PostChannelMessageRequest, PostChannelMessageResponse,
-        RecheckCodexAvailabilityRequest, RecheckCodexAvailabilityResponse, RetryAgentJobRequest,
-        RetryAgentJobResponse,
+        ListChannelsResponse, LogDeleteConfirmationDiagnosticRequest, PostChannelMessageRequest,
+        PostChannelMessageResponse, RecheckCodexAvailabilityRequest,
+        RecheckCodexAvailabilityResponse, RetryAgentJobRequest, RetryAgentJobResponse,
     },
     runtime::RuntimeManager,
 };
@@ -105,15 +105,34 @@ pub async fn create_channel(
     .await
 }
 
-/// Permanently deletes one inactive workspace channel and its durable contents.
+/// Cancels active work and permanently deletes one workspace channel and its durable contents.
 #[tauri::command]
 pub async fn delete_channel(
     request: DeleteChannelRequest,
     database: State<'_, SqlitePool>,
+    runtime_manager: State<'_, RuntimeManager>,
 ) -> CommandResult<DeleteChannelResponse> {
+    runtime_manager
+        .cancel_workspace_channel(request.channel_id)
+        .await?;
     ChannelService::new(database.inner())
         .delete_channel(request)
         .await
+}
+
+/// Writes a development-only delete-dialog lifecycle marker to Swack's local log.
+#[tauri::command]
+pub async fn log_delete_confirmation_diagnostic(
+    request: LogDeleteConfirmationDiagnosticRequest,
+) -> CommandResult<()> {
+    tracing::debug!(
+        target = ?request.target,
+        target_id = %request.target_id,
+        stage = ?request.stage,
+        dialog_open = request.dialog_open,
+        "Delete confirmation frontend diagnostic"
+    );
+    Ok(())
 }
 
 /// Creates or reopens the unique direct-message channel for one agent user.
@@ -219,8 +238,8 @@ mod tests {
         AppError, CreateAgentUserRequest, CreateChannelRequest, CreateDirectMessageRequest,
         DeleteChannelRequest, GetAgentSessionRequest, GetCodexAvailabilityRequest,
         InviteAgentToChannelRequest, ListAgentUsersRequest, ListChannelEventsRequest,
-        ListChannelsRequest, PostChannelMessageRequest, RecheckCodexAvailabilityRequest,
-        RetryAgentJobRequest,
+        ListChannelsRequest, LogDeleteConfirmationDiagnosticRequest, PostChannelMessageRequest,
+        RecheckCodexAvailabilityRequest, RetryAgentJobRequest,
     };
 
     #[test]
@@ -258,6 +277,29 @@ mod tests {
             "attempt_count": 10
         }))
         .is_err());
+    }
+
+    #[test]
+    fn delete_confirmation_diagnostics_accept_only_their_typed_fields() {
+        assert!(
+            serde_json::from_value::<LogDeleteConfirmationDiagnosticRequest>(json!({
+                "target": "agent",
+                "target_id": "00000000-0000-4000-8000-000000000001",
+                "stage": "context_menu_opened",
+                "dialog_open": false
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<LogDeleteConfirmationDiagnosticRequest>(json!({
+                "target": "agent",
+                "target_id": "00000000-0000-4000-8000-000000000001",
+                "stage": "dialog_opened",
+                "dialog_open": true,
+                "message_text": "do not log this"
+            }))
+            .is_err()
+        );
     }
 
     #[test]
