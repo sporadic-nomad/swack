@@ -17,9 +17,12 @@ database queries.
 
 The repository can insert and list immutable global agent users, create and
 list channels with complete invited-agent summaries, and invite an existing
-agent user to an existing channel. It also atomically creates or reopens one
-private channel-backed direct message per agent. Channel, direct-message, and
-member lists use stable creation or invitation time order with UUID tie-breakers.
+agent user to an existing channel. Public participant summaries include the
+agent's immutable display name, provider, model, and coordination role summary,
+but never private provider-session instructions. It also atomically creates or
+reopens one private channel-backed direct message per agent. Channel,
+direct-message, and member lists use stable creation or invitation time order
+with UUID tie-breakers.
 
 An invitation is one transaction: it verifies the agent user and channel,
 inserts the immutable membership, and creates the matching idle agent session

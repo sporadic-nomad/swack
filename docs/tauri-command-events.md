@@ -41,17 +41,21 @@ The initial commands use empty, unknown-field-rejecting request objects:
 
 The V1 agent-user command surface has exactly two operations:
 
-- `create_agent_user` accepts only `display_name`, `model`, and
-  `instructions`. It removes surrounding Unicode whitespace, preserves all
+- `create_agent_user` accepts only `display_name`, `model`, `role_summary`,
+  and `instructions`. It removes surrounding Unicode whitespace, preserves all
   interior text, validates that each value remains nonblank, and accepts the
   model only when it is exactly `gpt-5.6-luna`, `gpt-5.6-terra`, or
   `gpt-5.6-sol`. Rust then assigns the UUID, UTC creation timestamp, and fixed
   `codex` provider. This immutable-profile write is intentionally allowed while
   Codex is unavailable: it does not start Codex or create a channel membership,
-  session, job, or frontend event. V1 bounds display names to 160 UTF-8 bytes,
-  model identifiers to 256 bytes, and instructions to 32 KiB before either
-  persistence or prompt rendering. Unsupported or malformed models return the
-  existing safe `validation` error and do not write a row.
+  session, job, or frontend event. V1 bounds display names and public role
+  summaries to 160 UTF-8 bytes, model identifiers to 256 bytes, and
+  instructions to 32 KiB before either persistence or prompt rendering.
+  Unsupported or malformed models return the existing safe `validation` error
+  and do not write a row. The short `role_summary` is the public
+  coordination-oriented value included in channel participant summaries;
+  detailed `instructions` are omitted from those summaries and reserved for
+  that agent's provider-session setup.
 - `list_agent_users` accepts an empty request and returns persisted agent users
   in creation-time order with UUID tie-breaking. It remains available while
   Codex is unavailable because it is read-only.

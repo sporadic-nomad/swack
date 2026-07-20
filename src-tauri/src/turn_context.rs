@@ -896,6 +896,7 @@ mod tests {
             display_name: "Reviewer".to_owned(),
             provider: Provider::Codex,
             model: "gpt-5.6-terra".to_owned(),
+            role_summary: "Security-focused reviewer".to_owned(),
             instructions: "Review the code and report findings.".to_owned(),
             created_at: timestamp(2),
         };

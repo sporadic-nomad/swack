@@ -309,6 +309,9 @@ pub struct AgentUser {
     pub display_name: String,
     pub provider: Provider,
     pub model: String,
+    /// A short, immutable coordination role visible to other channel participants.
+    pub role_summary: String,
+    /// Detailed immutable persona instructions, private to this agent's provider session.
     pub instructions: String,
     pub created_at: Timestamp,
 }
@@ -320,6 +323,7 @@ pub struct AgentUserSummary {
     pub display_name: String,
     pub provider: Provider,
     pub model: String,
+    pub role_summary: String,
 }
 
 impl From<&AgentUser> for AgentUserSummary {
@@ -329,6 +333,7 @@ impl From<&AgentUser> for AgentUserSummary {
             display_name: agent_user.display_name.clone(),
             provider: agent_user.provider,
             model: agent_user.model.clone(),
+            role_summary: agent_user.role_summary.clone(),
         }
     }
 }
@@ -729,6 +734,7 @@ pub struct ChannelEventPage {
 pub struct CreateAgentUserRequest {
     pub display_name: String,
     pub model: String,
+    pub role_summary: String,
     pub instructions: String,
 }
 

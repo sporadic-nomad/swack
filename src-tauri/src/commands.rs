@@ -318,6 +318,7 @@ mod tests {
         let valid_request = json!({
             "display_name": "Review agent",
             "model": "gpt-5.6-terra",
+            "role_summary": "Security-focused reviewer",
             "instructions": "Review the requested changes."
         });
         assert!(serde_json::from_value::<CreateAgentUserRequest>(valid_request).is_ok());
@@ -330,6 +331,7 @@ mod tests {
             let mut request = json!({
                 "display_name": "Review agent",
                 "model": "gpt-5.6-terra",
+                "role_summary": "Security-focused reviewer",
                 "instructions": "Review the requested changes."
             });
             request[client_owned_field.0] = client_owned_field.1;

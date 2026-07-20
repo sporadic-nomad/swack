@@ -3327,6 +3327,7 @@ mod tests {
             display_name: display_name.to_owned(),
             provider: Provider::Codex,
             model: "gpt-5.6-terra".to_owned(),
+            role_summary: "Pragmatic implementation partner".to_owned(),
             instructions: "Review the requested changes.".to_owned(),
             created_at: Timestamp::now().expect("current timestamp should be persistable"),
         };

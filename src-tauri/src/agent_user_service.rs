@@ -14,6 +14,8 @@ use crate::{
 /// Bound immutable fields before they reach SQLite or a rendered provider prompt.
 pub(crate) const MAX_AGENT_USER_DISPLAY_NAME_LENGTH: usize = 160;
 pub(crate) const MAX_AGENT_USER_MODEL_LENGTH: usize = 256;
+/// Maximum UTF-8 byte length for a public agent coordination role.
+pub(crate) const MAX_AGENT_USER_ROLE_SUMMARY_LENGTH: usize = 160;
 pub(crate) const MAX_AGENT_USER_INSTRUCTIONS_LENGTH: usize = 32_000;
 
 const SUPPORTED_AGENT_USER_MODELS: [&str; 3] = ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"];
@@ -78,6 +80,7 @@ impl<'a> AgentUserService<'a> {
 struct NewAgentUser {
     display_name: String,
     model: String,
+    role_summary: String,
     instructions: String,
 }
 
@@ -94,6 +97,11 @@ impl NewAgentUser {
                 MAX_AGENT_USER_MODEL_LENGTH,
                 "The agent user model is invalid.",
             )?,
+            role_summary: normalize_required_text(
+                request.role_summary,
+                MAX_AGENT_USER_ROLE_SUMMARY_LENGTH,
+                "The agent user role summary is invalid.",
+            )?,
             instructions: normalize_required_text(
                 request.instructions,
                 MAX_AGENT_USER_INSTRUCTIONS_LENGTH,
@@ -108,6 +116,7 @@ impl NewAgentUser {
             display_name: self.display_name,
             provider: Provider::Codex,
             model: validate_model_identifier(&self.model)?,
+            role_summary: self.role_summary,
             instructions: self.instructions,
             created_at: Timestamp::now()?,
         })
@@ -142,6 +151,11 @@ pub(crate) fn validate_durable_agent_user(agent_user: &AgentUser) -> AppResult<(
         "The agent user display name is invalid.",
     )?;
     validate_model_identifier(&agent_user.model)?;
+    validate_normalized_required_text(
+        &agent_user.role_summary,
+        MAX_AGENT_USER_ROLE_SUMMARY_LENGTH,
+        "The agent user role summary is invalid.",
+    )?;
     validate_normalized_required_text(
         &agent_user.instructions,
         MAX_AGENT_USER_INSTRUCTIONS_LENGTH,
@@ -200,12 +214,17 @@ mod tests {
         let (_temporary_directory, pool) = open_test_database().await;
         let service = AgentUserService::new(&pool);
 
+        let mut blank_role_summary =
+            valid_request("Review agent", "gpt-5.6-terra", "Review the changes.");
+        blank_role_summary.role_summary = " \n\u{2003}\t ".to_owned();
+
         for request in [
             valid_request("   ", "gpt-5.6-terra", "Review the changes."),
             valid_request("Review agent", "\u{2003}\n\t", "Review the changes."),
             valid_request("Review agent", "--unsafe-model", "Review the changes."),
             valid_request("Review agent", "gpt-5\n-codex", "Review the changes."),
             valid_request("Review agent", "gpt-5.6-terra", " \n\u{2003}\t "),
+            blank_role_summary,
         ] {
             let error = service
                 .create_agent_user(request)
@@ -252,6 +271,15 @@ mod tests {
                 ),
                 "The agent user instructions are invalid.",
             ),
+            (
+                valid_request_with_role(
+                    "Review agent",
+                    "gpt-5.6-terra",
+                    "Review the changes.",
+                    &"🦀".repeat(41),
+                ),
+                "The agent user role summary is invalid.",
+            ),
         ] {
             assert_eq!(
                 service
@@ -266,6 +294,21 @@ mod tests {
             .await
             .expect("the rejected profiles must not be stored")
             .is_empty());
+
+        let max_length_role = service
+            .create_agent_user(valid_request_with_role(
+                "Review agent",
+                "gpt-5.6-terra",
+                "Review the changes.",
+                &"🦀".repeat(40),
+            ))
+            .await
+            .expect("a role summary exactly 160 UTF-8 bytes long should persist")
+            .agent_user;
+        assert_eq!(
+            max_length_role.role_summary.len(),
+            MAX_AGENT_USER_ROLE_SUMMARY_LENGTH
+        );
     }
 
     #[tokio::test]
@@ -349,16 +392,19 @@ mod tests {
         let (_temporary_directory, pool) = open_test_database().await;
         let service = AgentUserService::new(&pool);
 
+        let mut request = valid_request(
+            "Review agent",
+            "gpt-5.6-terra",
+            "Review the requested changes.",
+        );
+        request.role_summary = "  Security-focused reviewer  ".to_owned();
         let created = service
-            .create_agent_user(valid_request(
-                "Review agent",
-                "gpt-5.6-terra",
-                "Review the requested changes.",
-            ))
+            .create_agent_user(request)
             .await
             .expect("creating an immutable persona must not require Codex availability")
             .agent_user;
         assert_eq!(created.model, "gpt-5.6-terra");
+        assert_eq!(created.role_summary, "Security-focused reviewer");
         assert_eq!(
             service
                 .list_agent_users(ListAgentUsersRequest {})
@@ -479,9 +525,24 @@ mod tests {
         model: &str,
         instructions: &str,
     ) -> CreateAgentUserRequest {
+        valid_request_with_role(
+            display_name,
+            model,
+            instructions,
+            "Pragmatic implementation partner",
+        )
+    }
+
+    fn valid_request_with_role(
+        display_name: &str,
+        model: &str,
+        instructions: &str,
+        role_summary: &str,
+    ) -> CreateAgentUserRequest {
         CreateAgentUserRequest {
             display_name: display_name.to_owned(),
             model: model.to_owned(),
+            role_summary: role_summary.to_owned(),
             instructions: instructions.to_owned(),
         }
     }

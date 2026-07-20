@@ -3196,6 +3196,7 @@ mod tests {
                 display_name: "Runtime agent".to_owned(),
                 provider: Provider::Codex,
                 model: "gpt-5.6-terra".to_owned(),
+                role_summary: "Runtime test agent".to_owned(),
                 instructions: "Run tests.".to_owned(),
                 created_at: Timestamp::now().unwrap(),
             };
@@ -3231,6 +3232,7 @@ mod tests {
                 display_name: "Parallel agent".to_owned(),
                 provider: Provider::Codex,
                 model: "gpt-5.6-terra".to_owned(),
+                role_summary: "Parallel runtime test agent".to_owned(),
                 instructions: "Run tests.".to_owned(),
                 created_at: Timestamp::now().unwrap(),
             };

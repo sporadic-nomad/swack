@@ -1,6 +1,7 @@
 # T04 — Add public agent role summaries
 
-**Status:** not started  
+**Status:** complete
+
 **Depends on:** T01
 
 ## Goal
@@ -21,3 +22,10 @@ Make each agent's short, public coordination role durable and immutable.
 - Creation rejects blank and over-byte-limit summaries before persistence.
 - Reads expose role summaries in public agent summaries, never another
   agent's private instructions.
+
+## Completion note
+
+2026-07-20: Agent users now persist an immutable `role_summary`, which is
+trimmed and validated as required text up to 160 UTF-8 bytes before writing.
+Channel and direct-message member summaries expose that public role without
+including the agent's private persona instructions.

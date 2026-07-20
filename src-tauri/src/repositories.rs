@@ -321,13 +321,14 @@ impl AgentSessionTransition {
 /// No update or delete repository operation exists for agent users in V1.
 pub async fn insert_agent_user(pool: &SqlitePool, agent_user: &AgentUser) -> AppResult<()> {
     sqlx::query(
-        "INSERT INTO agent_users (id, display_name, provider, model, instructions, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO agent_users (id, display_name, provider, model, role_summary, instructions, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(agent_user.id.to_string())
     .bind(&agent_user.display_name)
     .bind(provider_to_sql(agent_user.provider))
     .bind(&agent_user.model)
+    .bind(&agent_user.role_summary)
     .bind(&agent_user.instructions)
     .bind(agent_user.created_at.as_datetime())
     .execute(pool)
@@ -340,7 +341,7 @@ pub async fn insert_agent_user(pool: &SqlitePool, agent_user: &AgentUser) -> App
 /// Lists active global agent users in creation order, with UUID order as a stable tie-breaker.
 pub async fn list_agent_users(pool: &SqlitePool) -> AppResult<Vec<AgentUser>> {
     let rows = sqlx::query(
-        "SELECT id, display_name, provider, model, instructions, created_at \
+        "SELECT id, display_name, provider, model, role_summary, instructions, created_at \
          FROM agent_users \
          WHERE is_deleted = 0 \
          ORDER BY created_at ASC, id ASC",
@@ -358,7 +359,7 @@ pub async fn list_agent_users(pool: &SqlitePool) -> AppResult<Vec<AgentUser>> {
 /// so the provider receives the stored display name, model, and instructions.
 pub async fn get_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId) -> AppResult<AgentUser> {
     let row = sqlx::query(
-        "SELECT id, display_name, provider, model, instructions, created_at \
+        "SELECT id, display_name, provider, model, role_summary, instructions, created_at \
          FROM agent_users \
          WHERE id = ? AND is_deleted = 0",
     )
@@ -655,6 +656,7 @@ async fn list_channels_in_transaction(
              agent_users.display_name AS agent_user_display_name, \
              agent_users.provider AS agent_user_provider, \
              agent_users.model AS agent_user_model, \
+             agent_users.role_summary AS agent_user_role_summary, \
              agent_sessions.id AS agent_session_id, \
              agent_sessions.status AS agent_session_status \
          FROM channels \
@@ -731,6 +733,7 @@ async fn list_direct_messages_in_transaction(
              agent_users.display_name AS agent_user_display_name, \
              agent_users.provider AS agent_user_provider, \
              agent_users.model AS agent_user_model, \
+             agent_users.role_summary AS agent_user_role_summary, \
              agent_sessions.id AS agent_session_id, \
              agent_sessions.status AS agent_session_status \
          FROM direct_messages \
@@ -756,6 +759,7 @@ async fn list_direct_messages_in_transaction(
                 display_name: decode_string(row, "agent_user_display_name")?,
                 provider: decode_provider(row, "agent_user_provider")?,
                 model: decode_string(row, "agent_user_model")?,
+                role_summary: decode_string(row, "agent_user_role_summary")?,
             };
             let member = decode_member_summary(row)?.ok_or_else(AppError::internal)?;
 
@@ -1138,6 +1142,7 @@ pub async fn list_channel_member_summaries(
              agent_users.display_name AS agent_user_display_name, \
              agent_users.provider AS agent_user_provider, \
              agent_users.model AS agent_user_model, \
+             agent_users.role_summary AS agent_user_role_summary, \
              agent_sessions.id AS agent_session_id, \
              agent_sessions.status AS agent_session_status \
          FROM channel_agent_members \
@@ -2267,6 +2272,7 @@ fn decode_agent_user(row: &SqliteRow) -> AppResult<AgentUser> {
         display_name: decode_string(row, "display_name")?,
         provider: decode_provider(row, "provider")?,
         model: decode_string(row, "model")?,
+        role_summary: decode_string(row, "role_summary")?,
         instructions: decode_string(row, "instructions")?,
         created_at: decode_timestamp(row, "created_at")?,
     })
@@ -2302,6 +2308,7 @@ fn decode_member_summary(row: &SqliteRow) -> AppResult<Option<ChannelMemberSumma
         display_name: decode_string(row, "agent_user_display_name")?,
         provider: decode_provider(row, "agent_user_provider")?,
         model: decode_string(row, "agent_user_model")?,
+        role_summary: decode_string(row, "agent_user_role_summary")?,
     };
 
     Ok(Some(ChannelMemberSummary {
@@ -2640,6 +2647,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn current_member_summaries_expose_public_roles_without_private_instructions() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let channel = new_channel("Public roles", "/workspace/public-roles", 1);
+        let mut agent = agent_user("Security reviewer", 1);
+        agent.role_summary = "Security-focused reviewer".to_owned();
+        agent.instructions = "Private: inspect deployment credentials.".to_owned();
+        let joined_at = timestamp(2);
+        let session_id = AgentSessionId::new();
+
+        insert_channel(&pool, &channel)
+            .await
+            .expect("channel should insert");
+        insert_agent_user(&pool, &agent)
+            .await
+            .expect("agent should insert");
+        sqlx::query(
+            "INSERT INTO channel_agent_members (channel_id, agent_user_id, joined_at) \
+             VALUES (?, ?, ?)",
+        )
+        .bind(channel.id.to_string())
+        .bind(agent.id.to_string())
+        .bind(joined_at.as_datetime())
+        .execute(&pool)
+        .await
+        .expect("membership should insert through the current schema");
+        sqlx::query(
+            "INSERT INTO agent_sessions ( \
+                 id, channel_id, agent_user_id, provider_session_id, status, \
+                 last_delivered_message_seq, last_processed_activity_seq, \
+                 last_completed_turn_seq, created_at, updated_at \
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(session_id.to_string())
+        .bind(channel.id.to_string())
+        .bind(agent.id.to_string())
+        .bind(Option::<String>::None)
+        .bind("idle")
+        .bind(0_i64)
+        .bind(0_i64)
+        .bind(Option::<i64>::None)
+        .bind(joined_at.as_datetime())
+        .bind(joined_at.as_datetime())
+        .execute(&pool)
+        .await
+        .expect("current-schema session should insert");
+
+        let members = list_channel_member_summaries(&pool, channel.id)
+            .await
+            .expect("current member summaries should load");
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].agent_user.role_summary, agent.role_summary);
+        assert_eq!(members[0].agent_session_id, session_id);
+
+        let public_member = serde_json::to_value(&members[0].agent_user)
+            .expect("member summaries should serialize");
+        assert!(
+            public_member.get("instructions").is_none(),
+            "a public participant summary must not expose private persona instructions"
+        );
+    }
+
+    #[tokio::test]
     async fn channels_list_with_stable_member_summaries_and_idle_sessions() {
         let (_temporary_directory, pool) = open_repository_test_database().await;
         let first_channel = new_channel("First", "/workspace/first", 1);
@@ -2714,6 +2783,16 @@ mod tests {
         assert_eq!(
             first_member_summary.session_status,
             AgentSessionStatus::Idle
+        );
+        assert_eq!(
+            first_member_summary.agent_user.role_summary, first_agent.role_summary,
+            "channel participant data must expose the agent's public role"
+        );
+        let public_member = serde_json::to_value(&first_member_summary.agent_user)
+            .expect("member summaries should serialize");
+        assert!(
+            public_member.get("instructions").is_none(),
+            "channel participant data must not expose private persona instructions"
         );
         assert!(
             channels
@@ -3412,6 +3491,7 @@ mod tests {
             display_name: display_name.to_owned(),
             provider: Provider::Codex,
             model: "gpt-5.6-terra".to_owned(),
+            role_summary: "Pragmatic implementation partner".to_owned(),
             instructions: "Implement the requested task.".to_owned(),
             created_at: timestamp(timestamp_second),
         }
