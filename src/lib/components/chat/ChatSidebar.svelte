@@ -9,7 +9,11 @@
     selectedChannelId: string | null;
     isLoadingWorkspace: boolean;
     codexAvailable: boolean;
+    sidebarWidth: number;
+    sidebarMinWidth: number;
+    sidebarMaxWidth: number;
     onSelectChannel: (channelId: string) => void;
+    onResizeSidebar: (width: number) => void;
     onReloadWorkspace: () => void;
     onOpenCreateChannel: () => void;
     onOpenCreateAgent: () => void;
@@ -23,7 +27,11 @@
     selectedChannelId,
     isLoadingWorkspace,
     codexAvailable,
+    sidebarWidth,
+    sidebarMinWidth,
+    sidebarMaxWidth,
     onSelectChannel,
+    onResizeSidebar,
     onReloadWorkspace,
     onOpenCreateChannel,
     onOpenCreateAgent,
@@ -31,9 +39,62 @@
   }: Props = $props();
 
   // Navigation only: durable selection and reload behavior stay in the route.
+  let sidebarElement = $state<HTMLElement | undefined>(undefined);
+  let isResizing = $state(false);
+
+  function clampSidebarWidth(width: number): number {
+    return Math.min(sidebarMaxWidth, Math.max(sidebarMinWidth, width));
+  }
+
+  function resizeFromPointer(event: PointerEvent) {
+    if (!sidebarElement) return;
+    const sidebarLeft = sidebarElement.getBoundingClientRect().left;
+    onResizeSidebar(clampSidebarWidth(event.clientX - sidebarLeft));
+  }
+
+  function startResize(event: PointerEvent) {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    const resizeHandle = event.currentTarget as HTMLElement | null;
+    if (!resizeHandle) return;
+    isResizing = true;
+    resizeHandle.setPointerCapture(event.pointerId);
+    resizeFromPointer(event);
+    event.preventDefault();
+  }
+
+  function moveResize(event: PointerEvent) {
+    if (isResizing) resizeFromPointer(event);
+  }
+
+  function finishResize(event: PointerEvent) {
+    const resizeHandle = event.currentTarget as HTMLElement | null;
+    isResizing = false;
+    if (resizeHandle?.hasPointerCapture(event.pointerId)) {
+      resizeHandle.releasePointerCapture(event.pointerId);
+    }
+  }
+
+  function resizeFromKeyboard(event: KeyboardEvent) {
+    const step = 20;
+    let nextWidth: number | null = null;
+
+    if (event.key === "ArrowLeft") nextWidth = sidebarWidth - step;
+    else if (event.key === "ArrowRight") nextWidth = sidebarWidth + step;
+    else if (event.key === "Home") nextWidth = sidebarMinWidth;
+    else if (event.key === "End") nextWidth = sidebarMaxWidth;
+    else return;
+
+    event.preventDefault();
+    onResizeSidebar(clampSidebarWidth(nextWidth));
+  }
+
+  function resizeFromRange(event: Event) {
+    const resizeHandle = event.currentTarget as HTMLInputElement | null;
+    if (resizeHandle) onResizeSidebar(clampSidebarWidth(Number(resizeHandle.value)));
+  }
 </script>
 
-<aside class="sidebar" aria-label="Workspace navigation">
+<aside class="sidebar" aria-label="Workspace navigation" bind:this={sidebarElement}>
   <!-- Workspace identity and durable workspace reload control. -->
   <div class="workspace-heading">
     <button class="workspace-button" aria-label="Open workspace menu">
@@ -143,4 +204,23 @@
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
     </button>
   </div>
+
+  <!-- Pointer and keyboard resize control for the desktop navigation column. -->
+  <input
+    class:resizing={isResizing}
+    class="sidebar-resize-handle"
+    type="range"
+    aria-label="Resize sidebar"
+    aria-valuetext={`${sidebarWidth} pixels`}
+    min={sidebarMinWidth}
+    max={sidebarMaxWidth}
+    step="1"
+    value={sidebarWidth}
+    onpointerdown={startResize}
+    onpointermove={moveResize}
+    onpointerup={finishResize}
+    onpointercancel={finishResize}
+    onkeydown={resizeFromKeyboard}
+    oninput={resizeFromRange}
+  />
 </aside>

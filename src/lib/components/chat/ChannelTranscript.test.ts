@@ -80,6 +80,7 @@ function props(overrides = {}) {
     isLoadingTranscript: false,
     hasOlderTranscriptEvents: false,
     isLoadingEarlierTranscript: false,
+    scrollToLatestMessageRequest: 0,
     onRecheckAvailability: vi.fn(),
     onLoadEarlierTranscript: vi.fn(),
     ...overrides
@@ -123,6 +124,20 @@ describe("ChannelTranscript", () => {
     expect(screen.queryByText("Loading saved history…")).toBeNull();
     expect(screen.getByText(messageEvent.text).closest("article")).toBe(message);
     expect(messageList!.scrollTop).toBe(128);
+  });
+
+  it("scrolls to a newly posted local message when requested", async () => {
+    const { rerender } = render(ChannelTranscript, { props: props() });
+    const messagesArea = document.querySelector<HTMLElement>(".messages-area");
+    const scrollTo = vi.fn();
+
+    expect(messagesArea).not.toBeNull();
+    Object.defineProperty(messagesArea!, "scrollHeight", { configurable: true, value: 480 });
+    messagesArea!.scrollTo = scrollTo;
+
+    await rerender(props({ scrollToLatestMessageRequest: 1 }));
+
+    expect(scrollTo).toHaveBeenCalledWith({ top: 480, behavior: "smooth" });
   });
 
   it("shows loading copy for an initial empty transcript read", () => {

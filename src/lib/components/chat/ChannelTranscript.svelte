@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import type { AppError, ChannelEvent, ChannelMemberSummary, ChannelSummary, CodexAvailability } from "$lib/tauri-client";
   import { colorFor, formatTime, initials } from "./chat-ui";
 
@@ -16,6 +17,7 @@
     isLoadingTranscript: boolean;
     hasOlderTranscriptEvents: boolean;
     isLoadingEarlierTranscript: boolean;
+    scrollToLatestMessageRequest: number;
     onRecheckAvailability: () => void;
     onLoadEarlierTranscript: () => void;
   };
@@ -34,6 +36,7 @@
     isLoadingTranscript,
     hasOlderTranscriptEvents,
     isLoadingEarlierTranscript,
+    scrollToLatestMessageRequest,
     onRecheckAvailability,
     onLoadEarlierTranscript
   }: Props = $props();
@@ -71,9 +74,22 @@
   }
 
   let workingAgentLabel = $derived(workingLabel(workingAgentSessionIds));
+  let messagesArea = $state<HTMLElement | undefined>(undefined);
+
+  async function scrollToLatestMessage(request: number) {
+    // The canonical transcript update is applied asynchronously, so wait for
+    // the message node and scroll height to be current before moving the view.
+    await tick();
+    if (request !== scrollToLatestMessageRequest || !messagesArea) return;
+    messagesArea.scrollTo({ top: messagesArea.scrollHeight, behavior: "smooth" });
+  }
+
+  $effect(() => {
+    if (scrollToLatestMessageRequest > 0) void scrollToLatestMessage(scrollToLatestMessageRequest);
+  });
 </script>
 
-<div class="messages-area">
+<div class="messages-area" bind:this={messagesArea}>
   <!-- Safe request errors and read-only availability guidance. -->
   {#if appError}
     <div class="app-error" role="alert">{appError.message}</div>

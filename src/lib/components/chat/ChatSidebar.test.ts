@@ -1,8 +1,10 @@
-import { fireEvent, render, screen } from "@testing-library/svelte";
-import { describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import ChatSidebar from "./ChatSidebar.svelte";
 
 describe("ChatSidebar", () => {
+  afterEach(cleanup);
+
   it("opens an agent's direct-message flow from the direct-message list", async () => {
     const onOpenCreateChannel = vi.fn();
     const onOpenCreateAgent = vi.fn();
@@ -22,7 +24,11 @@ describe("ChatSidebar", () => {
         selectedChannelId: null,
         isLoadingWorkspace: false,
         codexAvailable: false,
+        sidebarWidth: 252,
+        sidebarMinWidth: 200,
+        sidebarMaxWidth: 480,
         onSelectChannel: vi.fn(),
+        onResizeSidebar: vi.fn(),
         onReloadWorkspace: vi.fn(),
         onOpenCreateChannel,
         onOpenCreateAgent,
@@ -50,5 +56,58 @@ describe("ChatSidebar", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "Message Luna" }));
     expect(onOpenDirectMessage).toHaveBeenCalledWith("agent-luna");
+  });
+
+  it("resizes from its keyboard-accessible range control", async () => {
+    const onResizeSidebar = vi.fn();
+    render(ChatSidebar, {
+      props: {
+        channels: [],
+        directMessages: [],
+        agentUsers: [],
+        selectedChannelId: null,
+        isLoadingWorkspace: false,
+        codexAvailable: false,
+        sidebarWidth: 252,
+        sidebarMinWidth: 200,
+        sidebarMaxWidth: 480,
+        onSelectChannel: vi.fn(),
+        onResizeSidebar,
+        onReloadWorkspace: vi.fn(),
+        onOpenCreateChannel: vi.fn(),
+        onOpenCreateAgent: vi.fn(),
+        onOpenDirectMessage: vi.fn()
+      }
+    });
+
+    const resizeControl = screen.getByRole("slider", { name: "Resize sidebar" });
+    expect((resizeControl as HTMLInputElement).value).toBe("252");
+
+    await fireEvent.keyDown(resizeControl, { key: "ArrowRight" });
+    await fireEvent.keyDown(resizeControl, { key: "Home" });
+    await fireEvent.keyDown(resizeControl, { key: "End" });
+
+    expect(onResizeSidebar).toHaveBeenNthCalledWith(1, 272);
+    expect(onResizeSidebar).toHaveBeenNthCalledWith(2, 200);
+    expect(onResizeSidebar).toHaveBeenNthCalledWith(3, 480);
+
+    const sidebar = resizeControl.closest("aside");
+    expect(sidebar).not.toBeNull();
+    Object.defineProperty(sidebar!, "getBoundingClientRect", {
+      configurable: true,
+      value: () => ({ left: 0 })
+    });
+    Object.defineProperties(resizeControl, {
+      setPointerCapture: { configurable: true, value: vi.fn() },
+      hasPointerCapture: { configurable: true, value: vi.fn(() => true) },
+      releasePointerCapture: { configurable: true, value: vi.fn() }
+    });
+
+    resizeControl.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0, clientX: 300 }));
+    resizeControl.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 360 }));
+    resizeControl.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+
+    expect(onResizeSidebar).toHaveBeenNthCalledWith(4, 300);
+    expect(onResizeSidebar).toHaveBeenNthCalledWith(5, 360);
   });
 });

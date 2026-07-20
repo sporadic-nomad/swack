@@ -5,11 +5,14 @@ button, input, textarea { font: inherit; }
 button { border: 0; cursor: pointer; }
 svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
 
-.app-shell { width: 100vw; height: 100vh; height: 100dvh; min-height: 0; display: grid; grid-template-columns: 252px minmax(440px, 1fr); overflow: hidden; background: #fff; }
-.app-shell.members-open { grid-template-columns: 252px minmax(440px, 1fr) 268px; }
+.app-shell { --sidebar-width: 252px; width: 100vw; height: 100vh; height: 100dvh; min-height: 0; display: grid; grid-template-columns: var(--sidebar-width) minmax(440px, 1fr); overflow: hidden; background: #fff; }
+.app-shell.members-open { grid-template-columns: var(--sidebar-width) minmax(440px, 1fr) 268px; }
 
 /* ChatSidebar.svelte */
-.sidebar { position: relative; min-height: 0; display: flex; flex-direction: column; overflow: hidden; color: #f7f3fb; background: #3d1f4d; padding: 17px 12px 12px; }
+.sidebar { position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; color: #f7f3fb; background: #3d1f4d; padding: 17px 12px 12px; }
+.sidebar-resize-handle { position: absolute; z-index: 2; top: 0; right: -5px; width: 10px; height: 100%; margin: 0; border: 0; border-radius: 0; padding: 0; appearance: none; -webkit-appearance: none; cursor: col-resize; touch-action: none; background: transparent; }
+.sidebar-resize-handle:hover, .sidebar-resize-handle:focus-visible, .sidebar-resize-handle.resizing { background: linear-gradient(to right, transparent 4px, #a47cb1 4px 6px, transparent 6px); }
+.sidebar-resize-handle:focus-visible { outline: 2px solid #d7b8e1; outline-offset: -2px; }
 .workspace-heading { display: flex; align-items: center; justify-content: space-between; padding: 0 4px 17px 6px; }
 .workspace-button, .new-message { color: white; background: transparent; }
 .workspace-button { display: flex; align-items: center; gap: 9px; font-size: 17px; font-weight: 730; letter-spacing: -.02em; }
@@ -209,5 +212,5 @@ textarea::placeholder { color: #95919a; }
 .retrying-job { color: #77717d; font-size: 10px; }
 
 /* Responsive layout for all chat regions. */
-@media (max-width: 1000px) { .app-shell, .app-shell.members-open { grid-template-columns: 225px minmax(0, 1fr); }.members-panel { position: absolute; z-index: 4; right: 0; top: 0; width: 268px; box-shadow: -8px 0 28px rgba(33,20,42,.12); }.messages-area { padding-right: 34px; padding-left: 34px; }.day-divider { margin-right: -34px; margin-left: -34px; } }
+@media (max-width: 1000px) { .app-shell, .app-shell.members-open { grid-template-columns: 225px minmax(0, 1fr); }.sidebar-resize-handle { display: none; }.members-panel { position: absolute; z-index: 4; right: 0; top: 0; width: 268px; box-shadow: -8px 0 28px rgba(33,20,42,.12); }.messages-area { padding-right: 34px; padding-left: 34px; }.day-divider { margin-right: -34px; margin-left: -34px; } }
 @media (max-width: 680px) { .app-shell, .app-shell.members-open { grid-template-columns: 64px minmax(0, 1fr); }.sidebar { padding: 15px 8px; }.workspace-heading { justify-content: center; padding: 0 0 17px; }.workspace-button > span:not(.workspace-mark), .workspace-button svg, .new-message, .nav-item { display: none; }.primary-nav { display: block; }.sidebar-divider { margin: 0 -8px 16px; }.section-heading { justify-content: center; padding: 0 0 6px; }.section-title { font-size: 0; }.section-title svg { width: 15px; height: 15px; }.add-channel-control, .add-agent-control { display: grid; flex: none; width: 26px; height: 26px; }.channel, .dm { justify-content: center; padding: 5px; font-size: 0; }.channel .hash { font-size: 20px; }.unread, .presence { display: none; }.direct-section { padding-top: 4px; }.prototype-note { display: none; }.profile-row { padding-top: 9px; }.profile-button { justify-content: center; padding: 6px 0; }.profile-copy, .profile-button svg { display: none; }.channel-header { min-height: 68px; padding: 0 17px; }.channel-title p, .header-rule, .icon-button:nth-of-type(n+2) { display: none; }.channel-title h1 { font-size: 15px; }.messages-area { padding: 30px 19px 15px; }.day-divider { margin: 0 -19px 19px; }.welcome-block h2 { font-size: 19px; }.invite-agent-dialog, .create-agent-dialog, .create-channel-dialog, .direct-message-dialog { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); padding: 14px; }.composer-wrap { padding: 8px 14px 12px; }.format-tools button:nth-of-type(n+3), .toolbar-line { display: none; }.member-stack .mini-avatar:not(:first-child) { display: none; }.members-panel { position: fixed; width: calc(100vw - 64px); } }

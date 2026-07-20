@@ -34,7 +34,11 @@
   // state, and event reconciliation. Child components render typed inputs and
   // report user intent through callbacks; they do not talk to Tauri directly.
   const selectedChannelStorageKey = "swack.selected-channel-id";
+  const sidebarWidthStorageKey = "swack.sidebar-width";
   const transcriptPageSize = 100;
+  const defaultSidebarWidth = 252;
+  const minimumSidebarWidth = 200;
+  const maximumSidebarWidth = 480;
 
   // Canonical data returned by Tauri commands. `transcriptMembers` and
   // `sessions` are valid only after the selected channel has loaded.
@@ -80,6 +84,10 @@
   let hasLoadedChannelDetails = $state(false);
   let olderTranscriptCursor = $state<number | null>(null);
   let hasOlderTranscriptEvents = $state(false);
+  let sidebarWidth = $state(defaultSidebarWidth);
+  // Incremented only after this user has successfully posted to the currently
+  // open channel. The transcript consumes it as a one-shot bottom-scroll cue.
+  let scrollToLatestMessageRequest = $state(0);
 
   // Generations discard late async responses after reconnects or channel switches.
   let workspaceLoadGeneration = 0;
@@ -253,6 +261,12 @@
   function persistSelectedChannel(channelId: string | null) {
     if (channelId) window.localStorage.setItem(selectedChannelStorageKey, channelId);
     else window.localStorage.removeItem(selectedChannelStorageKey);
+  }
+
+  function resizeSidebar(width: number) {
+    const constrainedWidth = Math.min(maximumSidebarWidth, Math.max(minimumSidebarWidth, width));
+    sidebarWidth = constrainedWidth;
+    window.localStorage.setItem(sidebarWidthStorageKey, String(constrainedWidth));
   }
 
   async function loadActiveChannel(
@@ -543,6 +557,12 @@
         ...Object.fromEntries(response.jobs.map((job) => [job.id, jobDisplayFromJob(job)]))
       };
       await loadActiveChannel(requestChannelId);
+      if (selectedChannelId !== requestChannelId) return false;
+
+      // Wait until the canonical read has rendered the saved message before
+      // asking the transcript to reveal it. Reconciliations and agent output
+      // do not change this value, so they preserve a reader's scroll position.
+      scrollToLatestMessageRequest += 1;
       return true;
     } catch (error) {
       if (selectedChannelId === requestChannelId) appError = toSafeAppError(error);
@@ -665,6 +685,12 @@
     // Reconnect and visibility changes both re-read the durable source of truth.
     if (window.matchMedia("(max-width: 680px)").matches) showMembers = false;
 
+    const savedSidebarWidth = window.localStorage.getItem(sidebarWidthStorageKey);
+    if (savedSidebarWidth !== null) {
+      const parsedSidebarWidth = Number(savedSidebarWidth);
+      if (Number.isFinite(parsedSidebarWidth)) resizeSidebar(parsedSidebarWidth);
+    }
+
     let disposed = false;
     let unlisten: (() => void) | undefined;
     const reconnect = () => void loadWorkspace();
@@ -699,7 +725,11 @@
   <meta name="description" content="A calm place for your team to talk." />
 </svelte:head>
 
-<main class:members-open={showMembers} class="app-shell">
+<main
+  class:members-open={showMembers}
+  class="app-shell"
+  style={`--sidebar-width: ${sidebarWidth}px`}
+>
   <!-- Workspace navigation: channel selection and agent-user overview. -->
   <ChatSidebar
     {channels}
@@ -708,7 +738,11 @@
     {selectedChannelId}
     {isLoadingWorkspace}
     {codexAvailable}
+    {sidebarWidth}
+    sidebarMinWidth={minimumSidebarWidth}
+    sidebarMaxWidth={maximumSidebarWidth}
     onSelectChannel={(channelId) => void selectChannel(channelId)}
+    onResizeSidebar={resizeSidebar}
     onReloadWorkspace={() => void loadWorkspace()}
     onOpenCreateChannel={openCreateChannelDialog}
     onOpenCreateAgent={() => showCreateAgentDialog = true}
@@ -744,6 +778,7 @@
       {isLoadingTranscript}
       {hasOlderTranscriptEvents}
       {isLoadingEarlierTranscript}
+      {scrollToLatestMessageRequest}
       onRecheckAvailability={() => void recheckAvailability()}
       onLoadEarlierTranscript={() => void loadEarlierTranscript()}
     />
