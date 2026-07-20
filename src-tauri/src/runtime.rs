@@ -3097,7 +3097,7 @@ mod tests {
                 id: AgentUserId::new(),
                 display_name: "Runtime agent".to_owned(),
                 provider: Provider::Codex,
-                model: "gpt-5-codex".to_owned(),
+                model: "gpt-5.6-terra".to_owned(),
                 instructions: "Run tests.".to_owned(),
                 created_at: Timestamp::now().unwrap(),
             };
@@ -3132,7 +3132,7 @@ mod tests {
                 id: AgentUserId::new(),
                 display_name: "Parallel agent".to_owned(),
                 provider: Provider::Codex,
-                model: "gpt-5-codex".to_owned(),
+                model: "gpt-5.6-terra".to_owned(),
                 instructions: "Run tests.".to_owned(),
                 created_at: Timestamp::now().unwrap(),
             };

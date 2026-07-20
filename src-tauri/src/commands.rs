@@ -49,11 +49,10 @@ pub async fn recheck_codex_availability(
 #[tauri::command]
 pub async fn create_agent_user(
     request: CreateAgentUserRequest,
-    app_state: State<'_, AppState>,
     database: State<'_, SqlitePool>,
 ) -> CommandResult<CreateAgentUserResponse> {
     AgentUserService::new(database.inner())
-        .create_agent_user(app_state.inner(), request)
+        .create_agent_user(request)
         .await
 }
 
@@ -225,7 +224,7 @@ mod tests {
     fn agent_user_request_dtos_reject_client_owned_fields() {
         let valid_request = json!({
             "display_name": "Review agent",
-            "model": "gpt-5-codex",
+            "model": "gpt-5.6-terra",
             "instructions": "Review the requested changes."
         });
         assert!(serde_json::from_value::<CreateAgentUserRequest>(valid_request).is_ok());
@@ -237,7 +236,7 @@ mod tests {
         ] {
             let mut request = json!({
                 "display_name": "Review agent",
-                "model": "gpt-5-codex",
+                "model": "gpt-5.6-terra",
                 "instructions": "Review the requested changes."
             });
             request[client_owned_field.0] = client_owned_field.1;

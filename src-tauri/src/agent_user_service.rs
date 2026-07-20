@@ -3,7 +3,6 @@
 use sqlx::SqlitePool;
 
 use crate::{
-    app_state::AppState,
     domain::{
         AgentUser, AgentUserId, AppError, AppResult, CreateAgentUserRequest,
         CreateAgentUserResponse, ListAgentUsersRequest, ListAgentUsersResponse, Provider,
@@ -17,10 +16,12 @@ pub(crate) const MAX_AGENT_USER_DISPLAY_NAME_LENGTH: usize = 160;
 pub(crate) const MAX_AGENT_USER_MODEL_LENGTH: usize = 256;
 pub(crate) const MAX_AGENT_USER_INSTRUCTIONS_LENGTH: usize = 32_000;
 
+const SUPPORTED_AGENT_USER_MODELS: [&str; 3] = ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"];
+
 /// Application service for reusable, immutable V1 Codex agent users.
 ///
-/// The service owns request validation, server-assigned values, and the
-/// availability gate. SQL remains in [`repositories`].
+/// The service owns the fixed model policy, request validation, and
+/// server-assigned values. SQL remains in [`repositories`].
 pub struct AgentUserService<'a> {
     pool: &'a SqlitePool,
 }
@@ -33,16 +34,15 @@ impl<'a> AgentUserService<'a> {
 
     /// Validates and persists a new immutable Codex agent user.
     ///
-    /// Validation completes before the availability gate or any database work.
-    /// The server owns the agent ID, provider, and creation timestamp.
+    /// Profile-only persistence works while Codex is unavailable and never
+    /// starts a Codex process. The server owns the agent ID, provider, and
+    /// creation timestamp.
     pub async fn create_agent_user(
         &self,
-        app_state: &AppState,
         request: CreateAgentUserRequest,
     ) -> AppResult<CreateAgentUserResponse> {
         let agent_user = NewAgentUser::from_request(request)?.into_agent_user()?;
 
-        app_state.gate_mutating_operation().await?;
         repositories::insert_agent_user(self.pool, &agent_user).await?;
 
         Ok(CreateAgentUserResponse { agent_user })
@@ -150,6 +150,11 @@ fn validate_model_identifier(value: &str) -> AppResult<String> {
             "The agent user model is invalid.",
         ));
     }
+    if !SUPPORTED_AGENT_USER_MODELS.contains(&value) {
+        return Err(AppError::validation_with_message(
+            "The agent user model is invalid.",
+        ));
+    }
 
     Ok(value.to_owned())
 }
@@ -173,12 +178,11 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::domain::{AppErrorCode, CodexAvailability, CodexUnavailableReason};
+    use crate::domain::AppErrorCode;
 
     #[tokio::test]
     async fn invalid_agent_user_values_return_validation_without_writing() {
         let (_temporary_directory, pool) = open_test_database().await;
-        let available_state = available_app_state();
         let service = AgentUserService::new(&pool);
 
         for request in [
@@ -189,7 +193,7 @@ mod tests {
             valid_request("Review agent", "gpt-5.6-terra", " \n\u{2003}\t "),
         ] {
             let error = service
-                .create_agent_user(&available_state, request)
+                .create_agent_user(request)
                 .await
                 .expect_err("invalid profile values must fail before durable writes");
             assert_eq!(error.code, AppErrorCode::Validation);
@@ -207,7 +211,6 @@ mod tests {
     async fn oversized_agent_user_fields_are_rejected_before_writing_or_prompt_rendering() {
         let (_temporary_directory, pool) = open_test_database().await;
         let service = AgentUserService::new(&pool);
-        let available_state = available_app_state();
 
         for (request, expected_error) in [
             (
@@ -237,7 +240,7 @@ mod tests {
         ] {
             assert_eq!(
                 service
-                    .create_agent_user(&available_state, request)
+                    .create_agent_user(request)
                     .await
                     .expect_err("oversized profile data must not be persisted"),
                 AppError::validation_with_message(expected_error)
@@ -253,15 +256,15 @@ mod tests {
     #[tokio::test]
     async fn only_the_supported_model_slugs_persist_and_unsupported_values_do_not_write() {
         let (_temporary_directory, pool) = open_test_database().await;
-        let available_state = available_app_state();
         let service = AgentUserService::new(&pool);
 
         for model in ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"] {
             let created = service
-                .create_agent_user(
-                    &available_state,
-                    valid_request("Review agent", model, "Review the requested changes."),
-                )
+                .create_agent_user(valid_request(
+                    "Review agent",
+                    model,
+                    "Review the requested changes.",
+                ))
                 .await
                 .expect("each supported model slug must persist")
                 .agent_user;
@@ -275,10 +278,11 @@ mod tests {
         for model in ["gpt-5-codex", "gpt-5.6-terra-preview", "custom-model"] {
             assert_eq!(
                 service
-                    .create_agent_user(
-                        &available_state,
-                        valid_request("Review agent", model, "Review the requested changes."),
-                    )
+                    .create_agent_user(valid_request(
+                        "Review agent",
+                        model,
+                        "Review the requested changes.",
+                    ))
                     .await
                     .expect_err("unsupported model values must be rejected"),
                 AppError::validation_with_message("The agent user model is invalid.")
@@ -296,20 +300,23 @@ mod tests {
     #[tokio::test]
     async fn durable_profile_validation_uses_the_same_supported_model_catalogue() {
         let (_temporary_directory, pool) = open_test_database().await;
-        let available_state = available_app_state();
         let service = AgentUserService::new(&pool);
         let valid_profile = service
-            .create_agent_user(
-                &available_state,
-                valid_request(
-                    "Review agent",
-                    "gpt-5.6-terra",
-                    "Review the requested changes.",
-                ),
-            )
+            .create_agent_user(valid_request(
+                "Review agent",
+                "gpt-5.6-terra",
+                "Review the requested changes.",
+            ))
             .await
             .expect("a supported profile should be created")
             .agent_user;
+
+        for model in SUPPORTED_AGENT_USER_MODELS {
+            let mut supported_profile = valid_profile.clone();
+            supported_profile.model = model.to_owned();
+            validate_durable_agent_user(&supported_profile)
+                .expect("durable profiles must accept every supported model value");
+        }
 
         for model in ["gpt-5-codex", "gpt-5.6-terra-preview", "custom-model"] {
             let mut unsupported_profile = valid_profile.clone();
@@ -323,20 +330,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn valid_agent_user_creation_does_not_require_codex_availability() {
+    async fn valid_agent_user_creation_does_not_require_app_state() {
         let (_temporary_directory, pool) = open_test_database().await;
-        let unavailable_state = unavailable_app_state();
         let service = AgentUserService::new(&pool);
 
         let created = service
-            .create_agent_user(
-                &unavailable_state,
-                valid_request(
-                    "Review agent",
-                    "gpt-5.6-terra",
-                    "Review the requested changes.",
-                ),
-            )
+            .create_agent_user(valid_request(
+                "Review agent",
+                "gpt-5.6-terra",
+                "Review the requested changes.",
+            ))
             .await
             .expect("creating an immutable persona must not require Codex availability")
             .agent_user;
@@ -358,30 +361,23 @@ mod tests {
         let pool = crate::database::open_test_database(&database_path)
             .await
             .expect("migrated temporary database should open");
-        let available_state = available_app_state();
         let service = AgentUserService::new(&pool);
 
         let first = service
-            .create_agent_user(
-                &available_state,
-                valid_request(
-                    "  Review  agent  ",
-                    "  gpt-5.6-terra  ",
-                    "\n  Review the first change.\n\nKeep interior formatting.  \n",
-                ),
-            )
+            .create_agent_user(valid_request(
+                "  Review  agent  ",
+                "  gpt-5.6-terra  ",
+                "\n  Review the first change.\n\nKeep interior formatting.  \n",
+            ))
             .await
             .expect("a valid agent user should persist")
             .agent_user;
         let second = service
-            .create_agent_user(
-                &available_state,
-                valid_request(
-                    "Build agent",
-                    "gpt-5.6-terra",
-                    "Implement the requested task.",
-                ),
-            )
+            .create_agent_user(valid_request(
+                "Build agent",
+                "gpt-5.6-terra",
+                "Implement the requested task.",
+            ))
             .await
             .expect("a second valid agent user should persist")
             .agent_user;
@@ -445,17 +441,5 @@ mod tests {
             .expect("migrated temporary database should open");
 
         (temporary_directory, pool)
-    }
-
-    fn available_app_state() -> AppState {
-        AppState::with_availability_for_testing(CodexAvailability::Available {
-            version: "codex-cli 1.0.0".to_owned(),
-        })
-    }
-
-    fn unavailable_app_state() -> AppState {
-        AppState::with_availability_for_testing(CodexAvailability::Unavailable {
-            reason: CodexUnavailableReason::NotFound,
-        })
     }
 }

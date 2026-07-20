@@ -3069,7 +3069,7 @@ mod tests {
             id: AgentUserId::new(),
             display_name: display_name.to_owned(),
             provider: Provider::Codex,
-            model: "gpt-5-codex".to_owned(),
+            model: "gpt-5.6-terra".to_owned(),
             instructions: "Implement the requested task.".to_owned(),
             created_at: timestamp(timestamp_second),
         }

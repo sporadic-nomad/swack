@@ -289,7 +289,7 @@ mod tests {
             agent: PreparedTurnAgent {
                 id: agent_user_id,
                 display_name: "Reviewer".to_owned(),
-                model: "gpt-5-codex".to_owned(),
+                model: "gpt-5.6-terra".to_owned(),
                 instructions: "Review code carefully.".to_owned(),
             },
             trigger_event_seq: 9,
@@ -813,7 +813,7 @@ mod tests {
             id: AgentUserId::new(),
             display_name: "Reviewer".to_owned(),
             provider: Provider::Codex,
-            model: "gpt-5-codex".to_owned(),
+            model: "gpt-5.6-terra".to_owned(),
             instructions: "Review the code and report findings.".to_owned(),
             created_at: timestamp(2),
         };
