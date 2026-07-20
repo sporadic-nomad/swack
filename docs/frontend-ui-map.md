@@ -27,7 +27,7 @@ from local rendering and interaction concerns.
 | --- | --- | --- |
 | `ChatSidebar.svelte` | Workspace and direct-message navigation plus accessible channel and agent creation entries, retained beside their section headings at compact widths. | Channel/direct-message/agent summaries and selection/reload/create-channel/create-agent/direct-message callbacks. |
 | `ChannelHeader.svelte` | Conversation title, availability indicator, channel invitation, and panel controls. | Selected-channel summary, direct-message identity, availability snapshot, and callbacks. |
-| `ChannelTranscript.svelte` | Rendering canonical chat messages and already-validated live output while omitting runtime lifecycle records. | Read-only transcript data and load/recheck callbacks. |
+| `ChannelTranscript.svelte` | Rendering canonical chat messages, already-validated live output, and transient agent-working indicators while omitting runtime lifecycle records. | Read-only transcript and activity data plus load/recheck callbacks. |
 | `MessageComposer.svelte` | Draft text, mention-menu selection, keyboard navigation, and mention-to-agent-ID resolution. | Invited members, direct-message forced target, dispatch state, and one typed submit callback. |
 | `MembersPanel.svelte` | Session/job presentation and retry affordance rendering. | Member/session/job data and a retry callback. |
 | `CreateAgentDialog.svelte` | Local immutable-persona fields, the fixed model selector, offline advisory, and native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
@@ -44,11 +44,14 @@ from local rendering and interaction concerns.
    reconcile state; they do not form a replacement event log.
 3. Keep `agent-output` transient. It must never be inserted into the durable
    transcript and must retain the route's session and UTF-8 byte-limit checks.
-4. Keep new state in the narrowest owner possible. Draft cursor/menu state and
+4. Derive agent-working indicators from selected-channel jobs in `queued`,
+   `starting`, or `running` state. They are transient activity feedback, not
+   transcript records, and must clear when the job reaches a terminal state.
+5. Keep new state in the narrowest owner possible. Draft cursor/menu state and
    dialog-form input state belong to their respective components; selected
    channel, sessions, jobs, availability, and request lifecycles belong to the
    route.
-5. Preserve asynchronous guards. A late request for an old channel must never
+6. Preserve asynchronous guards. A late request for an old channel must never
    replace a newer snapshot or clear a composer now associated with another
    channel. After a successful agent creation, invalidate older workspace reads
    before applying the returned agent, then issue a successor reconciliation

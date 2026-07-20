@@ -12,6 +12,7 @@
     activeMembers: ChannelMemberSummary[];
     transcript: ChannelEvent[];
     visibleAgentOutput: [string, string][];
+    workingAgentSessionIds: string[];
     isLoadingTranscript: boolean;
     hasOlderTranscriptEvents: boolean;
     isLoadingEarlierTranscript: boolean;
@@ -29,6 +30,7 @@
     activeMembers,
     transcript,
     visibleAgentOutput,
+    workingAgentSessionIds,
     isLoadingTranscript,
     hasOlderTranscriptEvents,
     isLoadingEarlierTranscript,
@@ -57,6 +59,18 @@
   function sessionName(sessionId: string): string {
     return activeMembers.find(({ agent_session_id }) => agent_session_id === sessionId)?.agent_user.display_name ?? "Agent";
   }
+
+  function workingLabel(sessionIds: string[]): string {
+    const names = sessionIds
+      .map((sessionId) => activeMembers.find(({ agent_session_id }) => agent_session_id === sessionId)?.agent_user.display_name)
+      .filter((name): name is string => Boolean(name));
+    if (names.length === 1) return `${names[0]} is working`;
+    if (names.length === 2) return `${names[0]} and ${names[1]} are working`;
+    if (names.length > 2) return `${names[0]}, ${names[1]}, and ${names.length - 2} others are working`;
+    return "";
+  }
+
+  let workingAgentLabel = $derived(workingLabel(workingAgentSessionIds));
 </script>
 
 <div class="messages-area">
@@ -76,7 +90,7 @@
   </div>
   <div class="day-divider"><span>DURABLE TRANSCRIPT</span></div>
 
-  <!-- Canonical saved events, followed by non-persisted live agent output. -->
+  <!-- Canonical saved events, followed by non-persisted live agent activity. -->
   <div class="message-list" aria-busy={isLoadingTranscript}>
     {#if !selectedChannel}
       <p class="empty-transcript">Select a channel or direct message from the sidebar to browse its saved history.</p>
@@ -105,16 +119,26 @@
           </div>
         </article>
       {/each}
-      {#each visibleAgentOutput as [sessionId, delta] (sessionId)}
-        <!-- Transient delta: never merged into the durable transcript. -->
-        <article class="message transient-output">
-          <span class="avatar message-avatar" style={`--avatar: ${colorFor(sessionId)}`}>{initials(sessionName(sessionId))}</span>
-          <div class="message-content">
-            <div class="message-meta"><strong>{sessionName(sessionId)}</strong><time>Live output</time></div>
-            <p>{delta}</p>
-          </div>
-        </article>
-      {/each}
+    {/if}
+    {#each visibleAgentOutput as [sessionId, delta] (sessionId)}
+      <!-- Transient delta: never merged into the durable transcript. -->
+      <article class="message transient-output">
+        <span class="avatar message-avatar" style={`--avatar: ${colorFor(sessionId)}`}>{initials(sessionName(sessionId))}</span>
+        <div class="message-content">
+          <div class="message-meta"><strong>{sessionName(sessionId)}</strong><time>Live output</time></div>
+          <p>{delta}</p>
+        </div>
+      </article>
+    {/each}
+    {#if workingAgentLabel}
+      <!-- Job state creates immediate, Slack-like activity feedback before text arrives. -->
+      <div class="typing-indicator" role="status" aria-live="polite">
+        <span class="avatar message-avatar" style={`--avatar: ${colorFor(workingAgentSessionIds[0])}`}>{initials(sessionName(workingAgentSessionIds[0]))}</span>
+        <div class="typing-copy">
+          <strong>{workingAgentLabel}</strong>
+          <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+        </div>
+      </div>
     {/if}
   </div>
 </div>

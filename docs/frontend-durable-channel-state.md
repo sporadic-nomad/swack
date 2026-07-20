@@ -60,8 +60,10 @@ transcript and sessions instead of treating notification ordering as history.
 `agent-output` remains intentionally separate from the durable transcript. It
 is shown only as a temporary live delta when both its channel and session match
 the selected channel's known invited session. It is cleared on reconnect or a
-channel switch, and terminal events remove only the output for their own
-session; ordinary canonical reloads preserve concurrent sessions' live output.
+channel switch. A terminal event keeps only its session's live output mounted
+until the canonical transcript read it schedules has applied, then removes it
+in the same UI update as the saved replacement; ordinary canonical reloads
+preserve concurrent sessions' live output.
 It is never merged into a persisted message. The client measures UTF-8 bytes,
 accepts at most 32 KiB per delta, and caps each session's accumulated visible
 live output at the same 32 KiB byte limit. If its WebView cannot provide the
@@ -158,7 +160,8 @@ is `failed`; this prevents the UI from offering retries for queued, starting,
 running, or completed jobs. A successful retry replaces the remembered job and
 session states with the command response, clears that session's transient
 output, and reconciles the canonical transcript. Terminal lifecycle/job events
-also discard any transient partial output for their session. Routine
+discard only their session's transient partial output after their scheduled
+canonical transcript reconciliation applies. Routine
 same-channel transcript reconciliations retain live output for other active
 sessions, while switching channels, reconnecting, and loading a new workspace
 context clear all transient output.

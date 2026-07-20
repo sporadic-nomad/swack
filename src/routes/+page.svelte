@@ -46,6 +46,10 @@
   let transcriptMembers = $state<ChannelMemberSummary[]>([]);
   let sessions = $state<Record<string, AgentSession>>({});
   let agentOutput = $state<Record<string, string>>({});
+  // A terminal event can arrive before the canonical transcript request it
+  // triggers has applied the final durable message. Keep that session's live
+  // bubble until the next requested snapshot can replace it without a gap.
+  let pendingAgentOutputClearGenerations = $state<Record<string, number>>({});
   let availability = $state<CodexAvailability | null>(null);
   let appError = $state<AppError | null>(null);
   let createAgentError = $state<AppError | null>(null);
@@ -116,6 +120,15 @@
       .filter((job) => activeMembers.some(({ agent_session_id }) => agent_session_id === job.agentSessionId))
       .sort((left, right) => right.triggerEventSeq - left.triggerEventSeq)
   );
+  // A queued job gives immediate feedback after send; starting and running jobs
+  // keep it visible until the agent reaches a terminal durable outcome.
+  let workingAgentSessionIds = $derived([
+    ...new Set(
+      visibleJobs
+        .filter(({ status }) => status === "queued" || status === "starting" || status === "running")
+        .map(({ agentSessionId }) => agentSessionId)
+    )
+  ]);
 
   function jobDisplayFromJob(job: AgentJob): JobDisplay {
     return {
@@ -174,9 +187,46 @@
   }
 
   function clearAgentOutputForSession(sessionId: string) {
+    if (sessionId in agentOutput) {
+      const { [sessionId]: _discarded, ...remainingOutput } = agentOutput;
+      agentOutput = remainingOutput;
+    }
+    if (sessionId in pendingAgentOutputClearGenerations) {
+      const { [sessionId]: _discarded, ...remainingClearGenerations } = pendingAgentOutputClearGenerations;
+      pendingAgentOutputClearGenerations = remainingClearGenerations;
+    }
+  }
+
+  function clearAllAgentOutput() {
+    agentOutput = {};
+    pendingAgentOutputClearGenerations = {};
+  }
+
+  function clearAgentOutputAfterReconciliation(sessionId: string) {
+    // The request scheduled for this terminal notification always receives the
+    // next generation. Waiting for it also avoids clearing during an older
+    // in-flight read that began before the terminal transaction committed.
     if (!(sessionId in agentOutput)) return;
-    const { [sessionId]: _discarded, ...remainingOutput } = agentOutput;
-    agentOutput = remainingOutput;
+    pendingAgentOutputClearGenerations = {
+      ...pendingAgentOutputClearGenerations,
+      [sessionId]: transcriptLoadGeneration + 1
+    };
+  }
+
+  function clearReconciledAgentOutput(generation: number) {
+    const sessionIds = Object.entries(pendingAgentOutputClearGenerations)
+      .filter(([, clearGeneration]) => generation >= clearGeneration)
+      .map(([sessionId]) => sessionId);
+    if (sessionIds.length === 0) return;
+
+    const sessionsToClear = new Set(sessionIds);
+    agentOutput = Object.fromEntries(
+      Object.entries(agentOutput).filter(([sessionId]) => !sessionsToClear.has(sessionId))
+    );
+    pendingAgentOutputClearGenerations = Object.fromEntries(
+      Object.entries(pendingAgentOutputClearGenerations)
+        .filter(([sessionId]) => !sessionsToClear.has(sessionId))
+    );
   }
 
   function terminalSessionId(event: ChannelEvent): string | null {
@@ -235,6 +285,11 @@
         : mergeTranscriptEvents([], response.page.events);
       transcriptMembers = response.members;
       sessions = Object.fromEntries(sessionResponses.map(({ session }) => [session.id, session]));
+      // Apply the saved message and remove its streaming predecessor in the
+      // same Svelte update, rather than briefly leaving a blank transcript.
+      // An older-page request cannot contain the final message at the newest
+      // end of the transcript, so it must not consume this handoff.
+      if (!append) clearReconciledAgentOutput(generation);
       hasLoadedChannelDetails = true;
       olderTranscriptCursor = response.page.next_cursor;
       hasOlderTranscriptEvents = response.page.has_more;
@@ -269,7 +324,7 @@
     transcript = [];
     transcriptMembers = [];
     sessions = {};
-    agentOutput = {};
+    clearAllAgentOutput();
     knownJobs = {};
     retryErrors = {};
     retryingJobIds = [];
@@ -286,7 +341,7 @@
     // user can still browse durable data while dispatch is unavailable.
     const generation = ++workspaceLoadGeneration;
     isLoadingWorkspace = true;
-    if (resetAgentOutput) agentOutput = {};
+    if (resetAgentOutput) clearAllAgentOutput();
 
     try {
       const [availabilityResponse, channelResponse, agentUserResponse] = await Promise.all([
@@ -317,7 +372,7 @@
         transcript = [];
         transcriptMembers = [];
         sessions = {};
-        agentOutput = {};
+        clearAllAgentOutput();
         knownJobs = {};
         retryErrors = {};
         retryingJobIds = [];
@@ -591,12 +646,12 @@
 
     if (event.name === "channel-event-created") {
       const completedSessionId = terminalSessionId(event.payload.event);
-      if (completedSessionId) clearAgentOutputForSession(completedSessionId);
+      if (completedSessionId) clearAgentOutputAfterReconciliation(completedSessionId);
     } else if (event.name === "agent-job-updated") {
       const job = jobDisplayFromJob(event.payload.job);
       knownJobs = { ...knownJobs, [job.id]: job };
       if (job.status === "completed" || job.status === "failed" || job.status === "interrupted") {
-        clearAgentOutputForSession(job.agentSessionId);
+        clearAgentOutputAfterReconciliation(job.agentSessionId);
       }
     } else {
       sessions = { ...sessions, [event.payload.session.id]: event.payload.session };
@@ -685,6 +740,7 @@
       {activeMembers}
       {transcript}
       {visibleAgentOutput}
+      {workingAgentSessionIds}
       {isLoadingTranscript}
       {hasOlderTranscriptEvents}
       {isLoadingEarlierTranscript}

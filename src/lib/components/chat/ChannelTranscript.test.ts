@@ -76,6 +76,7 @@ function props(overrides = {}) {
     activeMembers: [],
     transcript: [messageEvent],
     visibleAgentOutput: [],
+    workingAgentSessionIds: [],
     isLoadingTranscript: false,
     hasOlderTranscriptEvents: false,
     isLoadingEarlierTranscript: false,
@@ -128,5 +129,22 @@ describe("ChannelTranscript", () => {
     render(ChannelTranscript, { props: props({ transcript: [], isLoadingTranscript: true }) });
 
     expect(screen.getByText("Loading saved history…")).toBeTruthy();
+  });
+
+  it("shows a Slack-like activity indicator while an invited agent has work", () => {
+    render(ChannelTranscript, {
+      props: props({
+        transcript: [],
+        activeMembers: [{
+          member: { channel_id: channel.id, agent_user_id: "agent-1", joined_at: "2026-07-20T00:00:00Z" },
+          agent_user: { id: "agent-1", display_name: "Atlas", provider: "codex", model: "gpt-5.6-terra" },
+          agent_session_id: "session-1",
+          session_status: "running"
+        }],
+        workingAgentSessionIds: ["session-1"]
+      })
+    });
+
+    expect(screen.getByRole("status").textContent).toContain("Atlas is working");
   });
 });

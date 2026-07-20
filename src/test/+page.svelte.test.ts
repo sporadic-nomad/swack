@@ -1,16 +1,19 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { FrontendEvent } from "$lib/tauri-client";
 
 const clientMocks = vi.hoisted(() => ({
   getCodexAvailability: vi.fn(),
   listChannels: vi.fn(),
   listAgentUsers: vi.fn(),
+  listChannelEvents: vi.fn(),
+  getAgentSession: vi.fn(),
   createAgentUser: vi.fn(),
   listenToFrontendEvents: vi.fn()
 }));
 
 vi.mock("$lib/components/chat/ChannelHeader.svelte", async () => import("./ChatChildStub.svelte"));
-vi.mock("$lib/components/chat/ChannelTranscript.svelte", async () => import("./ChatChildStub.svelte"));
+vi.mock("$lib/components/chat/ChannelTranscript.svelte", async () => import("./PageTranscriptStub.svelte"));
 vi.mock("$lib/components/chat/MembersPanel.svelte", async () => import("./ChatChildStub.svelte"));
 vi.mock("$lib/components/chat/MessageComposer.svelte", async () => import("./ChatChildStub.svelte"));
 vi.mock("$lib/tauri-client", async (importOriginal) => {
@@ -22,6 +25,8 @@ vi.mock("$lib/tauri-client", async (importOriginal) => {
       getCodexAvailability: clientMocks.getCodexAvailability,
       listChannels: clientMocks.listChannels,
       listAgentUsers: clientMocks.listAgentUsers,
+      listChannelEvents: clientMocks.listChannelEvents,
+      getAgentSession: clientMocks.getAgentSession,
       createAgentUser: clientMocks.createAgentUser
     }
   };
@@ -47,6 +52,8 @@ const createdAgent = {
 };
 
 describe("the workspace route", () => {
+  afterEach(cleanup);
+
   beforeEach(() => {
     vi.clearAllMocks();
     clientMocks.listenToFrontendEvents.mockResolvedValue(() => {});
@@ -54,6 +61,7 @@ describe("the workspace route", () => {
       availability: { state: "unavailable", reason: "not_found" }
     });
     clientMocks.listChannels.mockResolvedValue({ channels: [] });
+    clientMocks.listChannelEvents.mockResolvedValue({ page: { events: [], next_cursor: null, has_more: false }, members: [] });
   });
 
   it("keeps a created agent visible when an older workspace read resolves later", async () => {
@@ -83,4 +91,121 @@ describe("the workspace route", () => {
     await waitFor(() => expect(screen.queryByText("Loading channels…")).toBeNull());
     expect(screen.getByText("Terra")).toBeTruthy();
   });
+
+  it("keeps live agent output visible until its saved replacement is reconciled", async () => {
+    let onFrontendEvent: ((event: FrontendEvent) => void) | undefined;
+    const reconciliation = deferred<{
+      page: { events: Array<typeof userMessage | typeof agentMessage | typeof turnFinished>; next_cursor: null; has_more: false };
+      members: typeof channel.members;
+    }>();
+
+    clientMocks.getCodexAvailability.mockResolvedValue({ availability: { state: "available", version: "1.0.0" } });
+    clientMocks.listChannels.mockResolvedValue({ channels: [channel], direct_messages: [] });
+    clientMocks.listAgentUsers.mockResolvedValue({ agent_users: [agent] });
+    clientMocks.listChannelEvents
+      .mockResolvedValueOnce({ page: { events: [userMessage], next_cursor: null, has_more: false }, members: channel.members })
+      .mockReturnValueOnce(reconciliation.promise);
+    clientMocks.getAgentSession.mockResolvedValue({ session });
+    clientMocks.listenToFrontendEvents.mockImplementation((listener: (event: FrontendEvent) => void) => {
+      onFrontendEvent = listener;
+      return Promise.resolve(() => {});
+    });
+
+    render(Page);
+    await waitFor(() => expect(clientMocks.listChannelEvents).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(onFrontendEvent).toBeDefined());
+
+    onFrontendEvent?.({
+      name: "agent-output",
+      payload: { channel_id: channel.channel.id, agent_session_id: session.id, delta: agentMessage.text }
+    });
+    await waitFor(() => expect(screen.getByTestId("agent-output").textContent).toBe(agentMessage.text));
+
+    onFrontendEvent?.({ name: "channel-event-created", payload: { event: turnFinished } });
+    expect(screen.getByTestId("agent-output").textContent).toBe(agentMessage.text);
+
+    await waitFor(() => expect(clientMocks.listChannelEvents).toHaveBeenCalledTimes(2));
+    reconciliation.resolve({
+      page: { events: [userMessage, agentMessage, turnFinished], next_cursor: null, has_more: false },
+      members: channel.members
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("transcript-events").textContent).toContain(agentMessage.id);
+      expect(screen.getByTestId("agent-output").textContent).toBe("");
+    });
+  });
 });
+
+const agent = {
+  id: "agent-1",
+  display_name: "Atlas",
+  provider: "codex" as const,
+  model: "gpt-5.6-terra",
+  instructions: "Help carefully.",
+  created_at: "2026-07-20T00:00:00Z"
+};
+
+const session = {
+  id: "session-1",
+  channel_id: "channel-1",
+  agent_user_id: agent.id,
+  status: "idle" as const,
+  last_delivered_seq: 1,
+  last_completed_turn_seq: 1,
+  created_at: "2026-07-20T00:00:00Z",
+  updated_at: "2026-07-20T00:00:00Z"
+};
+
+const channel = {
+  channel: {
+    id: "channel-1",
+    name: "general",
+    working_directory: "/workspace",
+    created_at: "2026-07-20T00:00:00Z",
+    updated_at: "2026-07-20T00:00:00Z"
+  },
+  members: [{
+    member: { channel_id: "channel-1", agent_user_id: agent.id, joined_at: "2026-07-20T00:00:00Z" },
+    agent_user: agent,
+    agent_session_id: session.id,
+    session_status: "idle" as const
+  }]
+};
+
+const userMessage = {
+  id: "event-1",
+  channel_id: channel.channel.id,
+  seq: 1,
+  author_type: "local_user" as const,
+  author_agent_user_id: null,
+  created_at: "2026-07-20T12:00:00Z",
+  type: "message" as const,
+  text: "@Atlas can you help?",
+  target_agent_user_ids: [agent.id]
+};
+
+const agentMessage = {
+  id: "event-2",
+  channel_id: channel.channel.id,
+  seq: 2,
+  author_type: "agent_user" as const,
+  author_agent_user_id: agent.id,
+  created_at: "2026-07-20T12:00:01Z",
+  type: "message" as const,
+  text: "I fixed it.",
+  target_agent_user_ids: []
+};
+
+const turnFinished = {
+  id: "event-3",
+  channel_id: channel.channel.id,
+  seq: 3,
+  author_type: "system" as const,
+  author_agent_user_id: null,
+  created_at: "2026-07-20T12:00:02Z",
+  type: "turn_finished" as const,
+  agent_session_id: session.id,
+  agent_job_id: "job-1",
+  trigger_event_seq: userMessage.seq
+};

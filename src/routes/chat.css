@@ -45,14 +45,14 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .sidebar-empty { margin: 4px 12px; color: #c5b3cb; font-size: 11px; line-height: 1.4; }
 .prototype-note { margin: 7px 12px 0; color: #c5b3cb; font-size: 10px; line-height: 1.4; }
 
-.avatar { position: relative; flex: none; display: inline-grid; place-items: center; border-radius: 7px; background: var(--avatar); color: white; font-size: 9px; font-weight: 750; letter-spacing: -.03em; }
-.avatar.tiny { width: 20px; height: 20px; border-radius: 5px; font-size: 7px; }
+.avatar { position: relative; flex: none; display: inline-grid; place-items: center; border-radius: 7px; background: var(--avatar); color: white; font-size: 12px; font-weight: 750; letter-spacing: -.03em; line-height: 1; }
+.avatar.tiny { width: 20px; height: 20px; border-radius: 5px; font-size: 8px; }
 .presence { flex: none; width: 8px; height: 8px; margin-left: auto; border: 1.5px solid #3d1f4d; border-radius: 50%; background: #8b8891; }
 .presence.online { background: #39b889; }
 .presence.away { background: #e6a938; }
 .profile-row { margin-top: auto; padding-top: 12px; border-top: 1px solid rgba(255,255,255,.12); }
 .profile-button { display: flex; align-items: center; width: 100%; padding: 6px 5px; border-radius: 7px; color: white; background: transparent; text-align: left; }
-.profile-avatar { width: 30px; height: 30px; margin-right: 9px; border-radius: 8px; font-size: 9px; }
+.profile-avatar { width: 30px; height: 30px; margin-right: 9px; border-radius: 8px; font-size: 11px; }
 .profile-copy { display: grid; gap: 1px; }
 .profile-copy strong { font-size: 13px; }
 .profile-copy small { color: #c5b3cb; font-size: 11px; }
@@ -77,7 +77,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .availability-ready svg { width: 22px; height: 22px; stroke-width: 2.1; }
 .member-stack { display: flex; align-items: center; min-height: 32px; padding: 3px 5px 3px 0; border-radius: 5px; color: #68656e; background: transparent; font-size: 12px; font-weight: 650; }
 .member-stack:hover { background: #f3f1f5; color: #403d47; }
-.mini-avatar { display: grid; place-items: center; width: 24px; height: 24px; margin-left: -6px; border: 2px solid #fff; border-radius: 7px; color: white; font-size: 7px; font-weight: 800; }
+.mini-avatar { display: grid; place-items: center; width: 24px; height: 24px; margin-left: -6px; border: 2px solid #fff; border-radius: 7px; color: white; font-size: 9px; font-weight: 800; line-height: 1; }
 .mini-avatar:first-child { margin-left: 0; }.a1 { background: #f2b25f; }.a2 { background: #a77af4; }.a3 { background: #f3847e; }
 .member-stack > span:last-child { margin-left: 5px; }
 .header-rule { width: 1px; height: 23px; margin: 0 1px; background: #ebe9ee; }
@@ -134,7 +134,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .day-divider::before, .day-divider::after { flex: 1; height: 1px; content: ""; background: #eeecf0; }
 .message-list { display: grid; gap: 18px; }
 .message { display: flex; gap: 11px; }
-.message-avatar { width: 34px; height: 34px; margin-top: 1px; border-radius: 8px; font-size: 9px; }
+.message-avatar { width: 34px; height: 34px; margin-top: 1px; border-radius: 8px; font-size: 13px; }
 .message-content { min-width: 0; padding-top: 1px; }
 .message-meta { display: flex; align-items: baseline; gap: 7px; margin-bottom: 3px; }
 .message-meta strong { color: #312e39; font-size: 13px; font-weight: 750; }
@@ -143,6 +143,15 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .system-message .message-content p { color: #77737f; font-size: 12px; font-style: italic; }
 .transient-output { opacity: .82; }
 .transient-output .message-meta time { color: #7b6391; }
+.typing-indicator { display: flex; align-items: center; gap: 11px; min-height: 36px; }
+.typing-indicator .message-avatar { opacity: .78; }
+.typing-copy { display: flex; align-items: center; gap: 8px; color: #746f7b; font-size: 12px; }
+.typing-copy strong { color: #625b68; font-weight: 650; }
+.typing-dots { display: inline-flex; align-items: center; gap: 3px; height: 12px; }
+.typing-dots span { width: 4px; height: 4px; border-radius: 50%; background: #84718e; animation: typing-dot 1.2s ease-in-out infinite; }
+.typing-dots span:nth-child(2) { animation-delay: .15s; }.typing-dots span:nth-child(3) { animation-delay: .3s; }
+@keyframes typing-dot { 0%, 60%, 100% { transform: translateY(0); opacity: .35; } 30% { transform: translateY(-3px); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .typing-dots span { animation: none; opacity: .75; } }
 .empty-transcript { margin: 0; color: #918d96; font-size: 12px; line-height: 1.5; }
 .load-earlier { justify-self: start; border: 1px solid #dedbe2; border-radius: 5px; padding: 6px 9px; color: #5c5365; background: #faf9fb; font-size: 11px; font-weight: 700; }
 .load-earlier:hover:not(:disabled) { border-color: #cdbed5; background: #f3edf6; }
@@ -172,7 +181,7 @@ textarea::placeholder { color: #95919a; }
 .mention-menu { position: absolute; z-index: 3; bottom: calc(100% + 7px); left: 0; display: grid; width: min(340px, 100%); overflow: hidden; border: 1px solid #dcd6e0; border-radius: 7px; box-shadow: 0 7px 20px rgba(47,34,56,.15); background: #fff; }
 .mention-option { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px; padding: 6px 8px; color: #4a434e; background: #fff; text-align: left; }
 .mention-option:hover, .mention-option.active { background: #f4edf7; }
-.mention-avatar { width: 28px; height: 28px; border-radius: 7px; font-size: 8px; }
+.mention-avatar { width: 28px; height: 28px; border-radius: 7px; font-size: 10px; }
 .mention-option > span:last-child { display: grid; gap: 1px; min-width: 0; }
 .mention-option strong { overflow: hidden; color: #403844; font-size: 11px; font-weight: 730; text-overflow: ellipsis; white-space: nowrap; }
 .mention-option small, .mention-empty { color: #8e8792; font-size: 10px; }
@@ -182,7 +191,7 @@ textarea::placeholder { color: #95919a; }
 .members-panel { min-height: 100vh; border-left: 1px solid #ebe9ee; background: #fff; padding: 23px 17px; }
 .members-panel header { display: flex; align-items: center; justify-content: space-between; margin: 0 5px 22px; }.members-panel h2 { margin: 0; font-size: 15px; letter-spacing: -.01em; }.members-panel header button { width: 23px; height: 23px; color: #79757e; background: transparent; font-size: 23px; font-weight: 300; line-height: 20px; }.members-panel header button:hover { color: #292630; }
 .member-search { display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 9px; border: 1px solid #dedbe2; border-radius: 6px; color: #94909a; }.member-search svg { width: 15px; height: 15px; }.member-search input { width: 100%; border: 0; outline: 0; color: #49454f; font-size: 12px; }.member-search input::placeholder { color: #a29ea6; }
-.members-label { margin: 25px 5px 10px; color: #98949d; font-size: 10px; font-weight: 750; letter-spacing: .04em; }.people-list { display: grid; gap: 3px; }.person { display: flex; align-items: center; width: 100%; min-height: 44px; padding: 5px; border-radius: 6px; background: transparent; text-align: left; }.person:hover { background: #f7f5f8; }.person-avatar { width: 31px; height: 31px; margin-right: 9px; font-size: 8px; }.person-copy { display: grid; gap: 2px; }.person-copy strong { color: #3a3740; font-size: 12px; font-weight: 700; }.person-copy small { color: #98949d; font-size: 10px; }.person .presence { border-color: #fff; }.person:hover .presence { border-color: #f7f5f8; }
+.members-label { margin: 25px 5px 10px; color: #98949d; font-size: 10px; font-weight: 750; letter-spacing: .04em; }.people-list { display: grid; gap: 3px; }.person { display: flex; align-items: center; width: 100%; min-height: 44px; padding: 5px; border-radius: 6px; background: transparent; text-align: left; }.person:hover { background: #f7f5f8; }.person-avatar { width: 31px; height: 31px; margin-right: 9px; font-size: 11px; }.person-copy { display: grid; gap: 2px; }.person-copy strong { color: #3a3740; font-size: 12px; font-weight: 700; }.person-copy small { color: #98949d; font-size: 10px; }.person .presence { border-color: #fff; }.person:hover .presence { border-color: #f7f5f8; }
 .job-list { display: grid; gap: 6px; }
 .job-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; border-radius: 6px; padding: 7px; background: #faf9fb; }
 .job-row > div { display: grid; gap: 2px; min-width: 0; }
