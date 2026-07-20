@@ -2238,11 +2238,8 @@ mod tests {
                 finish_receiver: None,
             }]),
         )])));
-        let runtime = RuntimeManager::new(
-            fixture.pool.clone(),
-            adapter.clone(),
-            Arc::new(RecordingEmitter::default()),
-        );
+        let emitter = Arc::new(RecordingEmitter::default());
+        let runtime = RuntimeManager::new(fixture.pool.clone(), adapter.clone(), emitter.clone());
 
         runtime.notify_session_has_queued_job(joined.session.id);
         wait_for_job_status(&fixture.pool, joined_job.id, AgentJobStatus::Completed).await;
@@ -2284,6 +2281,208 @@ mod tests {
                     crate::domain::PreparedDeliveryActivity::Message(_)
                 )
             }));
+        let (_, autonomous_message_count) =
+            repositories::get_channel_delivery_state(&fixture.pool, fixture.channel.id)
+                .await
+                .unwrap();
+        assert_eq!(
+            autonomous_message_count, 0,
+            "an optional no-reply result must not consume an autonomous-message slot"
+        );
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            transcript
+                .events
+                .iter()
+                .all(|event| event.author_type != EventAuthorType::AgentUser),
+            "the private no-reply marker must not become a visible agent message"
+        );
+        assert_eq!(
+            emitter
+                .channel_events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|event| event.event.event_type())
+                .collect::<Vec<_>>(),
+            vec![crate::domain::ChannelEventType::TurnFinished],
+            "silent completion publishes only its compact terminal audit"
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn no_reply_marker_fails_when_addressed_activity_requires_a_visible_reply() {
+        let fixture = RuntimeFixture::new().await;
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    final_text: turn_context::NO_REPLY_MARKER.to_owned(),
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let emitter = Arc::new(RecordingEmitter::default());
+        let runtime = RuntimeManager::new(fixture.pool.clone(), adapter, emitter.clone());
+        let job = fixture.queue_required_reply_job().await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Failed).await;
+
+        let failed_job = repositories::get_agent_job(&fixture.pool, job.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            failed_job.failure,
+            Some(SanitizedFailure::new(AgentFailureCode::OutputInvalid)),
+            "an explicitly addressed local message cannot be completed silently"
+        );
+        assert_eq!(
+            repositories::get_channel_delivery_state(&fixture.pool, fixture.channel.id)
+                .await
+                .unwrap(),
+            (0, 0),
+            "the rejected marker must not alter the agent-message ceiling"
+        );
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            transcript
+                .events
+                .iter()
+                .map(crate::domain::ChannelEvent::event_type)
+                .collect::<Vec<_>>(),
+            vec![
+                crate::domain::ChannelEventType::Message,
+                crate::domain::ChannelEventType::TurnFailed,
+            ],
+            "required work records a typed failure instead of disappearing"
+        );
+        assert!(
+            !format!("{:?}", transcript.events).contains(turn_context::NO_REPLY_MARKER),
+            "the marker must never enter durable channel history"
+        );
+        assert_eq!(
+            emitter
+                .channel_events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|event| event.event.event_type())
+                .collect::<Vec<_>>(),
+            vec![crate::domain::ChannelEventType::TurnFailed]
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ceiling_suppresses_visible_output_without_writing_text_or_downstream_activity() {
+        let fixture = RuntimeFixture::new().await;
+        let second_session = fixture.create_second_session().await;
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    final_text: "This reply exceeds the ceiling.".to_owned(),
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let emitter = Arc::new(RecordingEmitter::default());
+        let runtime = RuntimeManager::new(fixture.pool.clone(), adapter, emitter.clone());
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+        let downstream_before =
+            repositories::get_oldest_queued_agent_job(&fixture.pool, second_session.id)
+                .await
+                .unwrap()
+                .expect("the local activity should already have queued the other recipient");
+
+        sqlx::query("UPDATE channels SET consecutive_agent_message_count = 10 WHERE id = ?")
+            .bind(fixture.channel.id.to_string())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Completed).await;
+
+        assert_eq!(
+            repositories::get_channel_delivery_state(&fixture.pool, fixture.channel.id)
+                .await
+                .unwrap(),
+            (0, 10),
+            "a cap-suppressed turn preserves the ceiling state"
+        );
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            transcript
+                .events
+                .iter()
+                .map(crate::domain::ChannelEvent::event_type)
+                .collect::<Vec<_>>(),
+            vec![
+                crate::domain::ChannelEventType::Message,
+                crate::domain::ChannelEventType::TurnFinished,
+            ],
+            "cap suppression writes only the compact terminal lifecycle event"
+        );
+        let downstream_after =
+            repositories::get_oldest_queued_agent_job(&fixture.pool, second_session.id)
+                .await
+                .unwrap()
+                .expect("the pre-existing recipient delivery should remain queued");
+        assert_eq!(
+            downstream_after.delivery_through_seq, downstream_before.delivery_through_seq,
+            "the suppressed output must not create or coalesce downstream delivery work"
+        );
+        assert!(emitter.outputs.lock().unwrap().is_empty());
+        assert_eq!(
+            emitter
+                .channel_events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|event| event.event.event_type())
+                .collect::<Vec<_>>(),
+            vec![crate::domain::ChannelEventType::TurnFinished],
+            "only the committed terminal audit is published"
+        );
 
         runtime.shutdown().await;
     }
@@ -3768,6 +3967,20 @@ mod tests {
             session_id: AgentSessionId,
             _trigger_sequence: u64,
         ) -> crate::domain::AgentJob {
+            self.queue_job_with_addressed_agents(session_id, Vec::new())
+                .await
+        }
+
+        async fn queue_required_reply_job(&self) -> crate::domain::AgentJob {
+            self.queue_job_with_addressed_agents(self.session.id, vec![self.session.agent_user_id])
+                .await
+        }
+
+        async fn queue_job_with_addressed_agents(
+            &self,
+            session_id: AgentSessionId,
+            addressed_agent_user_ids: Vec<AgentUserId>,
+        ) -> crate::domain::AgentJob {
             let mut transaction = self.pool.begin().await.unwrap();
             let sequence = self.next_sequence.fetch_add(1, Ordering::SeqCst) as u64;
             let created_at = Timestamp::now().unwrap();
@@ -3780,7 +3993,7 @@ mod tests {
                     author_agent_user_id: None,
                     payload: ChannelEventPayload::Message(MessageEventPayload {
                         text: format!("message {sequence}"),
-                        addressed_agent_user_ids: Vec::new(),
+                        addressed_agent_user_ids,
                     }),
                     created_at: created_at.clone(),
                 },
