@@ -643,14 +643,28 @@ async fn invoke_adapter_attempt(
             worker,
         });
     let expected_last_delivered_seq = claim.session.last_delivered_message_seq;
-    let highest_delivered_seq = delivery
-        .delivered_activity
+    // Every message quoted to the provider is eligible for acknowledgement.
+    // Joined-session history is non-actionable but still reaches the provider,
+    // so it must advance the durable message cursor alongside current activity.
+    // Ignore messages at or below the established cursor: they need no second
+    // write and the guarded repository helper accepts only a later message.
+    let highest_delivered_message_seq = delivery
+        .historical_messages
         .iter()
-        .filter_map(|activity| match activity {
-            crate::domain::PreparedDeliveryActivity::Message(message) => Some(message.sequence),
-            crate::domain::PreparedDeliveryActivity::MemberJoined { .. }
-            | crate::domain::PreparedDeliveryActivity::MemberLeft { .. } => None,
-        })
+        .map(|message| message.sequence)
+        .chain(
+            delivery
+                .delivered_activity
+                .iter()
+                .filter_map(|activity| match activity {
+                    crate::domain::PreparedDeliveryActivity::Message(message) => {
+                        Some(message.sequence)
+                    }
+                    crate::domain::PreparedDeliveryActivity::MemberJoined { .. }
+                    | crate::domain::PreparedDeliveryActivity::MemberLeft { .. } => None,
+                }),
+        )
+        .filter(|sequence| *sequence > expected_last_delivered_seq)
         .max();
     // The receiver stays open until every adapter sender drops. This lets the
     // runtime commit ordered tool events that were already emitted when the
@@ -722,7 +736,7 @@ async fn invoke_adapter_attempt(
                                 &dependencies.pool,
                                 &claim,
                                 expected_last_delivered_seq,
-                                highest_delivered_seq,
+                                highest_delivered_message_seq,
                                 claim.job.delivery_through_seq,
                                 Timestamp::now()?,
                             ).await {
@@ -2166,6 +2180,180 @@ mod tests {
             ],
             "each durable runtime event is emitted only after its transaction commits"
         );
+    }
+
+    #[tokio::test]
+    async fn joined_history_acknowledgement_advances_the_message_cursor_through_quoted_history() {
+        let fixture = RuntimeFixture::new().await;
+        let historical_message = fixture
+            .append_local_message("Earlier context for the joining agent.")
+            .await;
+        let joining_agent = AgentUser {
+            id: AgentUserId::new(),
+            display_name: "Joining runtime agent".to_owned(),
+            provider: Provider::Codex,
+            model: "gpt-5.6-terra".to_owned(),
+            role_summary: "Verifies delivery acknowledgement boundaries.".to_owned(),
+            instructions: "Review the quoted context.".to_owned(),
+            created_at: Timestamp::now().unwrap(),
+        };
+        repositories::insert_agent_user(&fixture.pool, &joining_agent)
+            .await
+            .unwrap();
+        let joined = repositories::invite_agent_to_channel_with_joined_delivery(
+            &fixture.pool,
+            &NewAgentInvitation {
+                channel_id: fixture.channel.id,
+                agent_user_id: joining_agent.id,
+                agent_session_id: AgentSessionId::new(),
+                joined_at: Timestamp::now().unwrap(),
+            },
+            Timestamp::now().unwrap(),
+        )
+        .await
+        .unwrap();
+        let joined_job = joined
+            .activity
+            .jobs
+            .iter()
+            .find(|job| job.agent_session_id == joined.session.id)
+            .cloned()
+            .expect("joining session should receive a joined delivery");
+        let eligible_at = Timestamp::now().unwrap();
+        sqlx::query("UPDATE agent_jobs SET eligible_at = ? WHERE id = ?")
+            .bind(eligible_at.as_datetime())
+            .bind(joined_job.id.to_string())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            joined.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    final_text: turn_context::NO_REPLY_MARKER.to_owned(),
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+
+        runtime.notify_session_has_queued_job(joined.session.id);
+        wait_for_job_status(&fixture.pool, joined_job.id, AgentJobStatus::Completed).await;
+
+        let acknowledged = repositories::get_agent_session_by_id(&fixture.pool, joined.session.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            acknowledged.last_delivered_message_seq, historical_message.seq,
+            "history quoted to a joining provider advances the message cursor"
+        );
+        assert_eq!(
+            acknowledged.last_processed_activity_seq, joined.activity.event.seq,
+            "the membership high-water remains the independent activity cursor"
+        );
+        let observed_turn = adapter
+            .observed_calls
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("the joining delivery should invoke the adapter once");
+        assert_eq!(
+            observed_turn
+                .turn
+                .historical_messages
+                .iter()
+                .map(|message| message.sequence)
+                .collect::<Vec<_>>(),
+            vec![historical_message.seq]
+        );
+        assert!(observed_turn
+            .turn
+            .delivered_activity
+            .iter()
+            .all(|activity| {
+                !matches!(
+                    activity,
+                    crate::domain::PreparedDeliveryActivity::Message(_)
+                )
+            }));
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn already_acknowledged_delivery_completes_with_audit_without_invoking_an_adapter() {
+        let fixture = RuntimeFixture::new().await;
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+        let session = repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
+            .await
+            .unwrap();
+        let acknowledged_at = Timestamp::now().unwrap();
+        let mut transaction = fixture.pool.begin().await.unwrap();
+        assert!(repositories::advance_agent_session_delivery_cursor(
+            &mut transaction,
+            session.id,
+            session.last_delivered_message_seq,
+            job.delivery_through_seq,
+            &acknowledged_at,
+        )
+        .await
+        .unwrap());
+        transaction.commit().await.unwrap();
+
+        let adapter = Arc::new(BlockingAdapter::new(HashMap::new()));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Completed).await;
+
+        assert!(
+            adapter.calls.lock().unwrap().is_empty(),
+            "a delivery at or below the activity cursor must not reach a provider"
+        );
+        let completed_session = repositories::get_agent_session_by_id(&fixture.pool, session.id)
+            .await
+            .unwrap();
+        assert_eq!(completed_session.status, AgentSessionStatus::Idle);
+        assert_eq!(
+            completed_session.last_completed_turn_seq,
+            Some(job.delivery_through_seq)
+        );
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            transcript
+                .events
+                .iter()
+                .map(crate::domain::ChannelEvent::event_type)
+                .collect::<Vec<_>>(),
+            vec![
+                crate::domain::ChannelEventType::Message,
+                crate::domain::ChannelEventType::TurnFinished,
+            ],
+            "stale completion keeps the terminal lifecycle audit without a visible reply"
+        );
+
+        runtime.shutdown().await;
     }
 
     #[tokio::test]

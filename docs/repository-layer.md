@@ -105,7 +105,13 @@ matches and returns whether it did. Job failures use the typed
 `SanitizedFailure` JSON value; provider-session IDs and timestamps are bound as
 typed values. Delivery-cursor advancement is a separate guarded update: the
 target must be a later, existing `message` event in that session's channel, so
-callers cannot advance a cursor to a tool or lifecycle event.
+callers cannot advance a cursor to a tool or lifecycle event. Prompt acceptance
+advances that message cursor only to the latest message actually quoted to the
+provider, including joined-session history, and advances the separate activity
+cursor through the claimed high-water. A membership-only delivery consequently
+advances no fabricated message cursor. A running claim already covered by its
+activity cursor completes with its terminal audit lifecycle without starting a
+provider.
 
 For a running turn, the repository also owns three guarded immediate
 transactions: prompt-acceptance cursor advancement, compact normalized tool
