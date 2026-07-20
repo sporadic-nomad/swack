@@ -310,10 +310,12 @@ impl<'a> ChannelService<'a> {
         } = &result
         {
             changes.record_channel_event(invitation.activity.event.clone());
-            changes.record_session_update(invitation.session.clone());
             for job in &invitation.activity.jobs {
                 changes.record_job_update(channel.id, job.clone());
                 changes.record_queued_session(job.agent_session_id);
+            }
+            for session in &invitation.activity.sessions {
+                changes.record_session_update(session.clone());
             }
         }
         changes.publish(self.frontend_event_emitter, self.worker_notifier);
@@ -408,10 +410,12 @@ impl<'a> ChannelService<'a> {
         .await?;
         let mut changes = PostCommitChanges::default();
         changes.record_channel_event(created_invitation.activity.event.clone());
-        changes.record_session_update(created_invitation.session.clone());
         for job in &created_invitation.activity.jobs {
             changes.record_job_update(created_invitation.member.channel_id, job.clone());
             changes.record_queued_session(job.agent_session_id);
+        }
+        for session in &created_invitation.activity.sessions {
+            changes.record_session_update(session.clone());
         }
         // The joined invitation transaction has committed before it returns.
         changes.publish(self.frontend_event_emitter, self.worker_notifier);
@@ -1926,6 +1930,149 @@ mod tests {
             1,
             "a conflicting invitation must not create another session"
         );
+    }
+
+    #[tokio::test]
+    async fn invitation_publishes_committed_join_and_coalesced_roster_delivery_after_commit() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let setup_service = ChannelService::new(&pool);
+        let channel = setup_service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+        let existing_agent = insert_test_agent_user(&pool).await;
+        let joining_agent = insert_named_test_agent_user(&pool, "Joining agent").await;
+        let existing_invitation = setup_service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: existing_agent.id,
+                },
+            )
+            .await
+            .expect("existing agent should be invited");
+
+        let frontend_events = RecordingFrontendEventEmitter::default();
+        let worker_notifier = RecordingWorkerNotifier::default();
+        let service = ChannelService::with_post_commit_dependencies(
+            &pool,
+            &frontend_events,
+            &worker_notifier,
+        );
+        let joining_invitation = service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: joining_agent.id,
+                },
+            )
+            .await
+            .expect("joining agent should commit with bootstrap work");
+
+        let joined_event = repositories::list_channel_event_page(
+            &pool,
+            channel.id,
+            &EventPageRequest {
+                cursor: None,
+                direction: EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .expect("committed membership activity should be readable")
+        .events
+        .into_iter()
+        .find(|event| {
+            matches!(
+                event.payload,
+                ChannelEventPayload::MemberJoined(ref payload)
+                    if payload.agent_user_id == joining_agent.id
+            )
+        })
+        .expect("joining activity should be present in the committed transcript");
+        let existing_job =
+            repositories::list_queued_agent_jobs(&pool, existing_invitation.session.id)
+                .await
+                .expect("existing roster delivery should be readable")
+                .into_iter()
+                .next()
+                .expect("existing session should retain one coalesced delivery");
+        let joining_job =
+            repositories::list_queued_agent_jobs(&pool, joining_invitation.session.id)
+                .await
+                .expect("joined delivery should be readable")
+                .into_iter()
+                .next()
+                .expect("joining session should have one bootstrap delivery");
+        let existing_session =
+            repositories::get_agent_session_by_id(&pool, existing_invitation.session.id)
+                .await
+                .expect("existing session should remain readable");
+
+        assert_eq!(existing_job.delivery_through_seq, joined_event.seq);
+        assert!(existing_job
+            .delivery_reasons
+            .contains(crate::domain::DeliveryReason::MembershipChanged));
+        assert_eq!(joining_job.delivery_through_seq, joined_event.seq);
+        assert_eq!(
+            joining_job.delivery_reasons,
+            crate::domain::DeliveryReasons::single(crate::domain::DeliveryReason::Joined)
+        );
+        assert_eq!(joining_job.bootstrap_history_through_seq, None);
+        assert_eq!(
+            frontend_events.recorded_events(),
+            vec![
+                RecordedFrontendEvent::ChannelEvent(ChannelEventCreatedEvent {
+                    event: joined_event,
+                }),
+                RecordedFrontendEvent::Job(AgentJobUpdatedEvent {
+                    channel_id: channel.id,
+                    job: existing_job,
+                }),
+                RecordedFrontendEvent::Job(AgentJobUpdatedEvent {
+                    channel_id: channel.id,
+                    job: joining_job,
+                }),
+                RecordedFrontendEvent::Session(AgentSessionUpdatedEvent {
+                    session: existing_session,
+                }),
+                RecordedFrontendEvent::Session(AgentSessionUpdatedEvent {
+                    session: joining_invitation.session.clone(),
+                }),
+            ],
+            "publication contains only canonical records that were durable before the service returned"
+        );
+        assert_eq!(
+            worker_notifier.woken_session_ids(),
+            vec![
+                existing_invitation.session.id,
+                joining_invitation.session.id,
+            ],
+            "the committed roster and joined deliveries wake each affected session once"
+        );
+
+        assert_eq!(
+            service
+                .invite_agent_to_channel(
+                    &available_app_state(),
+                    InviteAgentToChannelRequest {
+                        channel_id: channel.id,
+                        agent_user_id: joining_agent.id,
+                    },
+                )
+                .await
+                .expect_err("a conflicting invitation must not publish any work"),
+            AppError::conflict()
+        );
+        assert_eq!(frontend_events.recorded_events().len(), 5);
+        assert_eq!(worker_notifier.woken_session_ids().len(), 2);
     }
 
     #[tokio::test]
