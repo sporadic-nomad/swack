@@ -178,20 +178,20 @@ mod tests {
     #[tokio::test]
     async fn invalid_agent_user_values_return_validation_without_writing() {
         let (_temporary_directory, pool) = open_test_database().await;
-        let unavailable_state = unavailable_app_state();
+        let available_state = available_app_state();
         let service = AgentUserService::new(&pool);
 
         for request in [
-            valid_request("   ", "gpt-5-codex", "Review the changes."),
+            valid_request("   ", "gpt-5.6-terra", "Review the changes."),
             valid_request("Review agent", "\u{2003}\n\t", "Review the changes."),
             valid_request("Review agent", "--unsafe-model", "Review the changes."),
             valid_request("Review agent", "gpt-5\n-codex", "Review the changes."),
-            valid_request("Review agent", "gpt-5-codex", " \n\u{2003}\t "),
+            valid_request("Review agent", "gpt-5.6-terra", " \n\u{2003}\t "),
         ] {
             let error = service
-                .create_agent_user(&unavailable_state, request)
+                .create_agent_user(&available_state, request)
                 .await
-                .expect_err("blank required values must fail before the availability gate");
+                .expect_err("invalid profile values must fail before durable writes");
             assert_eq!(error.code, AppErrorCode::Validation);
             assert!(
                 repositories::list_agent_users(&pool)
@@ -213,7 +213,7 @@ mod tests {
             (
                 valid_request(
                     &"n".repeat(MAX_AGENT_USER_DISPLAY_NAME_LENGTH + 1),
-                    "gpt-5-codex",
+                    "gpt-5.6-terra",
                     "Review the changes.",
                 ),
                 "The agent user display name is invalid.",
@@ -229,7 +229,7 @@ mod tests {
             (
                 valid_request(
                     "Review agent",
-                    "gpt-5-codex",
+                    "gpt-5.6-terra",
                     &"i".repeat(MAX_AGENT_USER_INSTRUCTIONS_LENGTH + 1),
                 ),
                 "The agent user instructions are invalid.",
@@ -251,32 +251,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_codex_rejects_create_without_writing_but_allows_listing() {
+    async fn only_the_supported_model_slugs_persist_and_unsupported_values_do_not_write() {
+        let (_temporary_directory, pool) = open_test_database().await;
+        let available_state = available_app_state();
+        let service = AgentUserService::new(&pool);
+
+        for model in ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"] {
+            let created = service
+                .create_agent_user(
+                    &available_state,
+                    valid_request("Review agent", model, "Review the requested changes."),
+                )
+                .await
+                .expect("each supported model slug must persist")
+                .agent_user;
+            assert_eq!(created.model, model);
+        }
+
+        let persisted_count = repositories::list_agent_users(&pool)
+            .await
+            .expect("persisted agent users should remain readable")
+            .len();
+        for model in ["gpt-5-codex", "gpt-5.6-terra-preview", "custom-model"] {
+            assert_eq!(
+                service
+                    .create_agent_user(
+                        &available_state,
+                        valid_request("Review agent", model, "Review the requested changes."),
+                    )
+                    .await
+                    .expect_err("unsupported model values must be rejected"),
+                AppError::validation_with_message("The agent user model is invalid.")
+            );
+            assert_eq!(
+                repositories::list_agent_users(&pool)
+                    .await
+                    .expect("rejected profiles must not change the durable list")
+                    .len(),
+                persisted_count
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_profile_validation_uses_the_same_supported_model_catalogue() {
+        let (_temporary_directory, pool) = open_test_database().await;
+        let available_state = available_app_state();
+        let service = AgentUserService::new(&pool);
+        let valid_profile = service
+            .create_agent_user(
+                &available_state,
+                valid_request(
+                    "Review agent",
+                    "gpt-5.6-terra",
+                    "Review the requested changes.",
+                ),
+            )
+            .await
+            .expect("a supported profile should be created")
+            .agent_user;
+
+        for model in ["gpt-5-codex", "gpt-5.6-terra-preview", "custom-model"] {
+            let mut unsupported_profile = valid_profile.clone();
+            unsupported_profile.model = model.to_owned();
+            assert_eq!(
+                validate_durable_agent_user(&unsupported_profile)
+                    .expect_err("durable profiles must reject unsupported model values"),
+                AppError::validation_with_message("The agent user model is invalid.")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_agent_user_creation_does_not_require_codex_availability() {
         let (_temporary_directory, pool) = open_test_database().await;
         let unavailable_state = unavailable_app_state();
         let service = AgentUserService::new(&pool);
 
-        assert_eq!(
-            service
-                .create_agent_user(
-                    &unavailable_state,
-                    valid_request(
-                        "Review agent",
-                        "gpt-5-codex",
-                        "Review the requested changes."
-                    )
-                )
-                .await
-                .expect_err("unavailable Codex must reject mutation"),
-            AppError::unavailable()
-        );
+        let created = service
+            .create_agent_user(
+                &unavailable_state,
+                valid_request(
+                    "Review agent",
+                    "gpt-5.6-terra",
+                    "Review the requested changes.",
+                ),
+            )
+            .await
+            .expect("creating an immutable persona must not require Codex availability")
+            .agent_user;
+        assert_eq!(created.model, "gpt-5.6-terra");
         assert_eq!(
             service
                 .list_agent_users(ListAgentUsersRequest {})
                 .await
-                .expect("read-only listing remains available")
+                .expect("created personas remain readable")
                 .agent_users,
-            Vec::new()
+            vec![created]
         );
     }
 
@@ -295,7 +366,7 @@ mod tests {
                 &available_state,
                 valid_request(
                     "  Review  agent  ",
-                    "  gpt-5-codex  ",
+                    "  gpt-5.6-terra  ",
                     "\n  Review the first change.\n\nKeep interior formatting.  \n",
                 ),
             )
@@ -307,7 +378,7 @@ mod tests {
                 &available_state,
                 valid_request(
                     "Build agent",
-                    "gpt-5-codex",
+                    "gpt-5.6-terra",
                     "Implement the requested task.",
                 ),
             )
@@ -317,7 +388,7 @@ mod tests {
 
         assert_eq!(first.provider, Provider::Codex);
         assert_eq!(first.display_name, "Review  agent");
-        assert_eq!(first.model, "gpt-5-codex");
+        assert_eq!(first.model, "gpt-5.6-terra");
         assert_eq!(
             first.instructions,
             "Review the first change.\n\nKeep interior formatting."
