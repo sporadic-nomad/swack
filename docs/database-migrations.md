@@ -1,102 +1,83 @@
 ---
 type: Decision
 title: Embedded SQLite migrations
-description: Ordered SQLx migrations are compiled into Swack and run before repositories access SQLite.
+description: The active V2 asynchronous-chat migration set is embedded and runs before database recovery.
 tags: [backend, sqlite, migrations]
-timestamp: 2026-07-19T00:00:00Z
+timestamp: 2026-07-20T00:00:00Z
 ---
 
 # Decision
 
-SQLite migrations live in `src-tauri/migrations/` and are embedded in the
-desktop binary with SQLx. Database initialization runs them before the pool is
-made available to application repositories, then transactionally recovers any
-jobs left `starting` or `running` by the prior desktop process.
+The active SQLite migration set lives in src-tauri/migrations-v2/ and is
+embedded in the desktop binary with SQLx. Production opens
+swack-asynchronous-chat-v2.sqlite3 in the app-data directory, runs the
+embedded migrations, then performs startup recovery before exposing the pool
+to repositories.
 
-Cargo watches the migration directory, so adding or editing a migration causes
-the binary to be rebuilt with the current embedded migration set.
+The former src-tauri/migrations/ set and `swack.sqlite3` are V1 prototype
+data. On production startup, Swack performs the explicit one-way clean reset
+requested on 2026-07-20: it removes only the exact app-data files
+`swack.sqlite3`, `swack.sqlite3-wal`, and `swack.sqlite3-shm` before opening
+the V2 database. When the legacy main path is a regular file, Swack opens it
+without creating it and attempts a bounded SQLite exclusive transaction around
+that cleanup pass. If SQLite reports a conflicting lock, initialization fails
+with a database-initialization error before that pass renames or deletes a
+target. An idle process or a process without a conflicting SQLite lock does not
+by itself prevent cleanup.
+
+Before the first target is renamed, the reset no-follow-preflights every exact
+candidate. It accepts only regular files and symbolic links, then stages valid
+targets under the deterministic private app-data namespace
+`.swack-v1-reset-staging/` with only those same three filenames. Every later
+production startup validates that namespace and finishes deleting its exact
+staged files before it considers current V1 paths. Unknown entries, a symlinked
+or non-directory namespace, a directory/special reset target, or any cleanup
+failure stops startup and is surfaced as a database-initialization error.
+Symbolic links are removed or renamed as links; their targets are never opened,
+inspected, or traversed. Missing main files do not have a V1 SQLite owner, so
+the same exact-sidecar cleanup can safely handle orphaned WAL and SHM entries.
+
+Filesystem rename and unlink operations are not transactional. Preflight,
+deterministic staging, best-effort restoration of not-yet-deleted targets after
+a current-pass failure, and restart-time staged cleanup minimize partial-reset
+failures; they do not make a reset atomic. A crash can therefore leave a subset
+of exact V1 files removed or staged, but the next reset retries only the fixed
+main/WAL/SHM paths and never recursively removes app-data.
+
+The reset does not recurse into app data. In particular, it does not delete or
+traverse generated channel directories, a user-selected working directory, or
+any non-exact neighboring filename.
+
+Cargo watches migrations-v2, so adding or editing an active migration rebuilds
+the binary with the current embedded migration set.
 
 # Migration sequence
 
-- `0001_database_bootstrap.sql` reserves the initial migration version without
-  adding application-domain tables. It provides a durable, testable migration
-  baseline.
-- The core identity and channel schema is deliberately the subsequent
-  `0002_core_identity_and_channels.sql` migration from task 004.
-- `0003_transcript_sessions_and_jobs.sql` adds the canonical channel-event
-  transcript, one membership-backed session per invited agent/channel pair,
-  and durable agent jobs. It includes the partial execution-slot index that
-  permits one `starting` or `running` job per session while retaining an
-  unlimited FIFO queue.
-- `0004_normalize_agent_user_models.sql` updates every `agent_users.model`
-  value outside `gpt-5.6-luna`, `gpt-5.6-terra`, and `gpt-5.6-sol` to
-  `gpt-5.6-terra`. It changes no schema, ID, membership, session, job, or
-  transcript record; only the legacy model selection is replaced.
-- `0005_direct_messages.sql` adds the one-agent-to-one-channel direct-message
-  mapping, requires its matching durable session, and rejects any additional
-  agent membership in a mapped direct message.
-- `0006_optional_direct_message_working_directory.sql` rebuilds `channels`
-  without the directory `NOT NULL` constraint so a direct message may begin as
-  a general conversation; non-null directory values retain the canonical-path
-  storage guard. SQLite must disable foreign-key enforcement for this parent
-  table rebuild, so the database initializer runs this one embedded script on
-  a single connection outside SQLx 0.8.6's otherwise transactional SQLite
-  migration runner, records the normal SQLx checksum afterward, and verifies
-  the complete embedded migration set.
+- 0001_asynchronous_agent_chat.sql is the complete fresh baseline for the
+  incompatible asynchronous-chat schema.
 
-Migration versions are ordered and never reused after release. A migrated
-database records each embedded migration once; rerunning initialization is
-idempotent. Recovery does not replay work: it marks active prior-process jobs
-`interrupted`, records one compact `turn_interrupted` event per job, marks the
-associated sessions `failed`, and leaves queued jobs untouched for explicit
-retry. Only after that transaction commits does initialization return the
-recovered records to Tauri setup, which best-effort emits the normal durable
-event, job, and session notifications. Recovery never wakes a worker.
+Migration versions are ordered and never reused after release. A V2 database
+records each embedded migration once; rerunning initialization validates the
+same baseline idempotently.
 
-The 0004 model normalization is intentionally one-way. Application rollback
-can restore earlier code but cannot recover an individual pre-normalization
-model value without a database backup. The migration runs before repositories
-and prepared-turn validation consume durable agent profiles, keeping existing
-profiles compatible with the current closed model catalogue.
+# Startup order
 
-# Schema validation boundaries
+Database initialization keeps this order:
 
-The core identity and channel migration validates UUID text as lowercase
-hyphenated `8-4-4-4-12` hexadecimal values. The canonical database timestamp
-representation is the format emitted by SQLx 0.8's typed
-`chrono::DateTime<Utc>` SQLite bind: `YYYY-MM-DDTHH:MM:SS+00:00`, with an
-optional nonzero `3`, `6`, or `9`-digit fractional part before `+00:00`.
-SQLite checks Gregorian calendar validity, including leap years, rather than
-relying on its permissive date conversion; it also permits Chrono's `:60`
-leap-second representation.
+1. exclusively lock and remove the exact V1 database reset files from app data;
+2. prepare the app-owned general Codex working directory;
+3. open a SQLite pool with foreign keys, WAL journaling, and the busy timeout;
+4. run embedded V2 migrations;
+5. verify that no active V2 delivery needs recovery; and
+6. return the initialized pool and committed recovery records to Tauri.
 
-V1 persists years `0000` through `9999` inclusive. The domain `Timestamp`
-wrapper enforces that range when timestamps enter command or repository APIs,
-because Chrono itself also permits extended signed years outside this schema
-range. Frontend DTO Serde remains Chrono's UTC representation, which uses `Z`
-instead of the database's `+00:00` suffix; repositories bind the contained
-`DateTime<Utc>` directly so SQLx owns the storage formatting.
-
-The transcript and job migration applies that same UUID and timestamp contract
-to every new identifier and lifecycle timestamp. Its JSON columns use SQLite's
-`json_valid` check for text storage only; Rust validates the closed,
-application-specific channel-event and sanitized-failure payload types before
-they are written.
-
-The non-null `channels.working_directory` constraint is only a
-platform-neutral syntactic storage guard. It accepts normalized-looking POSIX
-absolute paths and the verbatim drive and UNC path forms that
-`std::fs::canonicalize` emits on Windows, while rejecting relative paths and
-obvious `.` and `..` segments. A null value is reserved for a direct message
-without a selected project context; workspace channels persist either a
-user-selected canonical path or Swack's generated app-owned directory. SQL
-cannot establish that a non-null path exists, is a directory, has been
-canonicalized by the filesystem, or does not traverse a symlink. The
-channel-creation service must perform those filesystem checks before storing a
-channel.
+The delivery-specific recovery semantics are defined with the asynchronous
+delivery implementation. Until then, startup does not reinterpret a V2
+coalesced delivery as a V1 target-only job. The ordering prevents repositories
+from observing a pre-migration database.
 
 # Related documents
 
 - [Backend test database helper](./backend-test-database.md) - Temporary
-  databases use this same embedded migration sequence.
+  databases use the same embedded migration set.
 - [Definitions](./definitions.md) - Shared backend domain terminology.

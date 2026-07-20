@@ -18,7 +18,6 @@ use crate::domain::{
     EventPageDirection, EventPageRequest, MessageEventPayload, Provider, SanitizedFailure,
     SessionRebuiltEventPayload, Timestamp, ToolFinishedEventPayload, ToolOutcome,
     ToolStartedEventPayload, TurnFailedEventPayload, TurnFinishedEventPayload,
-    TurnInterruptedEventPayload,
 };
 
 /// A channel directory already canonicalized and approved by the channel service.
@@ -2220,9 +2219,13 @@ pub async fn advance_agent_session_delivery_cursor(
 }
 
 /// Finds prior-process jobs that were executing at shutdown, without mutating any queue.
+///
+/// The V2 delivery high-water mark is temporarily aliased to the legacy
+/// `AgentJob::trigger_event_seq` DTO field. Delivery-specific repository types
+/// replace that compatibility mapping with the delivery-engine work.
 pub async fn list_jobs_requiring_startup_recovery(pool: &SqlitePool) -> AppResult<Vec<AgentJob>> {
     let rows = sqlx::query(
-        "SELECT id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+        "SELECT id, agent_session_id, delivery_through_seq AS trigger_event_seq, status, attempt_count, failure_json, \
                 started_at, finished_at, created_at \
          FROM agent_jobs \
          WHERE status IN ('starting', 'running') \
@@ -2235,113 +2238,27 @@ pub async fn list_jobs_requiring_startup_recovery(pool: &SqlitePool) -> AppResul
     rows.iter().map(decode_agent_job).collect()
 }
 
-/// Makes all jobs left active by a prior process truthfully interrupted.
+/// Verifies that fresh V2 startup has no active delivery requiring recovery.
 ///
-/// Each recovered job retains its original attempt count and start time, gains
-/// the finite interrupted failure and finish timestamp, and appends exactly one
-/// compact `turn_interrupted` event. Its associated session becomes failed so
-/// any later queued work remains paused until the human explicitly retries the
-/// failed/interrupted job. Existing queued jobs are never selected or changed.
+/// The one-way V1 reset deletes the only database that could contain V1 active
+/// jobs. V2's coalesced-delivery recovery semantics arrive with the delivery
+/// engine, so this startup guard deliberately queries only columns shared by
+/// the V2 schema and refuses to reinterpret a V2 delivery as a V1 turn.
 pub async fn recover_interrupted_jobs_on_startup(
     pool: &SqlitePool,
 ) -> AppResult<Vec<StartupRecoveryRecord>> {
-    let recovered_at = Timestamp::now()?;
-    let mut transaction = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(AppError::from)?;
-    let rows = sqlx::query(
-        "SELECT id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
-                started_at, finished_at, created_at \
-         FROM agent_jobs \
-         WHERE status IN ('starting', 'running') \
-         ORDER BY created_at ASC, id ASC",
+    let active_delivery_exists: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM agent_jobs WHERE status IN ('starting', 'running') LIMIT 1",
     )
-    .fetch_all(&mut *transaction)
+    .fetch_optional(pool)
     .await
     .map_err(AppError::from)?;
-    let active_jobs = rows
-        .iter()
-        .map(decode_agent_job)
-        .collect::<AppResult<Vec<_>>>()?;
-    let mut recovered = Vec::with_capacity(active_jobs.len());
 
-    for job in active_jobs {
-        let session =
-            get_agent_session_by_id_in_transaction(&mut transaction, job.agent_session_id).await?;
-        let job_changed = transition_agent_job(
-            &mut transaction,
-            job.id,
-            &AgentJobTransition {
-                expected_status: job.status,
-                next_status: AgentJobStatus::Interrupted,
-                attempt_count: job.attempt_count,
-                failure: Some(SanitizedFailure::new(
-                    crate::domain::AgentFailureCode::Interrupted,
-                )),
-                started_at: job.started_at.clone(),
-                finished_at: Some(recovered_at.clone()),
-            },
-        )
-        .await?;
-        if !job_changed {
-            return Err(AppError::conflict());
-        }
-
-        let session_changed = transition_agent_session(
-            &mut transaction,
-            session.id,
-            &AgentSessionTransition {
-                expected_status: session.status,
-                next_status: AgentSessionStatus::Failed,
-                provider_session_id: session.provider_session_id.clone(),
-                last_completed_turn_seq: session.last_completed_turn_seq,
-                updated_at: recovered_at.clone(),
-            },
-        )
-        .await?;
-        if !session_changed {
-            return Err(AppError::conflict());
-        }
-
-        let event = append_channel_event(
-            &mut transaction,
-            &NewChannelEvent {
-                id: ChannelEventId::new(),
-                channel_id: session.channel_id,
-                author_type: EventAuthorType::System,
-                author_agent_user_id: None,
-                payload: ChannelEventPayload::TurnInterrupted(TurnInterruptedEventPayload {
-                    agent_session_id: session.id,
-                    agent_job_id: job.id,
-                    trigger_event_seq: job.trigger_event_seq,
-                }),
-                created_at: recovered_at.clone(),
-            },
-        )
-        .await?;
-
-        recovered.push(StartupRecoveryRecord {
-            event,
-            job: AgentJob {
-                status: AgentJobStatus::Interrupted,
-                failure: Some(SanitizedFailure::new(
-                    crate::domain::AgentFailureCode::Interrupted,
-                )),
-                finished_at: Some(recovered_at.clone()),
-                ..job
-            },
-            session: AgentSession {
-                status: AgentSessionStatus::Failed,
-                updated_at: recovered_at.clone(),
-                ..session
-            },
-        });
+    if active_delivery_exists.is_some() {
+        return Err(AppError::internal());
     }
 
-    transaction.commit().await.map_err(AppError::from)?;
-
-    Ok(recovered)
+    Ok(Vec::new())
 }
 
 fn decode_agent_user(row: &SqliteRow) -> AppResult<AgentUser> {

@@ -20,7 +20,7 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
 | --- | --- | --- | --- |
 | [T00](./tasks/00-resolve-agent-output-addressing.md) | Resolve agent-output addressing | complete | — |
 | [T01](./tasks/01-create-v2-baseline-migration.md) | Create the V2 baseline migration | complete | — |
-| [T02](./tasks/02-switch-database-startup-to-v2.md) | Switch database startup to V2 | not started | T01 |
+| [T02](./tasks/02-switch-database-startup-to-v2.md) | Switch database startup to V2 | complete | T01 |
 | [T03](./tasks/03-update-v2-database-test-support.md) | Update database test support | not started | T01, T02 |
 | [T04](./tasks/04-add-public-agent-role-summary.md) | Add public agent role summaries | not started | T01 |
 | [T05](./tasks/05-model-addressed-messages-and-membership-events.md) | Model addressed messages and membership events | not started | T01 |
@@ -61,6 +61,13 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
 | [T40](./tasks/40-cover-svelte-invariants.md) | Cover Svelte invariants | not started | T30–T33 |
 | [T41](./tasks/41-update-durable-wiki-concepts.md) | Update durable wiki concepts | not started | T34–T40 |
 | [T42](./tasks/42-run-full-validation-and-desktop-smoke-test.md) | Run full validation and desktop smoke test | not started | T34–T41 |
+
+## Implementation notes
+
+- 2026-07-20 — T02 reset policy was explicitly revised by the user: production
+  startup deletes the exact legacy `swack.sqlite3` database and its `-wal` and
+  `-shm` sidecars before creating or opening V2. This does not permit recursive
+  deletion or touching channel working directories.
 
 ## Milestones
 
