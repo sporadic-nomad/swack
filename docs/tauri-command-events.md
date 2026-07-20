@@ -70,10 +70,10 @@ The V1 channel command surface has exactly these operations:
   canonical directory. V1 bounds names to 160 UTF-8 bytes and incoming path
   text to 32 KiB before filesystem work. It requires Codex availability before
   its write.
-- `list_channels` accepts an empty request and returns each persisted channel
-  with every invited agent's identity and current durable session summary,
-  plus direct-message summaries separately. It remains readable while Codex is
-  unavailable.
+- `list_channels` accepts an empty request and returns one consistent SQLite
+  snapshot of each persisted channel with every invited agent's identity and
+  current durable session summary, plus direct-message summaries separately.
+  It remains readable while Codex is unavailable.
 - `invite_agent_to_channel` accepts typed channel and agent-user UUIDs. It
   atomically creates the membership and one idle agent session, rejects unknown
   IDs and duplicate invitations through stable errors, and requires Codex

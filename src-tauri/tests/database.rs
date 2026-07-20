@@ -119,7 +119,7 @@ async fn identity_and_channel_ids_require_lowercase_canonical_uuid_text() {
 }
 
 #[tokio::test]
-async fn direct_message_mapping_requires_one_existing_agent_membership() {
+async fn direct_message_mapping_requires_one_existing_agent_membership_and_session() {
     let test_database = open_test_database()
         .await
         .expect("temporary database should open");
@@ -138,12 +138,41 @@ async fn direct_message_mapping_requires_one_existing_agent_membership() {
         .await
         .expect("direct recipient membership should insert");
 
+    assert!(
+        query("INSERT INTO direct_messages (channel_id, agent_user_id) VALUES (?, ?)")
+            .bind(CHANNEL_ONE_ID)
+            .bind(AGENT_USER_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "a mapped direct message needs its recipient session"
+    );
+    insert_agent_session(
+        pool,
+        AGENT_SESSION_ONE_ID,
+        CHANNEL_ONE_ID,
+        AGENT_USER_ID,
+        "idle",
+        0,
+        None,
+    )
+    .await
+    .expect("direct recipient session should insert");
     query("INSERT INTO direct_messages (channel_id, agent_user_id) VALUES (?, ?)")
         .bind(CHANNEL_ONE_ID)
         .bind(AGENT_USER_ID)
         .execute(pool)
         .await
-        .expect("a mapped direct message needs its recipient membership");
+        .expect("a mapped direct message needs its recipient membership and session");
+
+    assert!(
+        query("DELETE FROM agent_sessions WHERE id = ?")
+            .bind(AGENT_SESSION_ONE_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "a direct-message mapping must retain its recipient session"
+    );
 
     assert!(
         insert_channel_member(pool, CHANNEL_ONE_ID, SECOND_AGENT_USER_ID)

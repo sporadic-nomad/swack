@@ -32,7 +32,9 @@ It returns an existing mapping unchanged or creates a channel named from the
 immutable agent display name, its sole membership and idle session, and the
 mapping together. Normal channel listing excludes mapped direct-message
 channels, while the direct-message query returns the same trusted member and
-session summary. A mapped channel rejects further invitations.
+session summary. The two navigation collections are read from one SQLite
+snapshot, so a concurrent direct-message creation cannot duplicate its backing
+channel in the response. A mapped channel rejects further invitations.
 
 Channel insertion takes a `CanonicalWorkingDirectory` value rather than a raw
 frontend request string. The future channel service owns filesystem existence,

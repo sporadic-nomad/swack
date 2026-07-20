@@ -421,11 +421,37 @@ pub async fn get_channel(pool: &SqlitePool, channel_id: ChannelId) -> AppResult<
     decode_channel(&row)
 }
 
-/// Lists every channel and its complete invited-agent summary in stable order.
+/// Lists workspace channels and direct messages from one consistent read snapshot.
+///
+/// A direct-message creation changes which of these two collections owns its
+/// backing channel. Reading both queries in the same SQLite transaction keeps
+/// a concurrent creation from surfacing that channel in both collections.
+pub async fn list_channel_navigation_summaries(
+    pool: &SqlitePool,
+) -> AppResult<(Vec<ChannelSummary>, Vec<DirectMessageSummary>)> {
+    let mut transaction = pool.begin().await.map_err(AppError::from)?;
+    let channels = list_channels_in_transaction(&mut transaction).await?;
+    let direct_messages = list_direct_messages_in_transaction(&mut transaction).await?;
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok((channels, direct_messages))
+}
+
+/// Lists every workspace channel and its complete invited-agent summary in stable order.
 ///
 /// The query intentionally returns all member data with the channel records so
 /// a sidebar or channel view does not require one UI-driven query per channel.
 pub async fn list_channels(pool: &SqlitePool) -> AppResult<Vec<ChannelSummary>> {
+    let mut transaction = pool.begin().await.map_err(AppError::from)?;
+    let channels = list_channels_in_transaction(&mut transaction).await?;
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(channels)
+}
+
+async fn list_channels_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+) -> AppResult<Vec<ChannelSummary>> {
     let rows = sqlx::query(
         "SELECT \
              channels.id AS channel_id, \
@@ -459,7 +485,7 @@ pub async fn list_channels(pool: &SqlitePool) -> AppResult<Vec<ChannelSummary>> 
              channel_agent_members.joined_at ASC, \
              channel_agent_members.agent_user_id ASC",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut **transaction)
     .await
     .map_err(AppError::from)?;
 
@@ -487,6 +513,16 @@ pub async fn list_channels(pool: &SqlitePool) -> AppResult<Vec<ChannelSummary>> 
 
 /// Lists private agent conversations separately from workspace channels.
 pub async fn list_direct_messages(pool: &SqlitePool) -> AppResult<Vec<DirectMessageSummary>> {
+    let mut transaction = pool.begin().await.map_err(AppError::from)?;
+    let direct_messages = list_direct_messages_in_transaction(&mut transaction).await?;
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(direct_messages)
+}
+
+async fn list_direct_messages_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+) -> AppResult<Vec<DirectMessageSummary>> {
     let rows = sqlx::query(
         "SELECT \
              channels.id AS channel_id, \
@@ -514,7 +550,7 @@ pub async fn list_direct_messages(pool: &SqlitePool) -> AppResult<Vec<DirectMess
              AND agent_sessions.agent_user_id = direct_messages.agent_user_id \
          ORDER BY channels.created_at ASC, channels.id ASC",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut **transaction)
     .await
     .map_err(AppError::from)?;
 

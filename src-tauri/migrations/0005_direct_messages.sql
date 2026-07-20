@@ -23,9 +23,14 @@ CREATE TABLE direct_messages (
         AND agent_user_id NOT GLOB '*[^0-9a-f-]*'
     ),
     -- This foreign key guarantees the mapped agent is the channel's invited
-    -- participant and consequently owns its direct-message agent session.
+    -- participant.
     FOREIGN KEY (channel_id, agent_user_id)
         REFERENCES channel_agent_members(channel_id, agent_user_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    -- A mapped direct message is always visible and runnable because its one
+    -- invited agent must also retain the matching durable session.
+    FOREIGN KEY (channel_id, agent_user_id)
+        REFERENCES agent_sessions(channel_id, agent_user_id)
         ON UPDATE RESTRICT ON DELETE RESTRICT
 );
 

@@ -271,9 +271,12 @@ impl<'a> ChannelService<'a> {
         &self,
         _request: ListChannelsRequest,
     ) -> AppResult<ListChannelsResponse> {
+        let (channels, direct_messages) =
+            repositories::list_channel_navigation_summaries(self.pool).await?;
+
         Ok(ListChannelsResponse {
-            channels: repositories::list_channels(self.pool).await?,
-            direct_messages: repositories::list_direct_messages(self.pool).await?,
+            channels,
+            direct_messages,
         })
     }
 

@@ -17,7 +17,7 @@ creating a second message pipeline.
 
 - An agent user has at most one direct message in the workspace.
 - The `direct_messages` table maps that agent user to its backing channel and
-  requires the agent's matching channel membership.
+  requires the agent's matching channel membership and durable session.
 - The direct-message channel has exactly that one agent membership. The
   repository and a SQLite trigger both reject later invitations.
 - Existing workspace-channel records remain unchanged. `list_channels` returns
