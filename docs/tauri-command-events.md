@@ -114,23 +114,24 @@ rename, direct-message deletion, or agent-removal command.
 ## Message-post command
 
 `post_channel_message` accepts only a typed `channel_id`, `text`, and explicit
-`target_agent_user_ids`. The frontend resolves composer `@Display name`
+`addressed_agent_user_ids`. The frontend resolves composer `@Display name`
 mentions into that ID list before dispatch; the service treats the typed list
 as authoritative and never parses message text. It checks Codex availability
 before any other validation. The service removes surrounding Unicode whitespace
 from text, preserves interior text, and rejects an empty result. Duplicate
-target IDs are rejected rather than silently normalized, so the audit record
+addressed IDs are rejected rather than silently normalized, so the audit record
 always reflects the accepted request exactly.
 
-In one SQLite transaction it validates the channel and every target invitation,
-appends a `local_user` `message` event containing the typed target-ID list, and
-inserts one `queued` job for every target's session. An empty target list is a
-valid human-only message and creates no job. Unknown or non-invited targets
-roll back the whole request; the service never infers targets from message
+In one SQLite transaction it validates the channel and every addressed
+invitation, appends a `local_user` `message` event containing the typed
+addressed-ID list, and coalesces delivery for every active channel session.
+An empty addressed list is valid and creates no reply obligation, but does not
+narrow that channel-wide delivery snapshot. Unknown or non-invited addresses
+roll back the whole request; the service never infers addresses from message
 text or enqueues work in response to an agent message.
 
-When the channel is a direct message, the target list must contain exactly its
-mapped agent user. This prevents human-only and wrong-agent direct-message
+When the channel is a direct message, the addressed list must contain exactly
+its mapped agent user. This prevents human-only and wrong-agent direct-message
 writes even when the frontend is malformed.
 
 After that transaction commits, the channel service's post-commit collector
@@ -145,8 +146,14 @@ before reading SQLite, so unavailable Codex leaves durable jobs and sessions
 unchanged. A job can be retried only when its durable state is `failed` or
 `interrupted`; all other states return the stable conflict error. Retry reuses
 the same row, increments `attempt_count`, clears its safe failure and lifecycle
-timestamps, preserves its trigger and FIFO order, and returns it and its
-session as `queued`.
+timestamps, preserves its delivery high-water, causes, deadline, and FIFO
+order, and returns it and its session as `queued`.
+
+The returned job exposes its `delivery_through_seq`, `delivery_reasons`,
+optional `bootstrap_history_through_seq`, and `eligible_at` deadline. The
+returned session exposes both `last_delivered_message_seq` and
+`last_processed_activity_seq`; clients must not expect the removed
+`trigger_event_seq` field.
 
 After that transaction commits, the channel service's post-commit collector
 best-effort emits the job and session update envelopes and notifies only the
@@ -181,6 +188,9 @@ stable `not_found` error. It remains available while Codex is unavailable.
 one invitation and returns its durable session state. This pairing prevents a
 global agent identity from being resolved in the wrong channel. It too is a
 read-only SQLite command and remains available when Codex is unavailable.
+Its session DTO includes the distinct message-delivery and activity-processing
+cursors so clients can reconcile membership-only activity without treating it
+as a chat message.
 
 # Live events
 

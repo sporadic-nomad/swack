@@ -25,7 +25,7 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
 | [T04](./tasks/04-add-public-agent-role-summary.md) | Add public agent role summaries | complete | T01 |
 | [T05](./tasks/05-model-addressed-messages-and-membership-events.md) | Model addressed messages and membership events | complete | T01 |
 | [T06](./tasks/06-model-coalesced-delivery-types.md) | Model coalesced delivery types | complete | T01 |
-| [T07](./tasks/07-update-rust-command-contracts.md) | Update Rust command contracts | not started | T04, T05, T06 |
+| [T07](./tasks/07-update-rust-command-contracts.md) | Update Rust command contracts | complete | T04, T05, T06 |
 | [T08](./tasks/08-update-typescript-tauri-contracts.md) | Update TypeScript Tauri contracts | not started | T07 |
 | [T09](./tasks/09-add-recipient-validation-and-snapshots.md) | Add recipient validation and snapshots | not started | T04, T05, T06 |
 | [T10](./tasks/10-coalesce-activity-deliveries.md) | Coalesce activity deliveries | not started | T06, T09 |
