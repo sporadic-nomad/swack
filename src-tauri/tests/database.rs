@@ -34,6 +34,32 @@ async fn fresh_temporary_database_bootstraps_the_current_schema_once() {
             .any(|column| column == "is_deleted"),
         "the agent-user deactivation marker should be available after bootstrap"
     );
+    let table_names: Vec<String> =
+        query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .fetch_all(&test_database.pool)
+            .await
+            .expect("the complete current table set should be readable");
+    assert_eq!(
+        table_names,
+        vec![
+            "agent_jobs",
+            "agent_sessions",
+            "agent_users",
+            "channel_agent_members",
+            "channel_events",
+            "channels",
+            "direct_messages",
+        ],
+        "a first run installs the complete current schema without migration bookkeeping"
+    );
+    query("CREATE TABLE test_sentinel (value TEXT NOT NULL)")
+        .execute(&test_database.pool)
+        .await
+        .expect("an existing current database should accept test data");
+    query("INSERT INTO test_sentinel (value) VALUES ('preserve me')")
+        .execute(&test_database.pool)
+        .await
+        .expect("sentinel data should insert");
 
     test_database.pool.close().await;
     let reopened_pool = swack_lib::database::open_test_database(&test_database.database_path)
@@ -49,7 +75,118 @@ async fn fresh_temporary_database_bootstraps_the_current_schema_once() {
         1,
         "reopening must not replace or re-bootstrap the schema"
     );
+    assert_eq!(
+        query_scalar::<_, String>("SELECT value FROM test_sentinel")
+            .fetch_one(&reopened_pool)
+            .await
+            .expect("reopening must retain existing database data"),
+        "preserve me",
+        "the existing-current-database path must not replay the source schema"
+    );
     reopened_pool.close().await;
+}
+
+#[tokio::test]
+async fn current_schema_exposes_the_required_delivery_indexes() {
+    let test_database = open_test_database()
+        .await
+        .expect("temporary database should open");
+    let pool = &test_database.pool;
+
+    for (index_name, required_sql) in [
+        (
+            "agent_users_active_by_created_at",
+            "ON agent_users (is_deleted, created_at ASC, id ASC)",
+        ),
+        (
+            "channel_events_by_channel_seq_desc",
+            "ON channel_events (channel_id, seq DESC)",
+        ),
+        (
+            "agent_jobs_one_executing_per_session",
+            "WHERE status IN ('starting', 'running')",
+        ),
+        (
+            "agent_jobs_one_queued_per_session",
+            "WHERE status = 'queued'",
+        ),
+        (
+            "agent_jobs_eligible_fifo",
+            "ON agent_jobs (eligible_at ASC, created_at ASC, id ASC)",
+        ),
+        (
+            "agent_jobs_session_eligible_fifo",
+            "ON agent_jobs (agent_session_id, eligible_at ASC, created_at ASC, id ASC)",
+        ),
+    ] {
+        let index_sql: String =
+            query_scalar("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?")
+                .bind(index_name)
+                .fetch_one(pool)
+                .await
+                .expect("the named current-schema index should exist");
+        assert!(
+            index_sql.contains(required_sql),
+            "{index_name} must retain its current-schema definition; found: {index_sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn agent_role_summary_fixture_requires_a_public_immutable_summary() {
+    let test_database = open_test_database()
+        .await
+        .expect("temporary database should open");
+    let pool = &test_database.pool;
+
+    insert_agent_user(pool, AGENT_USER_ID, "codex")
+        .await
+        .expect("a fixture agent with its public role should insert");
+    assert!(
+        query("UPDATE agent_users SET role_summary = ? WHERE id = ?")
+            .bind("A different role")
+            .bind(AGENT_USER_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "role summaries are immutable after the agent profile is created"
+    );
+    assert!(
+        query(
+            "INSERT INTO agent_users \
+             (id, display_name, provider, model, instructions, role_summary, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(SECOND_AGENT_USER_ID)
+        .bind("Reviewer")
+        .bind("codex")
+        .bind("gpt-5.6-terra")
+        .bind("Review the change.")
+        .bind("   ")
+        .bind(standard_timestamp())
+        .execute(pool)
+        .await
+        .is_err(),
+        "role summaries must be nonblank"
+    );
+    assert!(
+        query(
+            "INSERT INTO agent_users \
+             (id, display_name, provider, model, instructions, role_summary, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(THIRD_AGENT_USER_ID)
+        .bind("Reviewer")
+        .bind("codex")
+        .bind("gpt-5.6-terra")
+        .bind("Review the change.")
+        .bind("x".repeat(161))
+        .bind(standard_timestamp())
+        .execute(pool)
+        .await
+        .is_err(),
+        "role summaries must fit the protocol byte limit"
+    );
 }
 
 #[tokio::test]
@@ -285,9 +422,9 @@ async fn persisted_timestamp_fields_accept_direct_sqlx_datetime_utc_binds() {
             .collect::<Vec<_>>(),
         vec![
             "2026-07-19T00:00:00+00:00",
-            "2026-07-19T00:00:00.123+00:00",
-            "2026-07-19T00:00:00.123456+00:00",
-            "2026-07-19T00:00:00.123456789+00:00",
+            "2026-07-19T00:00:00.120+00:00",
+            "2026-07-19T00:00:00.123450+00:00",
+            "2026-07-19T00:00:00.123456780+00:00",
         ],
         "the schema must follow SQLx's typed DateTime<Utc> SQLite encoding"
     );
@@ -456,9 +593,6 @@ async fn persisted_timestamp_fields_reject_malformed_or_noncanonical_values() {
         "2026-01-01T24:00:00+00:00",
         "2026-01-01T00:60:00+00:00",
         "2026-01-01T00:00:61+00:00",
-        "2026-07-19T00:00:00.000+00:00",
-        "2026-07-19T00:00:00.123000+00:00",
-        "2026-07-19T00:00:00.123456000+00:00",
         "2026-07-19T00:00:00.1234+00:00",
         "+10000-01-01T00:00:00+00:00",
     ]
@@ -736,7 +870,7 @@ async fn channel_events_enforce_transcript_ordering_authorship_and_json_storage(
 }
 
 #[tokio::test]
-async fn agent_sessions_require_an_invited_agent_pair_and_valid_v1_values() {
+async fn agent_sessions_require_an_invited_agent_pair_and_valid_current_cursors() {
     let test_database = open_test_database()
         .await
         .expect("temporary database should open");
@@ -826,12 +960,24 @@ async fn agent_sessions_require_an_invited_agent_pair_and_valid_v1_values() {
         "undocumented session statuses must be rejected"
     );
     assert!(
-        query("UPDATE agent_sessions SET last_delivered_seq = -1 WHERE id = ?")
+        query("UPDATE agent_sessions SET last_delivered_message_seq = -1 WHERE id = ?")
             .bind(AGENT_SESSION_ONE_ID)
             .execute(pool)
             .await
             .is_err(),
         "the delivery cursor cannot be negative"
+    );
+    assert!(
+        query(
+            "UPDATE agent_sessions \
+             SET last_delivered_message_seq = last_processed_activity_seq + 1 \
+             WHERE id = ?",
+        )
+        .bind(AGENT_SESSION_ONE_ID)
+        .execute(pool)
+        .await
+        .is_err(),
+        "a session cannot claim more delivered message activity than processed activity"
     );
     assert!(
         query("UPDATE agent_sessions SET last_completed_turn_seq = 0 WHERE id = ?")
@@ -872,7 +1018,7 @@ async fn agent_sessions_require_an_invited_agent_pair_and_valid_v1_values() {
 }
 
 #[tokio::test]
-async fn agent_jobs_enforce_v1_values_and_one_execution_slot_per_session() {
+async fn agent_jobs_enforce_current_delivery_shapes_and_per_session_slots() {
     let test_database = open_test_database()
         .await
         .expect("temporary database should open");
@@ -933,16 +1079,25 @@ async fn agent_jobs_enforce_v1_values_and_one_execution_slot_per_session() {
         "a job cannot reference a missing session"
     );
 
-    for (id, trigger_sequence) in [
-        (AGENT_JOB_ONE_ID, 1),
-        (AGENT_JOB_TWO_ID, 2),
-        (AGENT_JOB_THREE_ID, 3),
-    ] {
+    insert_agent_job(
+        pool,
+        AGENT_JOB_ONE_ID,
+        AGENT_SESSION_ONE_ID,
+        1,
+        "queued",
+        0,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("the first pending delivery should insert");
+    assert!(
         insert_agent_job(
             pool,
-            id,
+            AGENT_JOB_TWO_ID,
             AGENT_SESSION_ONE_ID,
-            trigger_sequence,
+            2,
             "queued",
             0,
             None,
@@ -950,8 +1105,9 @@ async fn agent_jobs_enforce_v1_values_and_one_execution_slot_per_session() {
             None,
         )
         .await
-        .expect("a session can retain any number of queued jobs");
-    }
+        .is_err(),
+        "the partial unique index allows only one queued delivery per session"
+    );
 
     insert_agent_job(
         pool,
@@ -1018,14 +1174,8 @@ async fn agent_jobs_enforce_v1_values_and_one_execution_slot_per_session() {
             .execute(pool)
             .await
             .is_err(),
-        "failure details must be valid JSON text"
+        "failure details must be valid JSON text and cannot be present on a queued delivery"
     );
-    query("UPDATE agent_jobs SET failure_json = ? WHERE id = ?")
-        .bind(r#"{"not":"the final sanitized failure shape"}"#)
-        .bind(AGENT_JOB_ONE_ID)
-        .execute(pool)
-        .await
-        .expect("the schema deliberately leaves payload-shape validation to Rust");
     assert!(
         query("UPDATE agent_jobs SET finished_at = '2026-07-19T00:00:00Z' WHERE id = ?")
             .bind(AGENT_JOB_ONE_ID)
@@ -1054,6 +1204,24 @@ async fn agent_jobs_enforce_v1_values_and_one_execution_slot_per_session() {
     )
     .await
     .expect("a later job can execute after the previous slot is released");
+
+    assert!(
+        query("UPDATE agent_jobs SET delivery_reasons = ? WHERE id = ?")
+            .bind(r#"["messages", "messages"]"#)
+            .bind(AGENT_JOB_SIX_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "delivery reasons must be a duplicate-free set of known protocol values"
+    );
+    assert!(
+        query("UPDATE agent_jobs SET bootstrap_history_through_seq = 6 WHERE id = ?")
+            .bind(AGENT_JOB_SIX_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "bootstrap history must be strictly before the delivery high-water and require joined"
+    );
 }
 
 #[tokio::test]
@@ -1101,6 +1269,7 @@ async fn assert_connection_pragmas(connection: &mut SqliteConnection) -> Result<
 
 const AGENT_USER_ID: &str = "11111111-1111-4111-8111-111111111111";
 const SECOND_AGENT_USER_ID: &str = "22222222-2222-4222-8222-222222222222";
+const THIRD_AGENT_USER_ID: &str = "23232323-2323-4232-8232-232323232323";
 const CHANNEL_ONE_ID: &str = "33333333-3333-4333-8333-333333333333";
 const CHANNEL_TWO_ID: &str = "44444444-4444-4444-8444-444444444444";
 const MISSING_CHANNEL_ID: &str = "55555555-5555-4555-8555-555555555555";
@@ -1114,7 +1283,6 @@ const AGENT_SESSION_TWO_ID: &str = "ffffffff-ffff-4fff-8fff-ffffffffffff";
 const MISSING_AGENT_SESSION_ID: &str = "01234567-89ab-4cde-8fab-0123456789ab";
 const AGENT_JOB_ONE_ID: &str = "10101010-1010-4010-8010-101010101010";
 const AGENT_JOB_TWO_ID: &str = "20202020-2020-4020-8020-202020202020";
-const AGENT_JOB_THREE_ID: &str = "30303030-3030-4030-8030-303030303030";
 const AGENT_JOB_FOUR_ID: &str = "40404040-4040-4040-8040-404040404040";
 const AGENT_JOB_FIVE_ID: &str = "50505050-5050-4050-8050-505050505050";
 const AGENT_JOB_SIX_ID: &str = "60606060-6060-4060-8060-606060606060";
@@ -1135,14 +1303,16 @@ async fn insert_agent_user_with_timestamp(
     created_at: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     query(
-        "INSERT INTO agent_users (id, display_name, provider, model, instructions, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO agent_users \
+         (id, display_name, provider, model, instructions, role_summary, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind("Architect")
     .bind(provider)
     .bind("gpt-5.6-terra")
     .bind("Review the channel context carefully.")
+    .bind("Pragmatic implementation partner")
     .bind(created_at)
     .execute(pool)
     .await
@@ -1156,14 +1326,16 @@ async fn insert_agent_user_with_timestamp_text(
     created_at: &str,
 ) -> Result<(), sqlx::Error> {
     query(
-        "INSERT INTO agent_users (id, display_name, provider, model, instructions, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO agent_users \
+         (id, display_name, provider, model, instructions, role_summary, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind("Architect")
     .bind(provider)
     .bind("gpt-5.6-terra")
     .bind("Review the channel context carefully.")
+    .bind("Pragmatic implementation partner")
     .bind(created_at)
     .execute(pool)
     .await
@@ -1327,7 +1499,7 @@ async fn insert_agent_session(
     channel_id: &str,
     agent_user_id: &str,
     status: &str,
-    last_delivered_seq: i64,
+    last_delivered_message_seq: i64,
     last_completed_turn_seq: Option<i64>,
 ) -> Result<(), sqlx::Error> {
     insert_agent_session_with_timestamps(
@@ -1336,7 +1508,7 @@ async fn insert_agent_session(
         channel_id,
         agent_user_id,
         status,
-        last_delivered_seq,
+        last_delivered_message_seq,
         last_completed_turn_seq,
         standard_timestamp(),
         standard_timestamp(),
@@ -1350,23 +1522,25 @@ async fn insert_agent_session_with_timestamps(
     channel_id: &str,
     agent_user_id: &str,
     status: &str,
-    last_delivered_seq: i64,
+    last_delivered_message_seq: i64,
     last_completed_turn_seq: Option<i64>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     query(
         "INSERT INTO agent_sessions \
-         (id, channel_id, agent_user_id, provider_session_id, status, last_delivered_seq, \
-          last_completed_turn_seq, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         (id, channel_id, agent_user_id, provider_session_id, status, \
+          last_delivered_message_seq, last_processed_activity_seq, last_completed_turn_seq, \
+          created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(channel_id)
     .bind(agent_user_id)
     .bind(Option::<&str>::None)
     .bind(status)
-    .bind(last_delivered_seq)
+    .bind(last_delivered_message_seq)
+    .bind(last_delivered_message_seq)
     .bind(last_completed_turn_seq)
     .bind(created_at)
     .bind(updated_at)
@@ -1379,7 +1553,7 @@ async fn insert_agent_job(
     pool: &SqlitePool,
     id: &str,
     agent_session_id: &str,
-    trigger_event_seq: i64,
+    delivery_through_seq: i64,
     status: &str,
     attempt_count: i64,
     failure_json: Option<&str>,
@@ -1390,7 +1564,7 @@ async fn insert_agent_job(
         pool,
         id,
         agent_session_id,
-        trigger_event_seq,
+        delivery_through_seq,
         status,
         attempt_count,
         failure_json,
@@ -1405,7 +1579,7 @@ async fn insert_agent_job_with_timestamps(
     pool: &SqlitePool,
     id: &str,
     agent_session_id: &str,
-    trigger_event_seq: i64,
+    delivery_through_seq: i64,
     status: &str,
     attempt_count: i64,
     failure_json: Option<&str>,
@@ -1415,13 +1589,17 @@ async fn insert_agent_job_with_timestamps(
 ) -> Result<(), sqlx::Error> {
     query(
         "INSERT INTO agent_jobs \
-         (id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, started_at, \
-          finished_at, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         (id, agent_session_id, delivery_through_seq, delivery_reasons, \
+          bootstrap_history_through_seq, eligible_at, status, attempt_count, failure_json, \
+          started_at, finished_at, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(agent_session_id)
-    .bind(trigger_event_seq)
+    .bind(delivery_through_seq)
+    .bind(r#"["messages"]"#)
+    .bind(Option::<i64>::None)
+    .bind(created_at)
     .bind(status)
     .bind(attempt_count)
     .bind(failure_json)
@@ -1435,9 +1613,9 @@ async fn insert_agent_job_with_timestamps(
 
 fn chrono_sqlx_timestamp_values() -> [DateTime<Utc>; 4] {
     let seconds = Utc.with_ymd_and_hms(2026, 7, 19, 0, 0, 0).unwrap();
-    let milliseconds = seconds.with_nanosecond(123_000_000).unwrap();
-    let microseconds = seconds.with_nanosecond(123_456_000).unwrap();
-    let nanoseconds = seconds.with_nanosecond(123_456_789).unwrap();
+    let milliseconds = seconds.with_nanosecond(120_000_000).unwrap();
+    let microseconds = seconds.with_nanosecond(123_450_000).unwrap();
+    let nanoseconds = seconds.with_nanosecond(123_456_780).unwrap();
 
     [seconds, milliseconds, microseconds, nanoseconds]
 }
@@ -1455,7 +1633,10 @@ fn assert_timestamp_check_violation(
     malformed_timestamp: &str,
     field: &str,
 ) {
-    let error = result.expect_err("malformed timestamp insertion should fail");
+    let error = match result {
+        Ok(()) => panic!("{field} accepted malformed timestamp {malformed_timestamp}"),
+        Err(error) => error,
+    };
     assert!(
         error
             .as_database_error()

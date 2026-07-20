@@ -21,7 +21,7 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
 | [T00](./tasks/00-resolve-agent-output-addressing.md) | Resolve agent-output addressing | complete | — |
 | [T01](./tasks/01-establish-current-schema.md) | Establish the fresh current schema | complete | — |
 | [T02](./tasks/02-bootstrap-missing-database.md) | Bootstrap only a missing database | complete | T01 |
-| [T03](./tasks/03-update-current-schema-test-support.md) | Update database test support | not started | T01, T02 |
+| [T03](./tasks/03-update-current-schema-test-support.md) | Update database test support | complete | T01, T02 |
 | [T04](./tasks/04-add-public-agent-role-summary.md) | Add public agent role summaries | not started | T01 |
 | [T05](./tasks/05-model-addressed-messages-and-membership-events.md) | Model addressed messages and membership events | not started | T01 |
 | [T06](./tasks/06-model-coalesced-delivery-types.md) | Model coalesced delivery types | not started | T01 |

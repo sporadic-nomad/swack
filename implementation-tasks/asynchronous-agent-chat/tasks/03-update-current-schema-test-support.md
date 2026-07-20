@@ -1,6 +1,6 @@
 # T03 — Update current-schema database test support
 
-**Status:** not started  
+**Status:** complete
 **Depends on:** T01, T02
 
 ## Goal
@@ -26,3 +26,14 @@ Align database helpers and fixtures with the first-run current-schema bootstrap.
 2026-07-20: This task covers only the current first-run schema source. An
 existing database is assumed current; tests must not expect startup to update
 or delete it.
+
+## Completion note
+
+2026-07-20: Raw-SQL fixtures now insert the required public role summary and
+use current dual session cursors and coalesced-delivery columns. Integration
+coverage asserts the complete first-run table set, named current indexes,
+role-summary and delivery constraints, and preservation of existing data when
+reopening a current database. The existing database-module test covers the
+concurrent first-launch wait. Timestamp guards now reject nullable SQLite date
+parse results and normalized invalid calendar values while accepting SQLx's
+valid 3/6/9-digit fractional precision, including trailing zeroes.

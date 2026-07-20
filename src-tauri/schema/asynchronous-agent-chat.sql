@@ -3,8 +3,8 @@
 -- database file. Existing files are assumed current and are not altered.
 --
 -- UUID values use the lowercase canonical 8-4-4-4-12 representation. Timestamps
--- use SQLx's UTC SQLite representation: seconds plus an optional nonzero
--- 3/6/9-digit fractional part, followed by +00:00. The strftime comparison
+-- use SQLx's UTC SQLite representation: seconds plus an optional 3/6/9-digit
+-- fractional part, followed by +00:00. The strftime comparison
 -- rejects SQLite's otherwise permissive calendar-date normalization.
 
 CREATE TABLE agent_users (
@@ -35,17 +35,17 @@ CREATE TABLE agent_users (
         AND substr(created_at, -6) = '+00:00'
         AND (
             length(created_at) = 25
-            OR (length(created_at) = 29 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 3) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 3) <> '000')
-            OR (length(created_at) = 32 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 6) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 6) <> '000000')
-            OR (length(created_at) = 35 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 9) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 9) <> '000000000')
+            OR (length(created_at) = 29 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 3) NOT GLOB '*[^0-9]*')
+            OR (length(created_at) = 32 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 6) NOT GLOB '*[^0-9]*')
+            OR (length(created_at) = 35 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 9) NOT GLOB '*[^0-9]*')
         )
         AND (
-            strftime('%Y-%m-%dT%H:%M:%S', substr(created_at, 1, 19)) = substr(created_at, 1, 19)
+            strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(created_at, 1, 19)), 'unixepoch') = substr(created_at, 1, 19)
             OR (
                 substr(created_at, 18, 2) = '60'
-                AND strftime('%Y-%m-%dT%H:%M:%S', substr(created_at, 1, 17) || '59') = substr(created_at, 1, 17) || '59'
+                AND strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(created_at, 1, 17) || '59'), 'unixepoch') = substr(created_at, 1, 17) || '59'
             )
-        )
+        ) IS TRUE
     )
 );
 
@@ -142,13 +142,13 @@ CREATE TABLE channels (
     ),
     created_at TEXT NOT NULL CHECK (
         typeof(created_at) = 'text' AND substr(created_at, -6) = '+00:00'
-        AND (length(created_at) = 25 OR (length(created_at) = 29 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 3) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 3) <> '000') OR (length(created_at) = 32 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 6) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 6) <> '000000') OR (length(created_at) = 35 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 9) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 9) <> '000000000'))
-        AND (strftime('%Y-%m-%dT%H:%M:%S', substr(created_at, 1, 19)) = substr(created_at, 1, 19) OR (substr(created_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', substr(created_at, 1, 17) || '59') = substr(created_at, 1, 17) || '59'))
+        AND (length(created_at) = 25 OR (length(created_at) = 29 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 3) NOT GLOB '*[^0-9]*') OR (length(created_at) = 32 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 6) NOT GLOB '*[^0-9]*') OR (length(created_at) = 35 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 9) NOT GLOB '*[^0-9]*'))
+        AND (strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(created_at, 1, 19)), 'unixepoch') = substr(created_at, 1, 19) OR (substr(created_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(created_at, 1, 17) || '59'), 'unixepoch') = substr(created_at, 1, 17) || '59')) IS TRUE
     ),
     updated_at TEXT NOT NULL CHECK (
         typeof(updated_at) = 'text' AND substr(updated_at, -6) = '+00:00'
-        AND (length(updated_at) = 25 OR (length(updated_at) = 29 AND substr(updated_at, 20, 1) = '.' AND substr(updated_at, 21, 3) NOT GLOB '*[^0-9]*' AND substr(updated_at, 21, 3) <> '000') OR (length(updated_at) = 32 AND substr(updated_at, 20, 1) = '.' AND substr(updated_at, 21, 6) NOT GLOB '*[^0-9]*' AND substr(updated_at, 21, 6) <> '000000') OR (length(updated_at) = 35 AND substr(updated_at, 20, 1) = '.' AND substr(updated_at, 21, 9) NOT GLOB '*[^0-9]*' AND substr(updated_at, 21, 9) <> '000000000'))
-        AND (strftime('%Y-%m-%dT%H:%M:%S', substr(updated_at, 1, 19)) = substr(updated_at, 1, 19) OR (substr(updated_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', substr(updated_at, 1, 17) || '59') = substr(updated_at, 1, 17) || '59'))
+        AND (length(updated_at) = 25 OR (length(updated_at) = 29 AND substr(updated_at, 20, 1) = '.' AND substr(updated_at, 21, 3) NOT GLOB '*[^0-9]*') OR (length(updated_at) = 32 AND substr(updated_at, 20, 1) = '.' AND substr(updated_at, 21, 6) NOT GLOB '*[^0-9]*') OR (length(updated_at) = 35 AND substr(updated_at, 20, 1) = '.' AND substr(updated_at, 21, 9) NOT GLOB '*[^0-9]*'))
+        AND (strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(updated_at, 1, 19)), 'unixepoch') = substr(updated_at, 1, 19) OR (substr(updated_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(updated_at, 1, 17) || '59'), 'unixepoch') = substr(updated_at, 1, 17) || '59')) IS TRUE
     )
 );
 
@@ -167,8 +167,8 @@ CREATE TABLE channel_agent_members (
     ),
     joined_at TEXT NOT NULL CHECK (
         typeof(joined_at) = 'text' AND substr(joined_at, -6) = '+00:00'
-        AND (length(joined_at) = 25 OR (length(joined_at) = 29 AND substr(joined_at, 20, 1) = '.' AND substr(joined_at, 21, 3) NOT GLOB '*[^0-9]*' AND substr(joined_at, 21, 3) <> '000') OR (length(joined_at) = 32 AND substr(joined_at, 20, 1) = '.' AND substr(joined_at, 21, 6) NOT GLOB '*[^0-9]*' AND substr(joined_at, 21, 6) <> '000000') OR (length(joined_at) = 35 AND substr(joined_at, 20, 1) = '.' AND substr(joined_at, 21, 9) NOT GLOB '*[^0-9]*' AND substr(joined_at, 21, 9) <> '000000000'))
-        AND (strftime('%Y-%m-%dT%H:%M:%S', substr(joined_at, 1, 19)) = substr(joined_at, 1, 19) OR (substr(joined_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', substr(joined_at, 1, 17) || '59') = substr(joined_at, 1, 17) || '59'))
+        AND (length(joined_at) = 25 OR (length(joined_at) = 29 AND substr(joined_at, 20, 1) = '.' AND substr(joined_at, 21, 3) NOT GLOB '*[^0-9]*') OR (length(joined_at) = 32 AND substr(joined_at, 20, 1) = '.' AND substr(joined_at, 21, 6) NOT GLOB '*[^0-9]*') OR (length(joined_at) = 35 AND substr(joined_at, 20, 1) = '.' AND substr(joined_at, 21, 9) NOT GLOB '*[^0-9]*'))
+        AND (strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(joined_at, 1, 19)), 'unixepoch') = substr(joined_at, 1, 19) OR (substr(joined_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(joined_at, 1, 17) || '59'), 'unixepoch') = substr(joined_at, 1, 17) || '59')) IS TRUE
     ),
     PRIMARY KEY (channel_id, agent_user_id)
 );
@@ -209,8 +209,8 @@ CREATE TABLE channel_events (
     body_json TEXT NOT NULL CHECK (typeof(body_json) = 'text' AND json_valid(body_json)),
     created_at TEXT NOT NULL CHECK (
         typeof(created_at) = 'text' AND substr(created_at, -6) = '+00:00'
-        AND (length(created_at) = 25 OR (length(created_at) = 29 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 3) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 3) <> '000') OR (length(created_at) = 32 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 6) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 6) <> '000000') OR (length(created_at) = 35 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 9) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 9) <> '000000000'))
-        AND (strftime('%Y-%m-%dT%H:%M:%S', substr(created_at, 1, 19)) = substr(created_at, 1, 19) OR (substr(created_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', substr(created_at, 1, 17) || '59') = substr(created_at, 1, 17) || '59'))
+        AND (length(created_at) = 25 OR (length(created_at) = 29 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 3) NOT GLOB '*[^0-9]*') OR (length(created_at) = 32 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 6) NOT GLOB '*[^0-9]*') OR (length(created_at) = 35 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 9) NOT GLOB '*[^0-9]*'))
+        AND (strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(created_at, 1, 19)), 'unixepoch') = substr(created_at, 1, 19) OR (substr(created_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(created_at, 1, 17) || '59'), 'unixepoch') = substr(created_at, 1, 17) || '59')) IS TRUE
     ),
     CHECK (
         (author_type = 'agent_user' AND author_agent_user_id IS NOT NULL)
@@ -248,13 +248,13 @@ CREATE TABLE agent_sessions (
     last_completed_turn_seq INTEGER CHECK (last_completed_turn_seq IS NULL OR (typeof(last_completed_turn_seq) = 'integer' AND last_completed_turn_seq BETWEEN 1 AND 9223372036854775807)),
     created_at TEXT NOT NULL CHECK (
         typeof(created_at) = 'text' AND substr(created_at, -6) = '+00:00'
-        AND (length(created_at) = 25 OR (length(created_at) = 29 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 3) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 3) <> '000') OR (length(created_at) = 32 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 6) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 6) <> '000000') OR (length(created_at) = 35 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 9) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 9) <> '000000000'))
-        AND (strftime('%Y-%m-%dT%H:%M:%S', substr(created_at, 1, 19)) = substr(created_at, 1, 19) OR (substr(created_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', substr(created_at, 1, 17) || '59') = substr(created_at, 1, 17) || '59'))
+        AND (length(created_at) = 25 OR (length(created_at) = 29 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 3) NOT GLOB '*[^0-9]*') OR (length(created_at) = 32 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 6) NOT GLOB '*[^0-9]*') OR (length(created_at) = 35 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 9) NOT GLOB '*[^0-9]*'))
+        AND (strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(created_at, 1, 19)), 'unixepoch') = substr(created_at, 1, 19) OR (substr(created_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(created_at, 1, 17) || '59'), 'unixepoch') = substr(created_at, 1, 17) || '59')) IS TRUE
     ),
     updated_at TEXT NOT NULL CHECK (
         typeof(updated_at) = 'text' AND substr(updated_at, -6) = '+00:00'
-        AND (length(updated_at) = 25 OR (length(updated_at) = 29 AND substr(updated_at, 20, 1) = '.' AND substr(updated_at, 21, 3) NOT GLOB '*[^0-9]*' AND substr(updated_at, 21, 3) <> '000') OR (length(updated_at) = 32 AND substr(updated_at, 20, 1) = '.' AND substr(updated_at, 21, 6) NOT GLOB '*[^0-9]*' AND substr(updated_at, 21, 6) <> '000000') OR (length(updated_at) = 35 AND substr(updated_at, 20, 1) = '.' AND substr(updated_at, 21, 9) NOT GLOB '*[^0-9]*' AND substr(updated_at, 21, 9) <> '000000000'))
-        AND (strftime('%Y-%m-%dT%H:%M:%S', substr(updated_at, 1, 19)) = substr(updated_at, 1, 19) OR (substr(updated_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', substr(updated_at, 1, 17) || '59') = substr(updated_at, 1, 17) || '59'))
+        AND (length(updated_at) = 25 OR (length(updated_at) = 29 AND substr(updated_at, 20, 1) = '.' AND substr(updated_at, 21, 3) NOT GLOB '*[^0-9]*') OR (length(updated_at) = 32 AND substr(updated_at, 20, 1) = '.' AND substr(updated_at, 21, 6) NOT GLOB '*[^0-9]*') OR (length(updated_at) = 35 AND substr(updated_at, 20, 1) = '.' AND substr(updated_at, 21, 9) NOT GLOB '*[^0-9]*'))
+        AND (strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(updated_at, 1, 19)), 'unixepoch') = substr(updated_at, 1, 19) OR (substr(updated_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(updated_at, 1, 17) || '59'), 'unixepoch') = substr(updated_at, 1, 17) || '59')) IS TRUE
     ),
     CHECK (last_delivered_message_seq <= last_processed_activity_seq),
     CHECK (last_completed_turn_seq IS NULL OR last_completed_turn_seq <= last_processed_activity_seq),
@@ -289,8 +289,8 @@ CREATE TABLE agent_jobs (
     ),
     eligible_at TEXT NOT NULL CHECK (
         typeof(eligible_at) = 'text' AND substr(eligible_at, -6) = '+00:00'
-        AND (length(eligible_at) = 25 OR (length(eligible_at) = 29 AND substr(eligible_at, 20, 1) = '.' AND substr(eligible_at, 21, 3) NOT GLOB '*[^0-9]*' AND substr(eligible_at, 21, 3) <> '000') OR (length(eligible_at) = 32 AND substr(eligible_at, 20, 1) = '.' AND substr(eligible_at, 21, 6) NOT GLOB '*[^0-9]*' AND substr(eligible_at, 21, 6) <> '000000') OR (length(eligible_at) = 35 AND substr(eligible_at, 20, 1) = '.' AND substr(eligible_at, 21, 9) NOT GLOB '*[^0-9]*' AND substr(eligible_at, 21, 9) <> '000000000'))
-        AND (strftime('%Y-%m-%dT%H:%M:%S', substr(eligible_at, 1, 19)) = substr(eligible_at, 1, 19) OR (substr(eligible_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', substr(eligible_at, 1, 17) || '59') = substr(eligible_at, 1, 17) || '59'))
+        AND (length(eligible_at) = 25 OR (length(eligible_at) = 29 AND substr(eligible_at, 20, 1) = '.' AND substr(eligible_at, 21, 3) NOT GLOB '*[^0-9]*') OR (length(eligible_at) = 32 AND substr(eligible_at, 20, 1) = '.' AND substr(eligible_at, 21, 6) NOT GLOB '*[^0-9]*') OR (length(eligible_at) = 35 AND substr(eligible_at, 20, 1) = '.' AND substr(eligible_at, 21, 9) NOT GLOB '*[^0-9]*'))
+        AND (strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(eligible_at, 1, 19)), 'unixepoch') = substr(eligible_at, 1, 19) OR (substr(eligible_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(eligible_at, 1, 17) || '59'), 'unixepoch') = substr(eligible_at, 1, 17) || '59')) IS TRUE
     ),
     status TEXT NOT NULL CHECK (status IN ('queued', 'starting', 'running', 'completed', 'interrupted', 'failed')),
     attempt_count INTEGER NOT NULL CHECK (typeof(attempt_count) = 'integer' AND attempt_count BETWEEN 0 AND 4294967295),
@@ -298,21 +298,21 @@ CREATE TABLE agent_jobs (
     started_at TEXT CHECK (
         started_at IS NULL OR (
             typeof(started_at) = 'text' AND substr(started_at, -6) = '+00:00'
-            AND (length(started_at) = 25 OR (length(started_at) = 29 AND substr(started_at, 20, 1) = '.' AND substr(started_at, 21, 3) NOT GLOB '*[^0-9]*' AND substr(started_at, 21, 3) <> '000') OR (length(started_at) = 32 AND substr(started_at, 20, 1) = '.' AND substr(started_at, 21, 6) NOT GLOB '*[^0-9]*' AND substr(started_at, 21, 6) <> '000000') OR (length(started_at) = 35 AND substr(started_at, 20, 1) = '.' AND substr(started_at, 21, 9) NOT GLOB '*[^0-9]*' AND substr(started_at, 21, 9) <> '000000000'))
-            AND (strftime('%Y-%m-%dT%H:%M:%S', substr(started_at, 1, 19)) = substr(started_at, 1, 19) OR (substr(started_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', substr(started_at, 1, 17) || '59') = substr(started_at, 1, 17) || '59'))
+            AND (length(started_at) = 25 OR (length(started_at) = 29 AND substr(started_at, 20, 1) = '.' AND substr(started_at, 21, 3) NOT GLOB '*[^0-9]*') OR (length(started_at) = 32 AND substr(started_at, 20, 1) = '.' AND substr(started_at, 21, 6) NOT GLOB '*[^0-9]*') OR (length(started_at) = 35 AND substr(started_at, 20, 1) = '.' AND substr(started_at, 21, 9) NOT GLOB '*[^0-9]*'))
+            AND (strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(started_at, 1, 19)), 'unixepoch') = substr(started_at, 1, 19) OR (substr(started_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(started_at, 1, 17) || '59'), 'unixepoch') = substr(started_at, 1, 17) || '59')) IS TRUE
         )
     ),
     finished_at TEXT CHECK (
         finished_at IS NULL OR (
             typeof(finished_at) = 'text' AND substr(finished_at, -6) = '+00:00'
-            AND (length(finished_at) = 25 OR (length(finished_at) = 29 AND substr(finished_at, 20, 1) = '.' AND substr(finished_at, 21, 3) NOT GLOB '*[^0-9]*' AND substr(finished_at, 21, 3) <> '000') OR (length(finished_at) = 32 AND substr(finished_at, 20, 1) = '.' AND substr(finished_at, 21, 6) NOT GLOB '*[^0-9]*' AND substr(finished_at, 21, 6) <> '000000') OR (length(finished_at) = 35 AND substr(finished_at, 20, 1) = '.' AND substr(finished_at, 21, 9) NOT GLOB '*[^0-9]*' AND substr(finished_at, 21, 9) <> '000000000'))
-            AND (strftime('%Y-%m-%dT%H:%M:%S', substr(finished_at, 1, 19)) = substr(finished_at, 1, 19) OR (substr(finished_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', substr(finished_at, 1, 17) || '59') = substr(finished_at, 1, 17) || '59'))
+            AND (length(finished_at) = 25 OR (length(finished_at) = 29 AND substr(finished_at, 20, 1) = '.' AND substr(finished_at, 21, 3) NOT GLOB '*[^0-9]*') OR (length(finished_at) = 32 AND substr(finished_at, 20, 1) = '.' AND substr(finished_at, 21, 6) NOT GLOB '*[^0-9]*') OR (length(finished_at) = 35 AND substr(finished_at, 20, 1) = '.' AND substr(finished_at, 21, 9) NOT GLOB '*[^0-9]*'))
+            AND (strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(finished_at, 1, 19)), 'unixepoch') = substr(finished_at, 1, 19) OR (substr(finished_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(finished_at, 1, 17) || '59'), 'unixepoch') = substr(finished_at, 1, 17) || '59')) IS TRUE
         )
     ),
     created_at TEXT NOT NULL CHECK (
         typeof(created_at) = 'text' AND substr(created_at, -6) = '+00:00'
-        AND (length(created_at) = 25 OR (length(created_at) = 29 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 3) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 3) <> '000') OR (length(created_at) = 32 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 6) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 6) <> '000000') OR (length(created_at) = 35 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 9) NOT GLOB '*[^0-9]*' AND substr(created_at, 21, 9) <> '000000000'))
-        AND (strftime('%Y-%m-%dT%H:%M:%S', substr(created_at, 1, 19)) = substr(created_at, 1, 19) OR (substr(created_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', substr(created_at, 1, 17) || '59') = substr(created_at, 1, 17) || '59'))
+        AND (length(created_at) = 25 OR (length(created_at) = 29 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 3) NOT GLOB '*[^0-9]*') OR (length(created_at) = 32 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 6) NOT GLOB '*[^0-9]*') OR (length(created_at) = 35 AND substr(created_at, 20, 1) = '.' AND substr(created_at, 21, 9) NOT GLOB '*[^0-9]*'))
+        AND (strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(created_at, 1, 19)), 'unixepoch') = substr(created_at, 1, 19) OR (substr(created_at, 18, 2) = '60' AND strftime('%Y-%m-%dT%H:%M:%S', unixepoch(substr(created_at, 1, 17) || '59'), 'unixepoch') = substr(created_at, 1, 17) || '59')) IS TRUE
     ),
     -- A non-null bootstrap boundary refers only to history that predates its
     -- joined membership event, so it is strictly below this delivery's
