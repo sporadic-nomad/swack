@@ -66,11 +66,13 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .channel-title h1 span { color: #6a6770; font-size: 21px; font-weight: 400; }
 .channel-title p { overflow: hidden; margin: 0; color: #77737e; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .header-actions { display: flex; flex: none; align-items: center; gap: 10px; color: #77737d; }
-.invite-control, .availability-control, .availability-ready { border-radius: 5px; padding: 5px 7px; color: #936133; background: #fff4e6; font-size: 11px; font-weight: 700; white-space: nowrap; }
-.invite-control { color: #5b4267; background: #f1eaf4; }
-.invite-control:hover { background: #e7dbea; }
+.invite-control, .availability-ready { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 6px; padding: 0; }
+.invite-control { color: #5b4267; background: transparent; }
+.invite-control:hover { color: #403d47; background: #f3f1f5; }
+.invite-control svg, .availability-ready svg { width: 18px; height: 18px; }
+.availability-control { border-radius: 5px; padding: 5px 7px; color: #936133; background: #fff4e6; font-size: 11px; font-weight: 700; white-space: nowrap; }
 .availability-control:hover { background: #ffe7cb; }
-.availability-ready { color: #34764a; background: #eaf7ed; }
+.availability-ready { color: #34764a; background: transparent; }
 .member-stack { display: flex; align-items: center; padding: 3px 4px 3px 0; color: #68656e; background: transparent; font-size: 12px; font-weight: 650; }
 .mini-avatar { display: grid; place-items: center; width: 24px; height: 24px; margin-left: -6px; border: 2px solid #fff; border-radius: 7px; color: white; font-size: 7px; font-weight: 800; }
 .mini-avatar:first-child { margin-left: 0; }.a1 { background: #f2b25f; }.a2 { background: #a77af4; }.a3 { background: #f3847e; }
