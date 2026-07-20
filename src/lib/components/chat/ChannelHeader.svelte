@@ -10,6 +10,7 @@
     availability: CodexAvailability | null;
     isRechecking: boolean;
     onOpenInvite: () => void;
+    onOpenDelete: () => void;
     onRecheckAvailability: () => void;
     onToggleMembers: () => void;
   };
@@ -22,6 +23,7 @@
     availability,
     isRechecking,
     onOpenInvite,
+    onOpenDelete,
     onRecheckAvailability,
     onToggleMembers
   }: Props = $props();
@@ -59,6 +61,22 @@
           <path d="M2 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2"/>
           <path d="M19 8v6"/>
           <path d="M16 11h6"/>
+        </svg>
+      </button>
+      <button
+        type="button"
+        class="delete-channel-control"
+        onclick={onOpenDelete}
+        aria-label="Delete channel"
+        aria-haspopup="dialog"
+        aria-controls="delete-channel"
+        title="Delete channel"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 7h16"/>
+          <path d="M9 7V4h6v3"/>
+          <path d="M7 7l1 13h8l1-13"/>
+          <path d="M10 11v5M14 11v5"/>
         </svg>
       </button>
     {/if}

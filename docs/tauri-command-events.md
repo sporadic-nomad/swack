@@ -3,7 +3,7 @@ type: Decision
 title: Typed Tauri commands and live-event delivery
 description: Swack exposes typed commands with stable errors and emits durable state only after commit while treating agent text deltas as transient.
 tags: [backend, tauri, commands, events]
-timestamp: 2026-07-19T00:00:00Z
+timestamp: 2026-07-20T00:00:00Z
 ---
 
 # Decision
@@ -70,6 +70,12 @@ The V1 channel command surface has exactly these operations:
   canonical directory. V1 bounds names to 160 UTF-8 bytes and incoming path
   text to 32 KiB before filesystem work. It requires Codex availability before
   its write.
+- `delete_channel` accepts only a workspace `channel_id` and permanently
+  removes that channel's events, jobs, sessions, and invitations in one
+  transaction. It remains available while Codex is unavailable because it
+  never starts or wakes a runtime worker. Direct messages and channels with a
+  queued, starting, or running job are rejected through the existing safe
+  errors; active work returns “The channel has an active agent turn.”
 - `list_channels` accepts an empty request and returns one consistent SQLite
   snapshot of each persisted channel with every invited agent's identity and
   current durable session summary, plus direct-message summaries separately.
@@ -86,17 +92,17 @@ The V1 channel command surface has exactly these operations:
   app-data directory. It requires Codex availability before writing and does
   not start Codex.
 
-The offline `create_agent_user` exception is limited to immutable profile
-persistence. Channel creation, direct-message creation, invitation, message
-posting, and job retry retain their Codex-availability gates because they
-create or operate runnable channel state.
+The offline write exceptions are limited to immutable profile persistence and
+workspace-channel deletion. Channel creation, direct-message creation,
+invitation, message posting, and job retry retain their Codex-availability
+gates because they create or operate runnable channel state.
 
 The frontend must describe a selected working directory as **Codex's working
 context, not a sandbox or security boundary**. Codex is launched with the
 desktop user's configured full access, so choosing a channel directory does not
 confine what the agent can read or change. Workspace channels require a
 directory; direct messages may omit one. V1 intentionally has no channel
-rename, deletion, or agent-removal command.
+rename, direct-message deletion, or agent-removal command.
 
 ## Message-post command
 

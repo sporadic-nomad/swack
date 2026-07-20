@@ -24,6 +24,7 @@
   import ChatSidebar from "$lib/components/chat/ChatSidebar.svelte";
   import CreateAgentDialog from "$lib/components/chat/CreateAgentDialog.svelte";
   import CreateChannelDialog from "$lib/components/chat/CreateChannelDialog.svelte";
+  import DeleteChannelDialog from "$lib/components/chat/DeleteChannelDialog.svelte";
   import DirectMessageDialog from "$lib/components/chat/DirectMessageDialog.svelte";
   import MembersPanel from "$lib/components/chat/MembersPanel.svelte";
   import MessageComposer from "$lib/components/chat/MessageComposer.svelte";
@@ -59,6 +60,7 @@
   let createAgentError = $state<AppError | null>(null);
   let createDirectMessageError = $state<AppError | null>(null);
   let createChannelError = $state<AppError | null>(null);
+  let deleteChannelError = $state<AppError | null>(null);
   let inviteError = $state<AppError | null>(null);
   let retryErrors = $state<Record<string, AppError>>({});
   let knownJobs = $state<Record<string, JobDisplay>>({});
@@ -68,6 +70,8 @@
   let showMembers = $state(true);
   let showCreateAgentDialog = $state(false);
   let showCreateChannelDialog = $state(false);
+  let showDeleteChannelDialog = $state(false);
+  let deleteDialogChannelId = $state<string | null>(null);
   let showDirectMessageDialog = $state(false);
   let pendingDirectMessageAgentUserId = $state<string | null>(null);
   let showInviteAgentDialog = $state(false);
@@ -80,6 +84,7 @@
   let isCreatingAgent = $state(false);
   let isCreatingDirectMessage = $state(false);
   let isCreatingChannel = $state(false);
+  let isDeletingChannel = $state(false);
   let isInvitingAgent = $state(false);
   let hasLoadedChannelDetails = $state(false);
   let olderTranscriptCursor = $state<number | null>(null);
@@ -115,6 +120,12 @@
   // accidentally applying a delayed action to whichever channel is selected later.
   let inviteDialogChannel = $derived(inviteDialogChannelId
     ? channels.find(({ channel }) => channel.id === inviteDialogChannelId) ?? null
+    : null
+  );
+  // Like invitations, deletion remains bound to the workspace channel that
+  // opened its confirmation dialog instead of following later selection changes.
+  let deleteDialogChannel = $derived(deleteDialogChannelId
+    ? channels.find(({ channel }) => channel.id === deleteDialogChannelId) ?? null
     : null
   );
   let availableInvitees = $derived(inviteDialogChannel
@@ -514,6 +525,44 @@
     }
   }
 
+  async function deleteChannel(channelId: string): Promise<boolean> {
+    if (!channelId || isDeletingChannel || !channels.some(({ channel }) => channel.id === channelId)) return false;
+
+    isDeletingChannel = true;
+    deleteChannelError = null;
+    try {
+      await tauriClient.deleteChannel({ channel_id: channelId });
+
+      // Invalidate in-flight detail reads before the deletion is reflected in
+      // navigation. A late transcript response must not restore erased data.
+      transcriptLoadGeneration += 1;
+      workspaceLoadGeneration += 1;
+      if (selectedChannelId === channelId) {
+        selectedChannelId = null;
+        transcript = [];
+        transcriptMembers = [];
+        sessions = {};
+        clearAllAgentOutput();
+        knownJobs = {};
+        retryErrors = {};
+        retryingJobIds = [];
+        isLoadingTranscript = false;
+        isLoadingEarlierTranscript = false;
+        hasLoadedChannelDetails = false;
+        olderTranscriptCursor = null;
+        hasOlderTranscriptEvents = false;
+        persistSelectedChannel(null);
+      }
+      await loadWorkspace({ resetAgentOutput: false });
+      return true;
+    } catch (error) {
+      deleteChannelError = toSafeAppError(error);
+      return false;
+    } finally {
+      isDeletingChannel = false;
+    }
+  }
+
   async function inviteAgentToChannel(channelId: string, agentUserId: string): Promise<boolean> {
     if (!channelId || !agentUserId || !codexAvailable || isInvitingAgent) return false;
 
@@ -611,6 +660,19 @@
   function closeCreateChannelDialog() {
     showCreateChannelDialog = false;
     clearCreateChannelError();
+  }
+
+  function openDeleteChannelDialog() {
+    if (!selectedChannel || isDirectMessage) return;
+    deleteDialogChannelId = selectedChannel.channel.id;
+    deleteChannelError = null;
+    showDeleteChannelDialog = true;
+  }
+
+  function closeDeleteChannelDialog() {
+    showDeleteChannelDialog = false;
+    deleteDialogChannelId = null;
+    deleteChannelError = null;
   }
 
   function clearCreateChannelError() {
@@ -760,6 +822,7 @@
       {availability}
       {isRechecking}
       onOpenInvite={openInviteAgentDialog}
+      onOpenDelete={openDeleteChannelDialog}
       onRecheckAvailability={() => void recheckAvailability()}
       onToggleMembers={() => showMembers = !showMembers}
     />
@@ -829,6 +892,16 @@
   onClose={closeCreateChannelDialog}
   onCreateChannel={createChannel}
   onClearCreateChannelError={clearCreateChannelError}
+/>
+
+<!-- Permanent workspace-channel removal always requires focused confirmation. -->
+<DeleteChannelDialog
+  open={showDeleteChannelDialog}
+  channel={deleteDialogChannel}
+  error={deleteChannelError}
+  {isDeletingChannel}
+  onClose={closeDeleteChannelDialog}
+  onDeleteChannel={deleteChannel}
 />
 
 <!-- A first direct message may optionally receive a durable Codex project context. -->

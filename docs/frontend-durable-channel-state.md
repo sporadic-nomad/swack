@@ -142,7 +142,9 @@ Swack's neutral app-owned general-chat directory rather than inheriting the
 desktop launch directory. A direct-message composer does not offer mentions
 and sends the mapped agent's one explicit target ID on every post. The backend
 validates that target again. The UI does not provide V1 actions for calls,
-attachments, editing, or deletion.
+attachments, editing, or direct-message deletion. Workspace-channel deletion
+is a separate, confirmation-gated action described in
+[Workspace channel deletion](./workspace-channel-deletion.md).
 
 The composer has no separate target picker. Typing `@` opens an invited-agent
 suggestion menu, and choosing a suggestion inserts that agent's display-name
@@ -178,3 +180,5 @@ context clear all transient output.
 - [Launch-scoped Codex availability](./codex-availability.md) - Read-only
   behavior and the fixed availability recheck policy.
 - [Definitions](./definitions.md) - Shared durable channel and agent terms.
+- [Workspace channel deletion](./workspace-channel-deletion.md) - Permanent
+  workspace-channel removal boundaries and frontend behavior.

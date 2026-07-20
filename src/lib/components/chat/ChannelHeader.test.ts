@@ -22,6 +22,7 @@ describe("ChannelHeader", () => {
       availability: { state: "available" as const, version: "1.0.0" },
       isRechecking: false,
       onOpenInvite,
+      onOpenDelete: vi.fn(),
       onRecheckAvailability: vi.fn(),
       onToggleMembers: vi.fn()
     };
@@ -29,8 +30,10 @@ describe("ChannelHeader", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "Invite agent" }));
     expect(onOpenInvite).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "Delete channel" })).toBeTruthy();
 
     await rerender({ ...props, isDirectMessage: true });
     expect(screen.queryByRole("button", { name: "Invite agent" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Delete channel" })).toBeNull();
   });
 });

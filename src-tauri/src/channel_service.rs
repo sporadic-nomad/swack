@@ -12,11 +12,12 @@ use crate::{
     domain::{
         AgentJobId, AgentSessionId, AppError, AppResult, Channel, ChannelEventId,
         ChannelEventPayload, ChannelId, CreateChannelRequest, CreateChannelResponse,
-        CreateDirectMessageRequest, CreateDirectMessageResponse, EventAuthorType,
-        GetAgentSessionRequest, GetAgentSessionResponse, InviteAgentToChannelRequest,
-        InviteAgentToChannelResponse, ListChannelEventsRequest, ListChannelEventsResponse,
-        ListChannelsRequest, ListChannelsResponse, MessageEventPayload, PostChannelMessageRequest,
-        PostChannelMessageResponse, RetryAgentJobRequest, RetryAgentJobResponse, Timestamp,
+        CreateDirectMessageRequest, CreateDirectMessageResponse, DeleteChannelRequest,
+        DeleteChannelResponse, EventAuthorType, GetAgentSessionRequest, GetAgentSessionResponse,
+        InviteAgentToChannelRequest, InviteAgentToChannelResponse, ListChannelEventsRequest,
+        ListChannelEventsResponse, ListChannelsRequest, ListChannelsResponse, MessageEventPayload,
+        PostChannelMessageRequest, PostChannelMessageResponse, RetryAgentJobRequest,
+        RetryAgentJobResponse, Timestamp,
     },
     events::{
         AgentJobUpdatedEvent, AgentSessionUpdatedEvent, ChannelEventCreatedEvent,
@@ -214,6 +215,22 @@ impl<'a> ChannelService<'a> {
         let channel = repositories::insert_channel(self.pool, &new_channel).await?;
 
         Ok(CreateChannelResponse { channel })
+    }
+
+    /// Permanently deletes one inactive workspace channel and its durable contents.
+    ///
+    /// This is intentionally available while Codex is unavailable: it only
+    /// removes local durable data and never launches or wakes a runtime worker.
+    /// The repository rejects direct messages and channels with active jobs.
+    pub async fn delete_channel(
+        &self,
+        request: DeleteChannelRequest,
+    ) -> AppResult<DeleteChannelResponse> {
+        repositories::delete_workspace_channel(self.pool, request.channel_id).await?;
+
+        Ok(DeleteChannelResponse {
+            channel_id: request.channel_id,
+        })
     }
 
     /// Creates or reopens the one private channel that belongs to an agent user.
@@ -705,10 +722,10 @@ mod tests {
     use crate::domain::{
         AgentFailureCode, AgentJob, AgentJobStatus, AgentSessionStatus, AgentUser, AgentUserId,
         AppErrorCode, ChannelEventPayload, ChannelEventType, CodexAvailability,
-        CodexUnavailableReason, CreateDirectMessageRequest, EventAuthorType, EventPageDirection,
-        EventPageRequest, GetAgentSessionRequest, ListChannelEventsRequest, MessageEventPayload,
-        Provider, RetryAgentJobRequest, SanitizedFailure, ToolStartedEventPayload,
-        TurnStartedEventPayload,
+        CodexUnavailableReason, CreateDirectMessageRequest, DeleteChannelRequest, EventAuthorType,
+        EventPageDirection, EventPageRequest, GetAgentSessionRequest, ListChannelEventsRequest,
+        MessageEventPayload, Provider, RetryAgentJobRequest, SanitizedFailure,
+        ToolStartedEventPayload, TurnStartedEventPayload,
     };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -919,6 +936,191 @@ mod tests {
             .channel;
 
         assert_eq!(channel.working_directory, Some(expected_directory));
+    }
+
+    #[tokio::test]
+    async fn deletes_an_inactive_workspace_channel_with_its_durable_contents() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let service = ChannelService::new(&pool);
+        let channel = service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("workspace channel should create")
+            .channel;
+        let agent = insert_test_agent_user(&pool).await;
+        service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: agent.id,
+                },
+            )
+            .await
+            .expect("workspace agent invitation should create its session");
+        append_test_event(
+            &pool,
+            channel.id,
+            EventAuthorType::LocalUser,
+            None,
+            ChannelEventPayload::Message(MessageEventPayload {
+                text: "Completed work can be removed.".to_owned(),
+                target_agent_user_ids: Vec::new(),
+            }),
+        )
+        .await;
+        let completed_job = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "The completed turn can be removed.".to_owned(),
+                    target_agent_user_ids: vec![agent.id],
+                },
+            )
+            .await
+            .expect("message should create a job")
+            .jobs
+            .into_iter()
+            .next()
+            .expect("one invited target should create one job");
+        let completed_at = Timestamp::now().expect("current timestamp should persist");
+        let mut completion_transaction = pool.begin().await.expect("transaction should begin");
+        transition_job_for_test(
+            &mut completion_transaction,
+            &completed_job,
+            AgentJobStatus::Completed,
+            None,
+            Some(completed_at.clone()),
+            Some(completed_at),
+        )
+        .await;
+        completion_transaction
+            .commit()
+            .await
+            .expect("completed job should persist");
+
+        assert_eq!(
+            service
+                .delete_channel(DeleteChannelRequest {
+                    channel_id: channel.id,
+                })
+                .await
+                .expect("inactive workspace channel should delete")
+                .channel_id,
+            channel.id
+        );
+        assert!(service
+            .list_channels(ListChannelsRequest {})
+            .await
+            .expect("channel navigation should stay readable")
+            .channels
+            .is_empty());
+        for (table, channel_column) in [
+            ("channels", "id"),
+            ("channel_agent_members", "channel_id"),
+            ("agent_sessions", "channel_id"),
+            ("channel_events", "channel_id"),
+        ] {
+            let count: i64 = query_scalar(&format!(
+                "SELECT COUNT(*) FROM {table} WHERE {channel_column} = ?"
+            ))
+            .bind(channel.id.to_string())
+            .fetch_one(&pool)
+            .await
+            .expect("durable deletion check should query");
+            assert_eq!(count, 0, "{table} should not retain deleted channel data");
+        }
+        let job_count: i64 = query_scalar("SELECT COUNT(*) FROM agent_jobs")
+            .fetch_one(&pool)
+            .await
+            .expect("deleted channel jobs should be queryable");
+        assert_eq!(
+            job_count, 0,
+            "completed jobs should be deleted with their channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_deletion_rejects_direct_messages_and_active_turns() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let service = ChannelService::new(&pool);
+        let agent = insert_test_agent_user(&pool).await;
+
+        let direct_message = service
+            .create_direct_message(
+                &available_app_state(),
+                CreateDirectMessageRequest {
+                    agent_user_id: agent.id,
+                    working_directory: Some(workspace.to_string_lossy().into_owned()),
+                },
+            )
+            .await
+            .expect("direct message should create")
+            .direct_message;
+        assert_eq!(
+            service
+                .delete_channel(DeleteChannelRequest {
+                    channel_id: direct_message.channel.channel.id,
+                })
+                .await
+                .expect_err("direct messages are not workspace channels"),
+            AppError::not_found()
+        );
+
+        let channel = service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("workspace channel should create")
+            .channel;
+        service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: agent.id,
+                },
+            )
+            .await
+            .expect("agent should join workspace channel");
+        service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "Please review this change.".to_owned(),
+                    target_agent_user_ids: vec![agent.id],
+                },
+            )
+            .await
+            .expect("message should create a queued turn");
+
+        assert_eq!(
+            service
+                .delete_channel(DeleteChannelRequest {
+                    channel_id: channel.id,
+                })
+                .await
+                .expect_err("queued work must finish before deletion"),
+            AppError::channel_has_active_turn()
+        );
+        assert_eq!(
+            service
+                .list_channels(ListChannelsRequest {})
+                .await
+                .expect("rejected deletion should retain the channel")
+                .channels
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
