@@ -4751,6 +4751,608 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn activity_during_a_running_delivery_creates_one_future_queued_job() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, _agent, session) = create_invited_session(&pool).await;
+        let first_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "First delivery.", 3),
+        )
+        .await
+        .expect("first activity should persist");
+        let active_job = insert_queued_job(&pool, session.id, first_message.seq, 4).await;
+        let running = mark_claimed_agent_job_running(
+            &pool,
+            claim_oldest_queued_agent_job(&pool, session.id, timestamp(4))
+                .await
+                .expect("the active job claim should succeed")
+                .expect("the active job should be eligible"),
+            timestamp(5),
+        )
+        .await
+        .expect("the active job should transition to running")
+        .expect("the running transition should retain the claim");
+
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        let follow_up_message = append_channel_event(
+            &mut transaction,
+            &local_message_event(channel.id, "Activity during the active turn.", 6),
+        )
+        .await
+        .expect("follow-up activity should append");
+        let deliveries = append_activity_and_coalesce_deliveries(
+            &mut transaction,
+            &follow_up_message,
+            DeliveryReason::Messages,
+            &timestamp(6),
+            None,
+            None,
+        )
+        .await
+        .expect("follow-up activity should queue a future delivery");
+        transaction
+            .commit()
+            .await
+            .expect("follow-up activity should commit");
+
+        assert_eq!(deliveries.len(), 1);
+        assert_ne!(deliveries[0].job.id, active_job.id);
+        assert_eq!(deliveries[0].job.status, AgentJobStatus::Queued);
+        assert_eq!(
+            deliveries[0].job.delivery_reasons,
+            DeliveryReasons::single(DeliveryReason::Messages)
+        );
+        assert_eq!(
+            deliveries[0].job.delivery_through_seq,
+            follow_up_message.seq
+        );
+        assert_eq!(deliveries[0].job.eligible_at, timestamp(7));
+        assert_eq!(
+            deliveries[0].session.status,
+            AgentSessionStatus::Running,
+            "new activity must not replace the active execution lock"
+        );
+
+        assert_eq!(
+            get_agent_job(&pool, active_job.id)
+                .await
+                .expect("active job should remain durable")
+                .status,
+            AgentJobStatus::Running
+        );
+        let durable_session = get_agent_session_by_id(&pool, session.id)
+            .await
+            .expect("session should remain durable");
+        assert_eq!(durable_session.status, AgentSessionStatus::Running);
+        assert_eq!(
+            list_queued_agent_jobs(&pool, session.id)
+                .await
+                .expect("the future delivery should be readable"),
+            vec![deliveries[0].job.clone()]
+        );
+        assert_eq!(
+            get_channel_delivery_state(&pool, channel.id)
+                .await
+                .expect("channel counters should remain readable"),
+            (0, 0),
+            "queued work does not change participant versions or autonomous-message counters"
+        );
+        assert_eq!(
+            list_channel_event_page(
+                &pool,
+                channel.id,
+                &EventPageRequest {
+                    cursor: None,
+                    direction: EventPageDirection::After,
+                    limit: Some(10),
+                },
+            )
+            .await
+            .expect("channel events should remain readable")
+            .events
+            .iter()
+            .map(|event| event.seq)
+            .collect::<Vec<_>>(),
+            vec![first_message.seq, follow_up_message.seq]
+        );
+        assert_eq!(running.job.id, active_job.id);
+    }
+
+    #[tokio::test]
+    async fn prepared_delivery_queries_enforce_high_water_and_all_message_bounds() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, agent, session) = create_invited_session(&pool).await;
+        let first_message =
+            append_channel_event_atomically(&pool, &local_message_event(channel.id, "four", 3))
+                .await
+                .expect("first message should append");
+        let member_activity = append_channel_event_atomically(
+            &pool,
+            &NewChannelEvent {
+                id: ChannelEventId::new(),
+                channel_id: channel.id,
+                author_type: EventAuthorType::System,
+                author_agent_user_id: None,
+                payload: ChannelEventPayload::MemberJoined(
+                    crate::domain::MemberJoinedEventPayload {
+                        agent_user_id: agent.id,
+                    },
+                ),
+                created_at: timestamp(4),
+            },
+        )
+        .await
+        .expect("membership activity should append");
+        let second_message =
+            append_channel_event_atomically(&pool, &local_message_event(channel.id, "second", 5))
+                .await
+                .expect("second message should append");
+
+        let bounded_activity = list_prepared_delivery_activity_events(
+            &pool,
+            channel.id,
+            0,
+            member_activity.seq,
+            32,
+            64,
+            2,
+        )
+        .await
+        .expect("the claimed high-water slice should load");
+        assert_eq!(
+            bounded_activity
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            vec![first_message.seq, member_activity.seq],
+            "rows after the claimed high-water sequence must not enter provider context"
+        );
+        assert!(matches!(
+            bounded_activity[1].payload,
+            ChannelEventPayload::MemberJoined(_)
+        ));
+        assert_eq!(
+            list_prepared_delivery_history_messages(
+                &pool,
+                channel.id,
+                first_message.seq,
+                32,
+                64,
+                1,
+            )
+            .await
+            .expect("a joined-history boundary should load")
+            .iter()
+            .map(|event| event.seq)
+            .collect::<Vec<_>>(),
+            vec![first_message.seq]
+        );
+
+        assert_eq!(
+            list_prepared_delivery_activity_events(
+                &pool,
+                channel.id,
+                0,
+                second_message.seq,
+                5,
+                64,
+                3,
+            )
+            .await
+            .expect_err("an overlong current message must be rejected before decoding"),
+            AppError::prepared_turn_context_limit()
+        );
+        assert_eq!(
+            list_prepared_delivery_history_messages(
+                &pool,
+                channel.id,
+                second_message.seq,
+                32,
+                9,
+                2,
+            )
+            .await
+            .expect_err("an aggregate history-byte overflow must be rejected"),
+            AppError::prepared_turn_context_limit()
+        );
+
+        assert_eq!(
+            get_agent_session_by_id(&pool, session.id)
+                .await
+                .expect("read-only context checks preserve the session"),
+            session
+        );
+        assert_eq!(
+            get_channel_delivery_state(&pool, channel.id)
+                .await
+                .expect("read-only context checks preserve counters"),
+            (0, 0)
+        );
+        assert_eq!(
+            list_channel_event_page(
+                &pool,
+                channel.id,
+                &EventPageRequest {
+                    cursor: None,
+                    direction: EventPageDirection::After,
+                    limit: Some(10),
+                },
+            )
+            .await
+            .expect("context bounds must not alter the transcript")
+            .events
+            .len(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn acceptance_advances_activity_without_fabricating_a_message_cursor_and_rejects_stale_completion(
+    ) {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, agent, session) = create_invited_session(&pool).await;
+        let member_activity = append_channel_event_atomically(
+            &pool,
+            &NewChannelEvent {
+                id: ChannelEventId::new(),
+                channel_id: channel.id,
+                author_type: EventAuthorType::System,
+                author_agent_user_id: None,
+                payload: ChannelEventPayload::MemberJoined(
+                    crate::domain::MemberJoinedEventPayload {
+                        agent_user_id: agent.id,
+                    },
+                ),
+                created_at: timestamp(3),
+            },
+        )
+        .await
+        .expect("membership activity should append");
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        let queued_job = insert_queued_agent_job(
+            &mut transaction,
+            &NewQueuedAgentJob {
+                id: AgentJobId::new(),
+                agent_session_id: session.id,
+                delivery_through_seq: member_activity.seq,
+                delivery_reasons: DeliveryReasons::single(DeliveryReason::MembershipChanged),
+                bootstrap_history_through_seq: None,
+                eligible_at: timestamp(4),
+                created_at: timestamp(4),
+            },
+        )
+        .await
+        .expect("membership delivery should queue");
+        transaction
+            .commit()
+            .await
+            .expect("membership delivery should commit");
+        let running = mark_claimed_agent_job_running(
+            &pool,
+            claim_oldest_queued_agent_job(&pool, session.id, timestamp(4))
+                .await
+                .expect("membership delivery claim should succeed")
+                .expect("membership delivery should be eligible"),
+            timestamp(5),
+        )
+        .await
+        .expect("membership delivery should transition to running")
+        .expect("the running claim should remain current");
+
+        let accepted = accept_running_agent_turn_input(
+            &pool,
+            &running,
+            0,
+            None,
+            member_activity.seq,
+            timestamp(6),
+        )
+        .await
+        .expect("membership-only activity should be accepted")
+        .expect("the activity cursor should advance");
+        assert_eq!(accepted.session.last_delivered_message_seq, 0);
+        assert_eq!(
+            accepted.session.last_processed_activity_seq,
+            member_activity.seq
+        );
+
+        let completed = complete_running_agent_turn_silently(&pool, &running, None, timestamp(7))
+            .await
+            .expect("accepted membership-only work may finish silently");
+        assert_eq!(completed.job.id, queued_job.id);
+        assert_eq!(completed.job.status, AgentJobStatus::Completed);
+        assert_eq!(completed.session.status, AgentSessionStatus::Idle);
+        assert_eq!(completed.session.last_delivered_message_seq, 0);
+        assert_eq!(
+            completed.session.last_processed_activity_seq,
+            member_activity.seq
+        );
+
+        assert_eq!(
+            complete_running_agent_turn_silently(&pool, &running, None, timestamp(8))
+                .await
+                .expect_err("a completed claim must not append a second terminal outcome"),
+            AppError::conflict()
+        );
+        let durable_job = get_agent_job(&pool, queued_job.id)
+            .await
+            .expect("completed job should remain durable");
+        let durable_session = get_agent_session_by_id(&pool, session.id)
+            .await
+            .expect("completed session should remain durable");
+        assert_eq!(durable_job, completed.job);
+        assert_eq!(durable_session, completed.session);
+        assert_eq!(
+            list_channel_event_page(
+                &pool,
+                channel.id,
+                &EventPageRequest {
+                    cursor: None,
+                    direction: EventPageDirection::After,
+                    limit: Some(10),
+                },
+            )
+            .await
+            .expect("the terminal audit should remain readable")
+            .events
+            .iter()
+            .map(ChannelEvent::event_type)
+            .collect::<Vec<_>>(),
+            vec![
+                ChannelEventType::MemberJoined,
+                ChannelEventType::TurnFinished
+            ]
+        );
+        assert_eq!(
+            get_channel_delivery_state(&pool, channel.id)
+                .await
+                .expect("silent and stale outcomes preserve counters"),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_reuses_its_original_fifo_row_before_newer_follow_up_work() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, _agent, session) = create_invited_session(&pool).await;
+        let first_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "First durable request.", 3),
+        )
+        .await
+        .expect("first message should persist");
+        let first_job = insert_queued_job(&pool, session.id, first_message.seq, 4).await;
+        let running = mark_claimed_agent_job_running(
+            &pool,
+            claim_oldest_queued_agent_job(&pool, session.id, timestamp(4))
+                .await
+                .expect("first job claim should succeed")
+                .expect("first job should be eligible"),
+            timestamp(5),
+        )
+        .await
+        .expect("first job should transition to running")
+        .expect("the running claim should remain current");
+        let failed = fail_running_agent_turn(
+            &pool,
+            &running,
+            SanitizedFailure::new(AgentFailureCode::ProcessFailed),
+            timestamp(7),
+        )
+        .await
+        .expect("the first job should fail durably");
+        assert_eq!(failed.job.status, AgentJobStatus::Failed);
+        assert_eq!(failed.session.status, AgentSessionStatus::Failed);
+
+        let (retried_job, retried_session) = retry_agent_job(&pool, first_job.id, timestamp(8))
+            .await
+            .expect("the failed first job should retry");
+        assert_eq!(retried_job.id, first_job.id);
+        assert_eq!(retried_job.created_at, first_job.created_at);
+        assert_eq!(retried_job.delivery_through_seq, first_message.seq);
+        assert_eq!(retried_job.attempt_count, 1);
+        assert_eq!(retried_job.failure, None);
+        assert_eq!(retried_job.started_at, None);
+        assert_eq!(retried_job.finished_at, None);
+        assert_eq!(retried_session.status, AgentSessionStatus::Queued);
+
+        assert_eq!(
+            list_queued_agent_jobs(&pool, session.id)
+                .await
+                .expect("retried and later jobs should remain readable")
+                .iter()
+                .map(|job| job.id)
+                .collect::<Vec<_>>(),
+            vec![first_job.id],
+            "retry restores the original delivery row rather than allocating a newer FIFO key"
+        );
+        let retried_claim = claim_oldest_queued_agent_job(&pool, session.id, timestamp(8))
+            .await
+            .expect("retried FIFO claim should succeed")
+            .expect("one queued job should be dispatchable");
+        assert_eq!(retried_claim.job.id, first_job.id);
+        assert_eq!(retried_claim.job.attempt_count, 1);
+        assert_eq!(retried_claim.session.status, AgentSessionStatus::Starting);
+
+        let later_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "Later durable request.", 9),
+        )
+        .await
+        .expect("later message should persist");
+        let later_job = insert_queued_job(&pool, session.id, later_message.seq, 10).await;
+        assert_eq!(
+            get_agent_job(&pool, later_job.id)
+                .await
+                .expect("later job should remain queued")
+                .status,
+            AgentJobStatus::Queued
+        );
+        assert_eq!(
+            list_channel_event_page(
+                &pool,
+                channel.id,
+                &EventPageRequest {
+                    cursor: None,
+                    direction: EventPageDirection::After,
+                    limit: Some(10),
+                },
+            )
+            .await
+            .expect("retry does not rewrite transcript history")
+            .events
+            .iter()
+            .map(ChannelEvent::event_type)
+            .collect::<Vec<_>>(),
+            vec![
+                ChannelEventType::Message,
+                ChannelEventType::TurnFailed,
+                ChannelEventType::Message,
+            ]
+        );
+        assert_eq!(
+            get_channel_delivery_state(&pool, channel.id)
+                .await
+                .expect("retry preserves delivery counters"),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_interrupts_only_active_jobs_and_preserves_queued_follow_up_work() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, _first_agent, first_session) = create_invited_session(&pool).await;
+        let second_agent = agent_user("Second agent", 2);
+        insert_agent_user(&pool, &second_agent)
+            .await
+            .expect("second agent should insert");
+        let second_session =
+            invite_agent_to_channel(&pool, &invitation(channel.id, second_agent.id, 3))
+                .await
+                .expect("second session should join")
+                .session;
+        let first_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "First interrupted request.", 4),
+        )
+        .await
+        .expect("first message should persist");
+        let second_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "Second interrupted request.", 5),
+        )
+        .await
+        .expect("second message should persist");
+        let starting_job = insert_queued_job(&pool, first_session.id, first_message.seq, 6).await;
+        let starting_claim = claim_oldest_queued_agent_job(&pool, first_session.id, timestamp(6))
+            .await
+            .expect("starting job claim should succeed")
+            .expect("starting job should be eligible");
+        let queued_follow_up =
+            insert_queued_job(&pool, first_session.id, second_message.seq, 7).await;
+        let running_job = insert_queued_job(&pool, second_session.id, second_message.seq, 7).await;
+        let running_claim = mark_claimed_agent_job_running(
+            &pool,
+            claim_oldest_queued_agent_job(&pool, second_session.id, timestamp(7))
+                .await
+                .expect("running job claim should succeed")
+                .expect("running job should be eligible"),
+            timestamp(8),
+        )
+        .await
+        .expect("running job transition should succeed")
+        .expect("running job claim should remain current");
+
+        let recovered = recover_interrupted_jobs_on_startup(&pool)
+            .await
+            .expect("startup recovery should finish in one transaction");
+        assert_eq!(
+            recovered
+                .iter()
+                .map(|record| record.job.id)
+                .collect::<Vec<_>>(),
+            vec![starting_job.id, running_job.id],
+            "only starting and running jobs are selected in original FIFO order"
+        );
+        for record in &recovered {
+            assert_eq!(record.job.status, AgentJobStatus::Interrupted);
+            assert_eq!(
+                record.job.failure,
+                Some(SanitizedFailure::new(AgentFailureCode::Interrupted))
+            );
+            assert!(record.job.finished_at.is_some());
+            assert_eq!(record.session.status, AgentSessionStatus::Failed);
+            assert!(matches!(
+                record.event.payload,
+                ChannelEventPayload::TurnInterrupted(ref payload)
+                    if payload.agent_job_id == record.job.id
+                        && payload.agent_session_id == record.session.id
+                        && payload.delivery_through_seq == record.job.delivery_through_seq
+            ));
+        }
+        assert_eq!(starting_claim.job.id, starting_job.id);
+        assert_eq!(running_claim.job.id, running_job.id);
+
+        assert_eq!(
+            get_agent_job(&pool, queued_follow_up.id)
+                .await
+                .expect("queued follow-up should remain durable")
+                .status,
+            AgentJobStatus::Queued
+        );
+        assert_eq!(
+            get_agent_session_by_id(&pool, first_session.id)
+                .await
+                .expect("first session should remain readable")
+                .status,
+            AgentSessionStatus::Failed
+        );
+        assert_eq!(
+            get_agent_session_by_id(&pool, second_session.id)
+                .await
+                .expect("second session should remain readable")
+                .status,
+            AgentSessionStatus::Failed
+        );
+        assert!(
+            claim_oldest_queued_agent_job(&pool, first_session.id, timestamp(9))
+                .await
+                .expect("failed-session claim should query safely")
+                .is_none(),
+            "recovery leaves queued follow-up work explicit-retry only"
+        );
+        assert_eq!(
+            list_channel_event_page(
+                &pool,
+                channel.id,
+                &EventPageRequest {
+                    cursor: None,
+                    direction: EventPageDirection::After,
+                    limit: Some(10),
+                },
+            )
+            .await
+            .expect("interruption audits should remain readable")
+            .events
+            .iter()
+            .map(ChannelEvent::event_type)
+            .collect::<Vec<_>>(),
+            vec![
+                ChannelEventType::Message,
+                ChannelEventType::Message,
+                ChannelEventType::TurnInterrupted,
+                ChannelEventType::TurnInterrupted,
+            ]
+        );
+        assert_eq!(
+            get_channel_delivery_state(&pool, channel.id)
+                .await
+                .expect("recovery preserves channel counters"),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test]
     async fn accepted_and_completed_running_turn_commits_cursor_message_lifecycle_and_state_together(
     ) {
         let (_temporary_directory, pool) = open_repository_test_database().await;
@@ -5169,6 +5771,10 @@ mod tests {
             rebuilt.session.last_delivered_message_seq, 0,
             "a fresh provider cannot inherit an acknowledged resume cursor"
         );
+        assert_eq!(
+            rebuilt.session.last_processed_activity_seq, 0,
+            "a fresh provider cannot inherit an acknowledged activity cursor"
+        );
         assert!(matches!(
             rebuilt.event.payload,
             ChannelEventPayload::SessionRebuilt(ref payload)
@@ -5183,6 +5789,7 @@ mod tests {
         assert_eq!(durable_session.status, AgentSessionStatus::Running);
         assert_eq!(durable_session.provider_session_id, None);
         assert_eq!(durable_session.last_delivered_message_seq, 0);
+        assert_eq!(durable_session.last_processed_activity_seq, 0);
         assert_eq!(
             list_prepared_turn_context_messages(
                 &pool,
