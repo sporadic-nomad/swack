@@ -32,6 +32,9 @@ the binary to be rebuilt with the current embedded migration set.
   value outside `gpt-5.6-luna`, `gpt-5.6-terra`, and `gpt-5.6-sol` to
   `gpt-5.6-terra`. It changes no schema, ID, membership, session, job, or
   transcript record; only the legacy model selection is replaced.
+- `0005_direct_messages.sql` adds the one-agent-to-one-channel direct-message
+  mapping, requires its matching durable session, and rejects any additional
+  agent membership in a mapped direct message.
 
 Migration versions are ordered and never reused after release. A migrated
 database records each embedded migration once; rerunning initialization is

@@ -70,18 +70,24 @@ The V1 channel command surface has exactly these operations:
   canonical directory. V1 bounds names to 160 UTF-8 bytes and incoming path
   text to 32 KiB before filesystem work. It requires Codex availability before
   its write.
-- `list_channels` accepts an empty request and returns each persisted channel
-  with every invited agent's identity and current durable session summary. It
-  remains readable while Codex is unavailable.
+- `list_channels` accepts an empty request and returns one consistent SQLite
+  snapshot of each persisted channel with every invited agent's identity and
+  current durable session summary, plus direct-message summaries separately.
+  It remains readable while Codex is unavailable.
 - `invite_agent_to_channel` accepts typed channel and agent-user UUIDs. It
   atomically creates the membership and one idle agent session, rejects unknown
   IDs and duplicate invitations through stable errors, and requires Codex
   availability before writing. It does not start Codex.
+- `create_direct_message` accepts an agent-user UUID and an existing absolute
+  working directory. It atomically creates the agent's one private channel,
+  matching membership, and idle session, or returns that agent's existing
+  direct message. It requires Codex availability before writing and does not
+  start Codex.
 
 The offline `create_agent_user` exception is limited to immutable profile
-persistence. Channel creation, invitation, message posting, and job retry
-retain their Codex-availability gates because they create or operate runnable
-channel state.
+persistence. Channel creation, direct-message creation, invitation, message
+posting, and job retry retain their Codex-availability gates because they
+create or operate runnable channel state.
 
 The frontend must describe the selected working directory as **Codex's working
 context, not a sandbox or security boundary**. Codex is launched with the
@@ -107,6 +113,10 @@ valid human-only message and creates no job. Unknown or non-invited targets
 roll back the whole request; the service never infers targets from message
 text or enqueues work in response to an agent message.
 
+When the channel is a direct message, the target list must contain exactly its
+mapped agent user. This prevents human-only and wrong-agent direct-message
+writes even when the frontend is malformed.
+
 After that transaction commits, the channel service's post-commit collector
 best-effort emits the durable channel-event and job-update envelopes and
 notifies each affected runtime session. The notification boundary does not
@@ -128,6 +138,10 @@ retried job's session. The notifier does not itself construct or replay a Codex
 process.
 
 ## Transcript and session read commands
+
+`list_channels` keeps ordinary channel and direct-message summaries separate
+so the UI can render private conversations without duplicating their backing
+channels in workspace navigation.
 
 `list_channel_events` accepts a channel ID and a keyset page request. It
 returns canonical persisted events plus invited-member summaries containing the
@@ -189,5 +203,7 @@ merge the canonical SQLite results by sequence/ID, and discard every prior
   discovery and the recheck state managed by the initial commands.
 - [SQLite repository layer](./repository-layer.md) - Atomic channel invitation
   and idle-session persistence semantics.
+- [Durable direct messages](./direct-messages.md) - Private one-agent channel
+  creation and forced target semantics.
 - [Backend implementation plan](../BACKEND_IMPLEMENTATION_PLAN.md) - V1
   command responsibilities and event semantics.

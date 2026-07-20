@@ -367,6 +367,13 @@ pub struct ChannelSummary {
     pub members: Vec<ChannelMemberSummary>,
 }
 
+/// A private one-agent conversation backed by a durable channel transcript.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectMessageSummary {
+    pub channel: ChannelSummary,
+    pub agent_user: AgentUserSummary,
+}
+
 /// A canonical local-user or agent-user chat message payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageEventPayload {
@@ -756,6 +763,20 @@ pub struct CreateChannelResponse {
     pub channel: Channel,
 }
 
+/// Request to create or reopen one durable direct message with an agent user.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateDirectMessageRequest {
+    pub agent_user_id: AgentUserId,
+    pub working_directory: String,
+}
+
+/// Response containing the agent's unique direct-message conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateDirectMessageResponse {
+    pub direct_message: DirectMessageSummary,
+}
+
 /// Typed empty input for listing channels and their member summaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -765,6 +786,7 @@ pub struct ListChannelsRequest {}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListChannelsResponse {
     pub channels: Vec<ChannelSummary>,
+    pub direct_messages: Vec<DirectMessageSummary>,
 }
 
 /// Request to invite one reusable agent user to one existing channel.

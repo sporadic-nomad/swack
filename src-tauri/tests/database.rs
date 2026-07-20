@@ -15,7 +15,7 @@ async fn fresh_temporary_database_runs_embedded_migrations_idempotently() {
 
     assert_eq!(
         applied_migration_versions(&test_database.pool).await,
-        vec![1, 2, 3, 4],
+        vec![1, 2, 3, 4, 5],
         "a fresh database should receive every embedded migration"
     );
 
@@ -24,7 +24,7 @@ async fn fresh_temporary_database_runs_embedded_migrations_idempotently() {
         .expect("running embedded migrations a second time should succeed");
     assert_eq!(
         applied_migration_versions(&test_database.pool).await,
-        vec![1, 2, 3, 4],
+        vec![1, 2, 3, 4, 5],
         "rerunning migrations should not record migrations twice"
     );
 
@@ -34,7 +34,7 @@ async fn fresh_temporary_database_runs_embedded_migrations_idempotently() {
         .expect("opening an already migrated temporary database should succeed");
     assert_eq!(
         applied_migration_versions(&reopened_pool).await,
-        vec![1, 2, 3, 4],
+        vec![1, 2, 3, 4, 5],
         "reopening a migrated database should not reapply migrations"
     );
     reopened_pool.close().await;
@@ -116,6 +116,98 @@ async fn identity_and_channel_ids_require_lowercase_canonical_uuid_text() {
             "channel IDs must reject malformed canonical UUID text: {malformed_id}"
         );
     }
+}
+
+#[tokio::test]
+async fn direct_message_mapping_requires_one_existing_agent_membership_and_session() {
+    let test_database = open_test_database()
+        .await
+        .expect("temporary database should open");
+    let pool = &test_database.pool;
+
+    insert_agent_user(pool, AGENT_USER_ID, "codex")
+        .await
+        .expect("first agent should insert");
+    insert_agent_user(pool, SECOND_AGENT_USER_ID, "codex")
+        .await
+        .expect("second agent should insert");
+    insert_channel(pool, CHANNEL_ONE_ID, "/projects/swack")
+        .await
+        .expect("channel should insert");
+    insert_channel_member(pool, CHANNEL_ONE_ID, AGENT_USER_ID)
+        .await
+        .expect("direct recipient membership should insert");
+
+    assert!(
+        query("INSERT INTO direct_messages (channel_id, agent_user_id) VALUES (?, ?)")
+            .bind(CHANNEL_ONE_ID)
+            .bind(AGENT_USER_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "a mapped direct message needs its recipient session"
+    );
+    insert_agent_session(
+        pool,
+        AGENT_SESSION_ONE_ID,
+        CHANNEL_ONE_ID,
+        AGENT_USER_ID,
+        "idle",
+        0,
+        None,
+    )
+    .await
+    .expect("direct recipient session should insert");
+    query("INSERT INTO direct_messages (channel_id, agent_user_id) VALUES (?, ?)")
+        .bind(CHANNEL_ONE_ID)
+        .bind(AGENT_USER_ID)
+        .execute(pool)
+        .await
+        .expect("a mapped direct message needs its recipient membership and session");
+
+    assert!(
+        query("DELETE FROM agent_sessions WHERE id = ?")
+            .bind(AGENT_SESSION_ONE_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "a direct-message mapping must retain its recipient session"
+    );
+
+    assert!(
+        insert_channel_member(pool, CHANNEL_ONE_ID, SECOND_AGENT_USER_ID)
+            .await
+            .is_err(),
+        "a direct-message channel must reject a second agent membership"
+    );
+    assert!(
+        query("INSERT INTO direct_messages (channel_id, agent_user_id) VALUES (?, ?)")
+            .bind(CHANNEL_ONE_ID)
+            .bind(SECOND_AGENT_USER_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "the direct-message mapping must use the sole invited agent"
+    );
+
+    insert_channel(pool, CHANNEL_TWO_ID, "/projects/other")
+        .await
+        .expect("second channel should insert");
+    insert_channel_member(pool, CHANNEL_TWO_ID, AGENT_USER_ID)
+        .await
+        .expect("first ordinary membership should insert");
+    insert_channel_member(pool, CHANNEL_TWO_ID, SECOND_AGENT_USER_ID)
+        .await
+        .expect("second ordinary membership should insert before mapping");
+    assert!(
+        query("INSERT INTO direct_messages (channel_id, agent_user_id) VALUES (?, ?)")
+            .bind(CHANNEL_TWO_ID)
+            .bind(SECOND_AGENT_USER_ID)
+            .execute(pool)
+            .await
+            .is_err(),
+        "a direct-message mapping must reject a channel that already has two agents"
+    );
 }
 
 #[tokio::test]

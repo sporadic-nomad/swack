@@ -12,19 +12,19 @@ use crate::{
     domain::{
         AgentJobId, AgentSessionId, AppError, AppResult, Channel, ChannelEventId,
         ChannelEventPayload, ChannelId, CreateChannelRequest, CreateChannelResponse,
-        EventAuthorType, GetAgentSessionRequest, GetAgentSessionResponse,
-        InviteAgentToChannelRequest, InviteAgentToChannelResponse, ListChannelEventsRequest,
-        ListChannelEventsResponse, ListChannelsRequest, ListChannelsResponse, MessageEventPayload,
-        PostChannelMessageRequest, PostChannelMessageResponse, RetryAgentJobRequest,
-        RetryAgentJobResponse, Timestamp,
+        CreateDirectMessageRequest, CreateDirectMessageResponse, EventAuthorType,
+        GetAgentSessionRequest, GetAgentSessionResponse, InviteAgentToChannelRequest,
+        InviteAgentToChannelResponse, ListChannelEventsRequest, ListChannelEventsResponse,
+        ListChannelsRequest, ListChannelsResponse, MessageEventPayload, PostChannelMessageRequest,
+        PostChannelMessageResponse, RetryAgentJobRequest, RetryAgentJobResponse, Timestamp,
     },
     events::{
         AgentJobUpdatedEvent, AgentSessionUpdatedEvent, ChannelEventCreatedEvent,
         FrontendEventEmitter,
     },
     repositories::{
-        self, CanonicalWorkingDirectory, NewAgentInvitation, NewChannel, NewChannelEvent,
-        NewQueuedAgentJob,
+        self, CanonicalWorkingDirectory, DirectMessageCreation, NewAgentInvitation, NewChannel,
+        NewChannelEvent, NewDirectMessage, NewQueuedAgentJob,
     },
     runtime::WorkerNotifier,
 };
@@ -216,6 +216,54 @@ impl<'a> ChannelService<'a> {
         Ok(CreateChannelResponse { channel })
     }
 
+    /// Creates or reopens the one private channel that belongs to an agent user.
+    ///
+    /// The first creation records a durable invitation and idle session, but it
+    /// does not start a Codex process until the user posts a message.
+    pub async fn create_direct_message(
+        &self,
+        app_state: &AppState,
+        request: CreateDirectMessageRequest,
+    ) -> AppResult<CreateDirectMessageResponse> {
+        app_state.gate_mutating_operation().await?;
+
+        let input = NewDirectMessageInput::from_request(request)?;
+        let agent_user = repositories::get_agent_user(self.pool, input.agent_user_id).await?;
+        let timestamp = Timestamp::now()?;
+        let result = repositories::create_direct_message(
+            self.pool,
+            &NewDirectMessage {
+                channel: NewChannel {
+                    id: ChannelId::new(),
+                    // Agent profiles are immutable, so this label remains a
+                    // stable, trusted representation of the DM recipient.
+                    name: agent_user.display_name,
+                    working_directory: input.working_directory,
+                    created_at: timestamp.clone(),
+                    updated_at: timestamp.clone(),
+                },
+                agent_user_id: input.agent_user_id,
+                agent_session_id: AgentSessionId::new(),
+                joined_at: timestamp,
+            },
+        )
+        .await?;
+
+        let mut changes = PostCommitChanges::default();
+        if let DirectMessageCreation::Created { invitation, .. } = &result {
+            changes.record_session_update(invitation.session.clone());
+        }
+        changes.publish(self.frontend_event_emitter, self.worker_notifier);
+
+        let direct_message = repositories::list_direct_messages(self.pool)
+            .await?
+            .into_iter()
+            .find(|summary| summary.agent_user.id == input.agent_user_id)
+            .ok_or_else(AppError::internal)?;
+
+        Ok(CreateDirectMessageResponse { direct_message })
+    }
+
     /// Lists every persisted channel with its complete invited-agent summary.
     ///
     /// Read-only listing deliberately remains usable when Codex is unavailable.
@@ -223,8 +271,12 @@ impl<'a> ChannelService<'a> {
         &self,
         _request: ListChannelsRequest,
     ) -> AppResult<ListChannelsResponse> {
+        let (channels, direct_messages) =
+            repositories::list_channel_navigation_summaries(self.pool).await?;
+
         Ok(ListChannelsResponse {
-            channels: repositories::list_channels(self.pool).await?,
+            channels,
+            direct_messages,
         })
     }
 
@@ -327,6 +379,12 @@ impl<'a> ChannelService<'a> {
             .await
             .map_err(AppError::from)?;
 
+        repositories::validate_direct_message_targets(
+            &mut transaction,
+            input.channel_id,
+            &input.payload.target_agent_user_ids,
+        )
+        .await?;
         let target_session_ids = repositories::validate_channel_targets_and_get_session_ids(
             &mut transaction,
             input.channel_id,
@@ -490,6 +548,27 @@ struct NewChannelInput {
     working_directory: CanonicalWorkingDirectory,
 }
 
+/// Validated values for the initial working context of an agent direct message.
+struct NewDirectMessageInput {
+    agent_user_id: crate::domain::AgentUserId,
+    working_directory: CanonicalWorkingDirectory,
+}
+
+impl NewDirectMessageInput {
+    fn from_request(request: CreateDirectMessageRequest) -> AppResult<Self> {
+        if request.working_directory.len() > MAX_WORKING_DIRECTORY_INPUT_LENGTH {
+            return Err(invalid_working_directory());
+        }
+
+        Ok(Self {
+            agent_user_id: request.agent_user_id,
+            working_directory: canonicalize_working_directory(PathBuf::from(
+                request.working_directory,
+            ))?,
+        })
+    }
+}
+
 impl NewChannelInput {
     fn from_request(request: CreateChannelRequest) -> AppResult<Self> {
         if request.working_directory.len() > MAX_WORKING_DIRECTORY_INPUT_LENGTH {
@@ -610,9 +689,10 @@ mod tests {
     use crate::domain::{
         AgentFailureCode, AgentJob, AgentJobStatus, AgentSessionStatus, AgentUser, AgentUserId,
         AppErrorCode, ChannelEventPayload, ChannelEventType, CodexAvailability,
-        CodexUnavailableReason, EventAuthorType, EventPageDirection, EventPageRequest,
-        GetAgentSessionRequest, ListChannelEventsRequest, MessageEventPayload, Provider,
-        RetryAgentJobRequest, SanitizedFailure, ToolStartedEventPayload, TurnStartedEventPayload,
+        CodexUnavailableReason, CreateDirectMessageRequest, EventAuthorType, EventPageDirection,
+        EventPageRequest, GetAgentSessionRequest, ListChannelEventsRequest, MessageEventPayload,
+        Provider, RetryAgentJobRequest, SanitizedFailure, ToolStartedEventPayload,
+        TurnStartedEventPayload,
     };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -817,6 +897,132 @@ mod tests {
             .channel;
 
         assert_eq!(channel.working_directory, expected_directory);
+    }
+
+    #[tokio::test]
+    async fn direct_messages_are_unique_private_channels_that_always_target_their_agent() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let first_workspace = create_workspace(&temporary_directory, "first-workspace");
+        let second_workspace = create_workspace(&temporary_directory, "second-workspace");
+        let service = ChannelService::new(&pool);
+        let agent = insert_named_test_agent_user(&pool, "Review agent").await;
+
+        assert_eq!(
+            service
+                .create_direct_message(
+                    &unavailable_app_state(),
+                    CreateDirectMessageRequest {
+                        agent_user_id: agent.id,
+                        working_directory: first_workspace.to_string_lossy().into_owned(),
+                    },
+                )
+                .await
+                .expect_err("unavailable Codex must reject direct-message creation"),
+            AppError::unavailable()
+        );
+        assert!(service
+            .list_channels(ListChannelsRequest {})
+            .await
+            .expect("direct-message reads stay available offline")
+            .direct_messages
+            .is_empty());
+
+        let first = service
+            .create_direct_message(
+                &available_app_state(),
+                CreateDirectMessageRequest {
+                    agent_user_id: agent.id,
+                    working_directory: first_workspace.to_string_lossy().into_owned(),
+                },
+            )
+            .await
+            .expect("first direct message should create")
+            .direct_message;
+        assert_eq!(first.agent_user, (&agent).into());
+        assert_eq!(first.channel.channel.name, agent.display_name);
+        assert_eq!(first.channel.members.len(), 1);
+        assert_eq!(first.channel.members[0].agent_user.id, agent.id);
+
+        let second = service
+            .create_direct_message(
+                &available_app_state(),
+                CreateDirectMessageRequest {
+                    agent_user_id: agent.id,
+                    working_directory: second_workspace.to_string_lossy().into_owned(),
+                },
+            )
+            .await
+            .expect("reopening a direct message should be idempotent")
+            .direct_message;
+        assert_eq!(second.channel.channel.id, first.channel.channel.id);
+        assert_eq!(
+            second.channel.channel.working_directory,
+            fs::canonicalize(&first_workspace)
+                .expect("first workspace should remain readable")
+                .to_string_lossy()
+                .into_owned(),
+            "the first selected Codex working context remains durable"
+        );
+
+        let listed = service
+            .list_channels(ListChannelsRequest {})
+            .await
+            .expect("direct messages should remain readable");
+        assert!(
+            listed.channels.is_empty(),
+            "a direct message is not a workspace channel"
+        );
+        assert_eq!(listed.direct_messages, vec![first.clone()]);
+
+        assert_eq!(
+            service
+                .post_channel_message(
+                    &available_app_state(),
+                    PostChannelMessageRequest {
+                        channel_id: first.channel.channel.id,
+                        text: "This must dispatch.".to_owned(),
+                        target_agent_user_ids: Vec::new(),
+                    },
+                )
+                .await
+                .expect_err("a direct message cannot become a human-only message"),
+            AppError::validation_with_message("A direct message must target its agent.")
+        );
+
+        let posted = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: first.channel.channel.id,
+                    text: "Please review this change.".to_owned(),
+                    target_agent_user_ids: vec![agent.id],
+                },
+            )
+            .await
+            .expect("a direct message should queue the sole recipient");
+        assert_eq!(posted.jobs.len(), 1);
+        assert_eq!(
+            posted.event.payload,
+            ChannelEventPayload::Message(MessageEventPayload {
+                text: "Please review this change.".to_owned(),
+                target_agent_user_ids: vec![agent.id],
+            })
+        );
+
+        let second_agent = insert_named_test_agent_user(&pool, "Build agent").await;
+        assert_eq!(
+            service
+                .invite_agent_to_channel(
+                    &available_app_state(),
+                    InviteAgentToChannelRequest {
+                        channel_id: first.channel.channel.id,
+                        agent_user_id: second_agent.id,
+                    },
+                )
+                .await
+                .expect_err("a direct message cannot gain another recipient"),
+            AppError::conflict()
+        );
     }
 
     #[tokio::test]

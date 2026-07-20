@@ -25,12 +25,13 @@ from local rendering and interaction concerns.
 
 | Component | Owns | Receives from the route |
 | --- | --- | --- |
-| `ChatSidebar.svelte` | Workspace navigation rendering and the accessible create-agent entry, retained before agent avatars at compact widths. | Channel/agent summaries and selection/reload/create-agent-intent callbacks. |
-| `ChannelHeader.svelte` | Channel title, availability indicator, and panel/setup controls. | Selected-channel summary, availability snapshot, and callbacks. |
+| `ChatSidebar.svelte` | Workspace and direct-message navigation plus the accessible create-agent entry, retained before agent avatars at compact widths. | Channel/direct-message/agent summaries and selection/reload/create-agent/direct-message callbacks. |
+| `ChannelHeader.svelte` | Conversation title, availability indicator, and panel/setup controls. | Selected-channel summary, direct-message identity, availability snapshot, and callbacks. |
 | `ChannelTranscript.svelte` | Rendering canonical transcript events and already-validated live output. | Read-only transcript data and load/recheck callbacks. |
-| `MessageComposer.svelte` | Draft text, mention-menu selection, keyboard navigation, and mention-to-agent-ID resolution. | Invited members, dispatch state, and one typed submit callback. |
+| `MessageComposer.svelte` | Draft text, mention-menu selection, keyboard navigation, and mention-to-agent-ID resolution. | Invited members, direct-message forced target, dispatch state, and one typed submit callback. |
 | `MembersPanel.svelte` | Session/job presentation and retry affordance rendering. | Member/session/job data and a retry callback. |
 | `CreateAgentDialog.svelte` | Local immutable-persona fields, the fixed model selector, offline advisory, and native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
+| `DirectMessageDialog.svelte` | Initial direct-message working-context input and native dialog synchronization. | Selected agent, availability, route-owned creation/error state, and typed close/create callbacks. |
 | `WorkspaceSetupDialog.svelte` | Local channel and invitation fields plus synchronization with the native dialog element. | Availability, safe errors, selectable invitees, and typed channel-create/invite callbacks. |
 | `chat-ui.ts` / `chat-types.ts` | Stable avatar helpers and UI-specific job projection. | Shared by components; neither accesses Tauri. |
 
@@ -70,14 +71,16 @@ the channel, transcript, member list, session, or job data.
 An action's availability behavior is part of its command contract. In
 particular, `CreateAgentDialog` shows an advisory but remains enabled when
 Codex is unavailable because `create_agent_user` persists only an immutable
-profile; channel creation and invitations remain unavailable in that state.
+profile; channel creation, direct-message creation, and invitations remain
+unavailable in that state.
 
 ## Change mentioning or dispatch
 
 Start in `MessageComposer.svelte`, but retain the requirement that it submits
 an ordered, duplicate-free list of explicit agent-user IDs. The route must
 capture the channel ID before awaiting the post command and return whether the
-composer may safely clear the submitted draft.
+composer may safely clear the submitted draft. For a direct message, hide
+mention interaction and submit the conversation's sole agent ID instead.
 
 # Related documents
 

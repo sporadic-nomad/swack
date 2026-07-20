@@ -18,6 +18,9 @@ decisions that should remain discoverable across implementation work.
   embedding rules for the durable SQLite migration sequence.
 * [SQLite repository layer](./repository-layer.md) - SQL ownership and the
   durable agent, channel, and invitation repository contract.
+* [Durable direct messages](./direct-messages.md) - One private,
+  channel-backed conversation per agent with an explicit Codex working
+  context.
 * [Launch-scoped Codex availability](./codex-availability.md) - Fixed Codex
   discovery, rechecks, and read-only behavior when the CLI is unavailable.
 * [Typed Tauri commands and live-event delivery](./tauri-command-events.md) -

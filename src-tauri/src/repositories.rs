@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
+    str::FromStr,
 };
 
 use chrono::{DateTime, Utc};
@@ -13,10 +14,11 @@ use crate::domain::{
     AgentJob, AgentJobId, AgentJobStatus, AgentSession, AgentSessionId, AgentSessionStatus,
     AgentUser, AgentUserId, AgentUserSummary, AppError, AppResult, Channel, ChannelEvent,
     ChannelEventId, ChannelEventPage, ChannelEventPayload, ChannelId, ChannelMember,
-    ChannelMemberSummary, ChannelSummary, EventAuthorType, EventPageDirection, EventPageRequest,
-    MessageEventPayload, Provider, SanitizedFailure, SessionRebuiltEventPayload, Timestamp,
-    ToolFinishedEventPayload, ToolOutcome, ToolStartedEventPayload, TurnFailedEventPayload,
-    TurnFinishedEventPayload, TurnInterruptedEventPayload,
+    ChannelMemberSummary, ChannelSummary, DirectMessageSummary, EventAuthorType,
+    EventPageDirection, EventPageRequest, MessageEventPayload, Provider, SanitizedFailure,
+    SessionRebuiltEventPayload, Timestamp, ToolFinishedEventPayload, ToolOutcome,
+    ToolStartedEventPayload, TurnFailedEventPayload, TurnFinishedEventPayload,
+    TurnInterruptedEventPayload,
 };
 
 /// A channel directory already canonicalized and approved by the channel service.
@@ -83,6 +85,27 @@ pub struct NewAgentInvitation {
 pub struct CreatedAgentInvitation {
     pub member: ChannelMember,
     pub session: AgentSession,
+}
+
+/// Values allocated by the service for a channel-backed direct message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewDirectMessage {
+    pub channel: NewChannel,
+    pub agent_user_id: AgentUserId,
+    pub agent_session_id: AgentSessionId,
+    pub joined_at: Timestamp,
+}
+
+/// The result of creating an agent's unique direct-message conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectMessageCreation {
+    Created {
+        channel: Channel,
+        invitation: CreatedAgentInvitation,
+    },
+    Existing {
+        channel_id: ChannelId,
+    },
 }
 
 /// A canonical event whose sequence is allocated by the repository transaction.
@@ -347,6 +370,17 @@ pub async fn get_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId) -> Ap
 
 /// Inserts one channel whose directory was already canonicalized by the service layer.
 pub async fn insert_channel(pool: &SqlitePool, new_channel: &NewChannel) -> AppResult<Channel> {
+    let mut transaction = pool.begin().await.map_err(AppError::from)?;
+    let channel = insert_channel_in_transaction(&mut transaction, new_channel).await?;
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(channel)
+}
+
+async fn insert_channel_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    new_channel: &NewChannel,
+) -> AppResult<Channel> {
     sqlx::query(
         "INSERT INTO channels (id, name, working_directory, created_at, updated_at) \
          VALUES (?, ?, ?, ?, ?)",
@@ -356,7 +390,7 @@ pub async fn insert_channel(pool: &SqlitePool, new_channel: &NewChannel) -> AppR
     .bind(new_channel.working_directory.as_str())
     .bind(new_channel.created_at.as_datetime())
     .bind(new_channel.updated_at.as_datetime())
-    .execute(pool)
+    .execute(&mut **transaction)
     .await
     .map_err(AppError::from)?;
 
@@ -387,11 +421,37 @@ pub async fn get_channel(pool: &SqlitePool, channel_id: ChannelId) -> AppResult<
     decode_channel(&row)
 }
 
-/// Lists every channel and its complete invited-agent summary in stable order.
+/// Lists workspace channels and direct messages from one consistent read snapshot.
+///
+/// A direct-message creation changes which of these two collections owns its
+/// backing channel. Reading both queries in the same SQLite transaction keeps
+/// a concurrent creation from surfacing that channel in both collections.
+pub async fn list_channel_navigation_summaries(
+    pool: &SqlitePool,
+) -> AppResult<(Vec<ChannelSummary>, Vec<DirectMessageSummary>)> {
+    let mut transaction = pool.begin().await.map_err(AppError::from)?;
+    let channels = list_channels_in_transaction(&mut transaction).await?;
+    let direct_messages = list_direct_messages_in_transaction(&mut transaction).await?;
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok((channels, direct_messages))
+}
+
+/// Lists every workspace channel and its complete invited-agent summary in stable order.
 ///
 /// The query intentionally returns all member data with the channel records so
 /// a sidebar or channel view does not require one UI-driven query per channel.
 pub async fn list_channels(pool: &SqlitePool) -> AppResult<Vec<ChannelSummary>> {
+    let mut transaction = pool.begin().await.map_err(AppError::from)?;
+    let channels = list_channels_in_transaction(&mut transaction).await?;
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(channels)
+}
+
+async fn list_channels_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+) -> AppResult<Vec<ChannelSummary>> {
     let rows = sqlx::query(
         "SELECT \
              channels.id AS channel_id, \
@@ -416,13 +476,16 @@ pub async fn list_channels(pool: &SqlitePool) -> AppResult<Vec<ChannelSummary>> 
          LEFT JOIN agent_sessions \
              ON agent_sessions.channel_id = channel_agent_members.channel_id \
              AND agent_sessions.agent_user_id = channel_agent_members.agent_user_id \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM direct_messages WHERE direct_messages.channel_id = channels.id \
+         ) \
          ORDER BY \
              channels.created_at ASC, \
              channels.id ASC, \
              channel_agent_members.joined_at ASC, \
              channel_agent_members.agent_user_id ASC",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut **transaction)
     .await
     .map_err(AppError::from)?;
 
@@ -448,6 +511,70 @@ pub async fn list_channels(pool: &SqlitePool) -> AppResult<Vec<ChannelSummary>> 
     Ok(summaries)
 }
 
+/// Lists private agent conversations separately from workspace channels.
+pub async fn list_direct_messages(pool: &SqlitePool) -> AppResult<Vec<DirectMessageSummary>> {
+    let mut transaction = pool.begin().await.map_err(AppError::from)?;
+    let direct_messages = list_direct_messages_in_transaction(&mut transaction).await?;
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(direct_messages)
+}
+
+async fn list_direct_messages_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+) -> AppResult<Vec<DirectMessageSummary>> {
+    let rows = sqlx::query(
+        "SELECT \
+             channels.id AS channel_id, \
+             channels.name AS channel_name, \
+             channels.working_directory AS channel_working_directory, \
+             channels.created_at AS channel_created_at, \
+             channels.updated_at AS channel_updated_at, \
+             channel_agent_members.channel_id AS member_channel_id, \
+             channel_agent_members.agent_user_id AS member_agent_user_id, \
+             channel_agent_members.joined_at AS member_joined_at, \
+             agent_users.id AS agent_user_id, \
+             agent_users.display_name AS agent_user_display_name, \
+             agent_users.provider AS agent_user_provider, \
+             agent_users.model AS agent_user_model, \
+             agent_sessions.id AS agent_session_id, \
+             agent_sessions.status AS agent_session_status \
+         FROM direct_messages \
+         JOIN channels ON channels.id = direct_messages.channel_id \
+         JOIN channel_agent_members \
+             ON channel_agent_members.channel_id = direct_messages.channel_id \
+             AND channel_agent_members.agent_user_id = direct_messages.agent_user_id \
+         JOIN agent_users ON agent_users.id = direct_messages.agent_user_id \
+         JOIN agent_sessions \
+             ON agent_sessions.channel_id = direct_messages.channel_id \
+             AND agent_sessions.agent_user_id = direct_messages.agent_user_id \
+         ORDER BY channels.created_at ASC, channels.id ASC",
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(AppError::from)?;
+
+    rows.iter()
+        .map(|row| {
+            let agent_user = AgentUserSummary {
+                id: decode_agent_user_id(row, "agent_user_id")?,
+                display_name: decode_string(row, "agent_user_display_name")?,
+                provider: decode_provider(row, "agent_user_provider")?,
+                model: decode_string(row, "agent_user_model")?,
+            };
+            let member = decode_member_summary(row)?.ok_or_else(AppError::internal)?;
+
+            Ok(DirectMessageSummary {
+                channel: ChannelSummary {
+                    channel: decode_channel(row)?,
+                    members: vec![member],
+                },
+                agent_user,
+            })
+        })
+        .collect()
+}
+
 /// Atomically records an invitation and the idle Codex session it requires.
 ///
 /// This only writes durable SQLite records. It has no runtime or provider side
@@ -457,6 +584,25 @@ pub async fn invite_agent_to_channel(
     invitation: &NewAgentInvitation,
 ) -> AppResult<CreatedAgentInvitation> {
     let mut transaction = pool.begin().await.map_err(AppError::from)?;
+    let created = invite_agent_to_channel_in_transaction(&mut transaction, invitation).await?;
+    transaction.commit().await.map_err(AppError::from)?;
+
+    Ok(created)
+}
+
+async fn invite_agent_to_channel_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    invitation: &NewAgentInvitation,
+) -> AppResult<CreatedAgentInvitation> {
+    let is_direct_message: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM direct_messages WHERE channel_id = ? LIMIT 1")
+            .bind(invitation.channel_id.to_string())
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(AppError::from)?;
+    if is_direct_message.is_some() {
+        return Err(AppError::conflict());
+    }
 
     let member = ChannelMember {
         channel_id: invitation.channel_id,
@@ -474,7 +620,7 @@ pub async fn invite_agent_to_channel(
     .bind(member.channel_id.to_string())
     .bind(member.agent_user_id.to_string())
     .bind(member.joined_at.as_datetime())
-    .execute(&mut *transaction)
+    .execute(&mut **transaction)
     .await
     .map_err(AppError::from)?;
 
@@ -504,13 +650,86 @@ pub async fn invite_agent_to_channel(
     .bind(Option::<i64>::None)
     .bind(session.created_at.as_datetime())
     .bind(session.updated_at.as_datetime())
-    .execute(&mut *transaction)
+    .execute(&mut **transaction)
     .await
     .map_err(AppError::from)?;
 
-    transaction.commit().await.map_err(AppError::from)?;
-
     Ok(CreatedAgentInvitation { member, session })
+}
+
+/// Creates the first direct message for an agent or returns its existing channel.
+///
+/// An immediate transaction serializes creation by agent ID, making the unique
+/// mapping idempotent even when two UI requests race.
+pub async fn create_direct_message(
+    pool: &SqlitePool,
+    direct_message: &NewDirectMessage,
+) -> AppResult<DirectMessageCreation> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+
+    if let Some(row) = sqlx::query("SELECT channel_id FROM direct_messages WHERE agent_user_id = ?")
+        .bind(direct_message.agent_user_id.to_string())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(AppError::from)?
+    {
+        let channel_id = decode_channel_id(&row, "channel_id")?;
+        transaction.commit().await.map_err(AppError::from)?;
+        return Ok(DirectMessageCreation::Existing { channel_id });
+    }
+
+    let channel = insert_channel_in_transaction(&mut transaction, &direct_message.channel).await?;
+    let invitation = invite_agent_to_channel_in_transaction(
+        &mut transaction,
+        &NewAgentInvitation {
+            channel_id: channel.id,
+            agent_user_id: direct_message.agent_user_id,
+            agent_session_id: direct_message.agent_session_id,
+            joined_at: direct_message.joined_at.clone(),
+        },
+    )
+    .await?;
+    sqlx::query("INSERT INTO direct_messages (channel_id, agent_user_id) VALUES (?, ?)")
+        .bind(channel.id.to_string())
+        .bind(direct_message.agent_user_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+
+    transaction.commit().await.map_err(AppError::from)?;
+    Ok(DirectMessageCreation::Created {
+        channel,
+        invitation,
+    })
+}
+
+/// Ensures direct-message posts explicitly target their one invited agent.
+pub async fn validate_direct_message_targets(
+    transaction: &mut Transaction<'_, Sqlite>,
+    channel_id: ChannelId,
+    target_agent_user_ids: &[AgentUserId],
+) -> AppResult<()> {
+    let direct_agent_user_id: Option<String> =
+        sqlx::query_scalar("SELECT agent_user_id FROM direct_messages WHERE channel_id = ?")
+            .bind(channel_id.to_string())
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(AppError::from)?;
+
+    if let Some(direct_agent_user_id) = direct_agent_user_id {
+        let expected_agent_user_id =
+            AgentUserId::from_str(&direct_agent_user_id).map_err(|_| AppError::internal())?;
+        if target_agent_user_ids != [expected_agent_user_id] {
+            return Err(AppError::validation_with_message(
+                "A direct message must target its agent.",
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Appends one validated canonical event while allocating its channel sequence.

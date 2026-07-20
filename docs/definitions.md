@@ -23,31 +23,31 @@ agents.
 ## Workspace
 
 The top-level Swack environment shown in the desktop UI. A workspace contains
-channels and direct-message entries. Workspace persistence and multi-workspace
-support are planned, not implemented.
+durable channels and direct-message entries. Multi-workspace support is
+planned, not implemented.
 
 ## Channel
 
-A named conversation space for messages shared with its members. The current
-UI displays example channels such as `team-chat` and `project-alpha`; messages
-are currently held in local Svelte component state.
+A named durable conversation space for messages shared with its invited
+agents.
 
 ## Room
 
 The backend domain term for a durable conversation. A room contains the user,
-its configured agent sessions, and an ordered event history. A UI channel is
-expected to map to a room when the backend is implemented.
+its configured agent sessions, and an ordered event history. A UI workspace
+channel or direct message maps to one durable room.
 
 ## Direct message
 
-A private conversation entry associated with an individual person in the UI.
-Direct-message behavior is currently visual prototype data.
+A private, durable conversation between the local user and one agent. It has
+one backing channel, one agent session, an explicit Codex working context, and
+the same ordered event history as a workspace channel.
 
 ## Room event
 
 An immutable, ordered record of activity in a room, such as a user message,
-agent progress update, or agent response. Room events are planned to be the
-source from which agent context and UI history are rebuilt.
+agent progress update, or agent response. Room events are the durable source
+from which agent context and UI history are rebuilt.
 
 ## Agent
 
