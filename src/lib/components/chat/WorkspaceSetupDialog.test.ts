@@ -5,23 +5,27 @@ import WorkspaceSetupDialog from "./WorkspaceSetupDialog.svelte";
 
 type Assert<T extends true> = T;
 
-type ExtractedAgentProp =
+type ExtractedCreationProp =
   | "createAgentError"
   | "isCreatingAgent"
   | "onCreateAgent"
-  | "onClearCreateAgentError";
+  | "onClearCreateAgentError"
+  | "createChannelError"
+  | "isCreatingChannel"
+  | "onCreateChannel"
+  | "onClearCreateChannelError";
 
 // `keyof` includes optional properties, so this contract cannot be satisfied
-// until every agent-creation prop and callback is removed from the component.
-type ExtractedAgentPropsAreAbsent = Assert<
-  Extract<ExtractedAgentProp, keyof ComponentProps<typeof WorkspaceSetupDialog>> extends never
+// until every extracted creation prop and callback is removed from the component.
+type ExtractedCreationPropsAreAbsent = Assert<
+  Extract<ExtractedCreationProp, keyof ComponentProps<typeof WorkspaceSetupDialog>> extends never
     ? true
     : false
 >;
 
 describe("WorkspaceSetupDialog", () => {
-  it("retains channel and invitation controls after agent creation controls are extracted", () => {
-    // This exact component contract omits every extracted agent prop/callback.
+  it("retains invitation controls after agent and channel creation controls are extracted", () => {
+    // This exact component contract omits every extracted creation prop/callback.
     const props: ComponentProps<typeof WorkspaceSetupDialog> = {
       open: true,
       codexAvailable: true,
@@ -36,14 +40,10 @@ describe("WorkspaceSetupDialog", () => {
         members: []
       },
       availableInvitees: [],
-      createChannelError: null,
       inviteError: null,
-      isCreatingChannel: false,
       isInvitingAgent: false,
       onClose: vi.fn(),
-      onCreateChannel: vi.fn().mockResolvedValue(true),
       onInviteAgent: vi.fn().mockResolvedValue(true),
-      onClearCreateChannelError: vi.fn(),
       onClearInviteError: vi.fn()
     };
     render(WorkspaceSetupDialog, { props });
@@ -52,8 +52,9 @@ describe("WorkspaceSetupDialog", () => {
     expect(screen.queryByLabelText("Display name")).toBeNull();
     expect(screen.queryByLabelText("Model")).toBeNull();
     expect(screen.queryByLabelText("Persona instructions")).toBeNull();
-    expect(screen.getByRole("heading", { name: "Create channel" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Create channel" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Create channel" })).toBeNull();
+    expect(screen.queryByLabelText("Channel name")).toBeNull();
+    expect(screen.queryByLabelText("Working directory")).toBeNull();
     expect(screen.getByRole("heading", { name: "Invite agent to #general" })).toBeTruthy();
     expect(screen.getByLabelText("Existing agent user")).toBeTruthy();
   });

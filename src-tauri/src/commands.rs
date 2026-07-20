@@ -9,13 +9,13 @@ use crate::{
     channel_service::ChannelService,
     domain::{
         AppError, CreateAgentUserRequest, CreateAgentUserResponse, CreateChannelRequest,
-        CreateChannelResponse, GetAgentSessionRequest, GetAgentSessionResponse,
-        GetCodexAvailabilityRequest, GetCodexAvailabilityResponse, InviteAgentToChannelRequest,
-        InviteAgentToChannelResponse, ListAgentUsersRequest, ListAgentUsersResponse,
-        ListChannelEventsRequest, ListChannelEventsResponse, ListChannelsRequest,
-        ListChannelsResponse, PostChannelMessageRequest, PostChannelMessageResponse,
-        RecheckCodexAvailabilityRequest, RecheckCodexAvailabilityResponse, RetryAgentJobRequest,
-        RetryAgentJobResponse,
+        CreateChannelResponse, CreateDirectMessageRequest, CreateDirectMessageResponse,
+        GetAgentSessionRequest, GetAgentSessionResponse, GetCodexAvailabilityRequest,
+        GetCodexAvailabilityResponse, InviteAgentToChannelRequest, InviteAgentToChannelResponse,
+        ListAgentUsersRequest, ListAgentUsersResponse, ListChannelEventsRequest,
+        ListChannelEventsResponse, ListChannelsRequest, ListChannelsResponse,
+        PostChannelMessageRequest, PostChannelMessageResponse, RecheckCodexAvailabilityRequest,
+        RecheckCodexAvailabilityResponse, RetryAgentJobRequest, RetryAgentJobResponse,
     },
     runtime::RuntimeManager,
 };
@@ -76,6 +76,19 @@ pub async fn create_channel(
 ) -> CommandResult<CreateChannelResponse> {
     ChannelService::new(database.inner())
         .create_channel(app_state.inner(), request)
+        .await
+}
+
+/// Creates or reopens the unique direct-message channel for one agent user.
+#[tauri::command]
+pub async fn create_direct_message(
+    request: CreateDirectMessageRequest,
+    app: AppHandle,
+    app_state: State<'_, AppState>,
+    database: State<'_, SqlitePool>,
+) -> CommandResult<CreateDirectMessageResponse> {
+    ChannelService::with_frontend_event_emitter(database.inner(), &app)
+        .create_direct_message(app_state.inner(), request)
         .await
 }
 
@@ -166,10 +179,10 @@ mod tests {
     use serde_json::json;
 
     use crate::domain::{
-        AppError, CreateAgentUserRequest, CreateChannelRequest, GetAgentSessionRequest,
-        GetCodexAvailabilityRequest, InviteAgentToChannelRequest, ListAgentUsersRequest,
-        ListChannelEventsRequest, ListChannelsRequest, PostChannelMessageRequest,
-        RecheckCodexAvailabilityRequest, RetryAgentJobRequest,
+        AppError, CreateAgentUserRequest, CreateChannelRequest, CreateDirectMessageRequest,
+        GetAgentSessionRequest, GetCodexAvailabilityRequest, InviteAgentToChannelRequest,
+        ListAgentUsersRequest, ListChannelEventsRequest, ListChannelsRequest,
+        PostChannelMessageRequest, RecheckCodexAvailabilityRequest, RetryAgentJobRequest,
     };
 
     #[test]
@@ -265,6 +278,18 @@ mod tests {
             "name": "Project alpha",
             "working_directory": "/projects/alpha",
             "id": "00000000-0000-4000-8000-000000000001"
+        }))
+        .is_err());
+
+        assert!(serde_json::from_value::<CreateDirectMessageRequest>(json!({
+            "agent_user_id": "00000000-0000-4000-8000-000000000002",
+            "working_directory": "/projects/alpha"
+        }))
+        .is_ok());
+        assert!(serde_json::from_value::<CreateDirectMessageRequest>(json!({
+            "agent_user_id": "00000000-0000-4000-8000-000000000002",
+            "working_directory": "/projects/alpha",
+            "channel_id": "00000000-0000-4000-8000-000000000001"
         }))
         .is_err());
         assert!(serde_json::from_value::<CreateChannelRequest>(json!({

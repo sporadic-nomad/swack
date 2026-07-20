@@ -5,6 +5,7 @@
   type Props = {
     selectedChannel: ChannelSummary | null;
     activeChannelName: string;
+    isDirectMessage: boolean;
     activeMembers: ChannelMemberSummary[];
     availability: CodexAvailability | null;
     isRechecking: boolean;
@@ -16,6 +17,7 @@
   let {
     selectedChannel,
     activeChannelName,
+    isDirectMessage,
     activeMembers,
     availability,
     isRechecking,
@@ -29,16 +31,18 @@
 </script>
 
 <header class="channel-header">
-  <!-- Selected durable channel identity and working-context hint. -->
+  <!-- Selected durable conversation identity and working-context hint. -->
   <div class="channel-title">
     <div>
-      <h1><span>#</span>{activeChannelName}</h1>
-      <p>{selectedChannel ? `Codex working context: ${selectedChannel.channel.working_directory}` : "Choose a durable channel to read its history."}</p>
+      <h1>{#if selectedChannel}<span>{isDirectMessage ? "@" : "#"}</span>{/if}{activeChannelName}</h1>
+      <p>{selectedChannel ? `Codex working context: ${selectedChannel.channel.working_directory}` : "Choose a channel or direct message to read its history."}</p>
     </div>
   </div>
   <!-- Route-backed setup, availability, and member-panel controls. -->
   <div class="header-actions">
-    <button class="setup-control" onclick={onOpenSetup} aria-haspopup="dialog" aria-controls="workspace-setup">Set up</button>
+    {#if selectedChannel && !isDirectMessage}
+      <button class="setup-control" onclick={onOpenSetup} aria-haspopup="dialog" aria-controls="workspace-setup">Set up</button>
+    {/if}
     {#if availability?.state === "unavailable"}
       <button class="availability-control" onclick={onRecheckAvailability} disabled={isRechecking}>
         {isRechecking ? "Checking…" : "Codex unavailable · Recheck"}

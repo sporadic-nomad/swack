@@ -54,6 +54,7 @@ pub fn run() {
             commands::create_agent_user,
             commands::list_agent_users,
             commands::create_channel,
+            commands::create_direct_message,
             commands::list_channels,
             commands::list_channel_events,
             commands::get_agent_session,

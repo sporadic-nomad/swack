@@ -72,6 +72,12 @@ export type ChannelSummary = {
   members: ChannelMemberSummary[];
 };
 
+/** One agent's private channel-backed conversation. */
+export type DirectMessageSummary = {
+  channel: ChannelSummary;
+  agent_user: AgentUserSummary;
+};
+
 export type SanitizedFailure = {
   code: AgentFailureCode;
   message: string;
@@ -205,8 +211,10 @@ export type ListAgentUsersRequest = Record<string, never>;
 export type ListAgentUsersResponse = { agent_users: AgentUser[] };
 export type CreateChannelRequest = { name: string; working_directory: string };
 export type CreateChannelResponse = { channel: Channel };
+export type CreateDirectMessageRequest = { agent_user_id: Uuid; working_directory: string };
+export type CreateDirectMessageResponse = { direct_message: DirectMessageSummary };
 export type ListChannelsRequest = Record<string, never>;
-export type ListChannelsResponse = { channels: ChannelSummary[] };
+export type ListChannelsResponse = { channels: ChannelSummary[]; direct_messages: DirectMessageSummary[] };
 export type InviteAgentToChannelRequest = { channel_id: Uuid; agent_user_id: Uuid };
 export type InviteAgentToChannelResponse = { member: ChannelMember; session: AgentSession };
 export type ListChannelEventsRequest = { channel_id: Uuid; page: EventPageRequest };
@@ -264,6 +272,7 @@ const safeAppErrorMessages: Record<AppErrorCode, readonly string[]> = {
     "The agent user instructions are invalid.",
     "The channel name is invalid.",
     "The working directory is invalid.",
+    "A direct message must target its agent.",
     "The message text is invalid.",
     "Too many agent targets were requested.",
     "Agent targets must be unique.",
@@ -363,6 +372,7 @@ export const tauriClient = {
   createAgentUser: (request: CreateAgentUserRequest) => invokeCommand<CreateAgentUserRequest, CreateAgentUserResponse>("create_agent_user", request),
   listAgentUsers: () => invokeCommand<ListAgentUsersRequest, ListAgentUsersResponse>("list_agent_users", {}),
   createChannel: (request: CreateChannelRequest) => invokeCommand<CreateChannelRequest, CreateChannelResponse>("create_channel", request),
+  createDirectMessage: (request: CreateDirectMessageRequest) => invokeCommand<CreateDirectMessageRequest, CreateDirectMessageResponse>("create_direct_message", request),
   listChannels: () => invokeCommand<ListChannelsRequest, ListChannelsResponse>("list_channels", {}),
   listChannelEvents: (request: ListChannelEventsRequest) => invokeCommand<ListChannelEventsRequest, ListChannelEventsResponse>("list_channel_events", request),
   getAgentSession: (request: GetAgentSessionRequest) => invokeCommand<GetAgentSessionRequest, GetAgentSessionResponse>("get_agent_session", request),

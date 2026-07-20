@@ -27,14 +27,15 @@ On first mount, browser reconnect, and return to a visible window, the page
 loads all of the following independently of Codex availability:
 
 - the launch-scoped availability snapshot;
-- the durable channel list and the global agent-user list;
+- the durable channel list, direct-message summaries, and global agent-user
+  list;
 - the locally remembered selected durable channel, if it still exists;
 - its newest transcript page, an older-page keyset cursor, invited-agent
   summaries, and each channel member's explicit durable session.
 
-The selected-channel preference only identifies which already-durable channel
-to reopen. SQLite command responses remain the source of truth for the sidebar,
-members, sessions, and transcript. The page sorts the keyset transcript by its
+The selected-channel preference identifies the backing channel of either a
+workspace channel or already-durable direct message. SQLite command responses
+remain the source of truth for the sidebar, members, sessions, and transcript. The page sorts the keyset transcript by its
 canonical `seq` before rendering it. Its accessible “Load earlier messages”
 control requests the next `before` page using the oldest received sequence,
 then de-duplicates and merges it by durable event ID before display.
@@ -101,18 +102,27 @@ sidebar entry while the successor read remains responsible for clearing the
 loading state. The dialog resets and closes after that successful result; a
 safe failure instead leaves it open with its entered values for correction.
 
-The separate workspace-setup dialog retains two availability-gated forms:
+The sidebar's accessible **Create channel** control sits beside the **Channels**
+heading and opens a focused `CreateChannelDialog`. Its availability-gated form
+collects a channel name and existing absolute working-directory path; the UI
+explicitly calls that directory Codex's **working context**, not a sandbox or
+security boundary. It shows safe route-owned validation errors, resets when
+reopened, and blocks close, Escape dismissal, and duplicate submission while a
+creation request is in flight.
 
-- a channel form for a name and an existing absolute working-directory path;
-  the UI explicitly calls that directory Codex's **working context**, not a
-  sandbox or security boundary; and
-- an invitation form that selects an existing, not-yet-invited agent for the
-  currently selected channel.
+The separate workspace-setup dialog retains the availability-gated invitation
+form, which selects an existing, not-yet-invited agent for the currently
+selected channel. It renders the backend's safe validation error beside the
+control that caused it and stays closed until the user selects **Set up** from
+a workspace-channel header.
 
-Each form renders the backend's safe validation error beside the control that
-caused it. The workspace-setup dialog stays closed until the user selects
-**Set up** from the channel header. The UI does not provide V1 actions for
-direct messages, calls, attachments, editing, or deletion.
+Selecting an agent in the **Direct messages** sidebar either opens its existing
+private conversation or opens a focused setup dialog. The initial setup
+collects an existing absolute directory for Codex's working context; it never
+implicitly reuses another conversation's directory. A direct-message composer
+does not offer mentions and sends the mapped agent's one explicit target ID on
+every post. The backend validates that target again. The UI does not provide
+V1 actions for calls, attachments, editing, or deletion.
 
 The composer has no separate target picker. Typing `@` opens an invited-agent
 suggestion menu, and choosing a suggestion inserts that agent's display-name

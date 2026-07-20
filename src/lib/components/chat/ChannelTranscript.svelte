@@ -8,6 +8,7 @@
     isRechecking: boolean;
     selectedChannel: ChannelSummary | null;
     activeChannelName: string;
+    isDirectMessage: boolean;
     activeMembers: ChannelMemberSummary[];
     transcript: ChannelEvent[];
     visibleAgentOutput: [string, string][];
@@ -24,6 +25,7 @@
     isRechecking,
     selectedChannel,
     activeChannelName,
+    isDirectMessage,
     activeMembers,
     transcript,
     visibleAgentOutput,
@@ -77,9 +79,9 @@
       <button onclick={onRecheckAvailability} disabled={isRechecking}>{isRechecking ? "Checking…" : "Recheck Codex"}</button>
     </div>
   {/if}
-  <!-- Channel introduction remains visible before or after transcript data loads. -->
+  <!-- Conversation introduction remains visible before or after transcript data loads. -->
   <div class="welcome-block">
-    <h2>{selectedChannel ? `Welcome to #${activeChannelName}` : "Welcome to Swack"}</h2>
+    <h2>{selectedChannel ? isDirectMessage ? `Direct message with ${activeChannelName}` : `Welcome to #${activeChannelName}` : "Welcome to Swack"}</h2>
   </div>
   <div class="day-divider"><span>DURABLE TRANSCRIPT</span></div>
 
@@ -88,9 +90,9 @@
     {#if isLoadingTranscript}
       <p class="empty-transcript">Loading saved history…</p>
     {:else if selectedChannel && transcript.length === 0}
-      <p class="empty-transcript">No saved events in this channel yet.</p>
+      <p class="empty-transcript">No saved events in this conversation yet.</p>
     {:else if !selectedChannel}
-      <p class="empty-transcript">Select a channel from the sidebar to browse its saved history.</p>
+      <p class="empty-transcript">Select a channel or direct message from the sidebar to browse its saved history.</p>
     {:else}
       {#if hasOlderTranscriptEvents}
         <button

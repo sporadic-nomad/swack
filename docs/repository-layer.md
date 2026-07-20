@@ -17,14 +17,22 @@ database queries.
 
 The repository can insert and list immutable global agent users, create and
 list channels with complete invited-agent summaries, and invite an existing
-agent user to an existing channel. Channel and member lists use stable creation
-or invitation time order with UUID tie-breakers.
+agent user to an existing channel. It also atomically creates or reopens one
+private channel-backed direct message per agent. Channel, direct-message, and
+member lists use stable creation or invitation time order with UUID tie-breakers.
 
 An invitation is one transaction: it verifies the agent user and channel,
 inserts the immutable membership, and creates the matching idle agent session
 with a delivery cursor of zero. It has no runtime or Codex-process side effect.
 If session creation fails, the membership is rolled back. Duplicate invitations
 return the stable conflict application error.
+
+A direct-message transaction serializes by agent user with `BEGIN IMMEDIATE`.
+It returns an existing mapping unchanged or creates a channel named from the
+immutable agent display name, its sole membership and idle session, and the
+mapping together. Normal channel listing excludes mapped direct-message
+channels, while the direct-message query returns the same trusted member and
+session summary. A mapped channel rejects further invitations.
 
 Channel insertion takes a `CanonicalWorkingDirectory` value rather than a raw
 frontend request string. The future channel service owns filesystem existence,
@@ -78,6 +86,11 @@ the typed `message` payload and insert one `queued` job for each resolved
 session. The resolved session IDs retain the request's target order; an empty
 target list still validates the channel and writes an ordinary human-only
 message.
+
+Before target-session lookup, direct-message posts require the exact one-item
+target list for the mapped agent. This keeps a direct conversation from
+accepting a human-only message or dispatching to another agent even when a
+frontend client is malformed.
 
 Lifecycle updates are explicit guarded operations. A job or session transition
 sets the complete requested durable state only when its expected prior status

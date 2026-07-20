@@ -12,12 +12,22 @@
   type Props = {
     activeChannelName: string;
     activeMembers: ChannelMemberSummary[];
+    isDirectMessage: boolean;
+    directMessageAgentUserId: string | null;
     canDispatch: boolean;
     codexAvailable: boolean;
     onSend: (text: string, targetAgentUserIds: string[]) => Promise<boolean>;
   };
 
-  let { activeChannelName, activeMembers, canDispatch, codexAvailable, onSend }: Props = $props();
+  let {
+    activeChannelName,
+    activeMembers,
+    isDirectMessage,
+    directMessageAgentUserId,
+    canDispatch,
+    codexAvailable,
+    onSend
+  }: Props = $props();
 
   // Draft and keyboard-navigation state belong here because they are purely
   // local UI concerns. The route receives only a submitted, resolved request.
@@ -26,7 +36,8 @@
   let mentionSelectionIndex = $state(0);
   let composerTextarea = $state<HTMLTextAreaElement | undefined>(undefined);
 
-  let activeMention = $derived(findMentionTrigger(draft, draftCursor));
+  let canSend = $derived(canDispatch && (!isDirectMessage || Boolean(directMessageAgentUserId)));
+  let activeMention = $derived(isDirectMessage ? null : findMentionTrigger(draft, draftCursor));
   let mentionSuggestions = $derived(
     activeMention
       ? activeMembers
@@ -103,9 +114,12 @@
     // submission (or a draft that now belongs to a different selected channel).
     const submittedDraft = draft;
     const text = submittedDraft.trim();
-    if (!text || !canDispatch) return;
+    if (!text || !canSend) return;
 
-    const shouldClearDraft = await onSend(text, targetAgentUserIdsForMessage(text));
+    const targetAgentUserIds = isDirectMessage && directMessageAgentUserId
+      ? [directMessageAgentUserId]
+      : targetAgentUserIdsForMessage(text);
+    const shouldClearDraft = await onSend(text, targetAgentUserIds);
     if (shouldClearDraft && draft === submittedDraft) draft = "";
   }
 
@@ -139,16 +153,20 @@
 <div class="composer-wrap">
   <!-- Editable draft and V1-limited formatting/send controls. -->
   <div class="composer-container">
-    <div class="composer" class:disabled={!canDispatch}>
+    <div class="composer" class:disabled={!canSend}>
       <textarea
         bind:this={composerTextarea}
         bind:value={draft}
         onkeydown={handleKeydown}
         oninput={(event) => updateDraftCursor(event.currentTarget)}
         onselect={(event) => updateDraftCursor(event.currentTarget)}
-        disabled={!canDispatch}
-        placeholder={codexAvailable ? `Message #${activeChannelName} · use @ to mention an agent` : "Codex is unavailable — history remains readable"}
-        aria-label={`Message ${activeChannelName}`}
+        disabled={!canSend}
+        placeholder={codexAvailable
+          ? isDirectMessage
+            ? `Message ${activeChannelName}`
+            : `Message #${activeChannelName} · use @ to mention an agent`
+          : "Codex is unavailable — history remains readable"}
+        aria-label={`Message ${isDirectMessage ? "directly to " : ""}${activeChannelName}`}
       ></textarea>
       <div class="composer-toolbar">
         <div class="format-tools">
@@ -159,13 +177,13 @@
         </div>
         <div class="send-tools">
           <button aria-label="Emoji" disabled>☺</button>
-          <button class="send-button" class:ready={draft.trim().length > 0 && canDispatch} onclick={() => void sendMessage()} disabled={!canDispatch || draft.trim().length === 0} aria-label="Send message">
+          <button class="send-button" class:ready={draft.trim().length > 0 && canSend} onclick={() => void sendMessage()} disabled={!canSend || draft.trim().length === 0} aria-label="Send message">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
           </button>
         </div>
       </div>
     </div>
-    {#if canDispatch && activeMention}
+    {#if canSend && activeMention}
       <!-- Keyboard- and pointer-selectable invited-agent mention suggestions. -->
       <div class="mention-menu" id="agent-mention-menu" role="listbox" aria-label="Mention an invited agent">
         {#each mentionSuggestions as member, index (member.agent_user.id)}
@@ -187,7 +205,9 @@
   </div>
   <!-- Dispatch shortcut guidance changes with Codex availability. -->
   <p class="compose-hint">
-    {#if codexAvailable}
+    {#if codexAvailable && isDirectMessage}
+      Messages in this direct conversation are sent to {activeChannelName} · <kbd>Enter</kbd> sends · <kbd>Shift + Enter</kbd> adds a new line
+    {:else if codexAvailable}
       Type <kbd>@</kbd> to choose an invited agent · <kbd>Enter</kbd> sends · <kbd>Shift + Enter</kbd> adds a new line
     {:else}
       Read-only while Codex is unavailable. Recheck Codex to enable dispatch.

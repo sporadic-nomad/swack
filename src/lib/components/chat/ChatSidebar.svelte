@@ -1,29 +1,33 @@
 <script lang="ts">
-  import type { AgentUser, ChannelMemberSummary, ChannelSummary } from "$lib/tauri-client";
+  import type { AgentUser, ChannelSummary, DirectMessageSummary } from "$lib/tauri-client";
   import { colorFor, initials } from "./chat-ui";
 
   type Props = {
     channels: ChannelSummary[];
+    directMessages: DirectMessageSummary[];
     agentUsers: AgentUser[];
-    activeMembers: ChannelMemberSummary[];
     selectedChannelId: string | null;
     isLoadingWorkspace: boolean;
     codexAvailable: boolean;
     onSelectChannel: (channelId: string) => void;
     onReloadWorkspace: () => void;
+    onOpenCreateChannel: () => void;
     onOpenCreateAgent: () => void;
+    onOpenDirectMessage: (agentUserId: string) => void;
   };
 
   let {
     channels,
+    directMessages,
     agentUsers,
-    activeMembers,
     selectedChannelId,
     isLoadingWorkspace,
     codexAvailable,
     onSelectChannel,
     onReloadWorkspace,
-    onOpenCreateAgent
+    onOpenCreateChannel,
+    onOpenCreateAgent,
+    onOpenDirectMessage
   }: Props = $props();
 
   // Navigation only: durable selection and reload behavior stay in the route.
@@ -60,6 +64,16 @@
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
           Channels
         </button>
+        <button
+          class="add-channel-control"
+          type="button"
+          aria-label="Create channel"
+          aria-haspopup="dialog"
+          aria-controls="create-channel"
+          onclick={onOpenCreateChannel}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14" /><path d="M5 12h14" /></svg>
+        </button>
       </div>
       <div class="channel-list">
         {#if isLoadingWorkspace}
@@ -81,12 +95,13 @@
       </div>
     </section>
 
-    <!-- Agent users are visible here; direct messages are intentionally V1-disabled. -->
+    <!-- Every agent has at most one durable direct message; selecting an agent
+      reopens it or asks for its initial Codex working context. -->
     <section class="direct-section">
       <div class="section-heading">
         <button class="section-title" aria-expanded="true">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
-          Agent users
+          Direct messages
         </button>
         <button
           class="add-agent-control"
@@ -103,12 +118,20 @@
         <span class="avatar tiny" style="--avatar: #3d76ef">YO</span>You <span class="presence online"></span>
       </div>
       {#each agentUsers as agentUser (agentUser.id)}
-        <div class="dm">
+        {@const directMessage = directMessages.find(({ agent_user }) => agent_user.id === agentUser.id)}
+        <button
+          class:active={selectedChannelId === directMessage?.channel.channel.id}
+          class="dm"
+          type="button"
+          onclick={() => onOpenDirectMessage(agentUser.id)}
+          aria-label={`Message ${agentUser.display_name}`}
+        >
           <span class="avatar tiny" style={`--avatar: ${colorFor(agentUser.id)}`}>{initials(agentUser.display_name)}</span>{agentUser.display_name}
-          <span class:online={activeMembers.some(({ agent_user }) => agent_user.id === agentUser.id)} class="presence"></span>
-        </div>
+          <span class:online={Boolean(directMessage)} class="presence"></span>
+        </button>
+      {:else}
+        <p class="sidebar-empty">Create an agent to start a direct message.</p>
       {/each}
-      <p class="prototype-note">Direct messages and calls are not available in this V1 prototype.</p>
     </section>
   </div>
 

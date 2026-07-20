@@ -14,6 +14,7 @@
     type ChannelEvent,
     type ChannelMemberSummary,
     type ChannelSummary,
+    type DirectMessageSummary,
     type CodexAvailability,
     type FrontendEvent,
     type AppError
@@ -22,6 +23,8 @@
   import ChannelTranscript from "$lib/components/chat/ChannelTranscript.svelte";
   import ChatSidebar from "$lib/components/chat/ChatSidebar.svelte";
   import CreateAgentDialog from "$lib/components/chat/CreateAgentDialog.svelte";
+  import CreateChannelDialog from "$lib/components/chat/CreateChannelDialog.svelte";
+  import DirectMessageDialog from "$lib/components/chat/DirectMessageDialog.svelte";
   import MembersPanel from "$lib/components/chat/MembersPanel.svelte";
   import MessageComposer from "$lib/components/chat/MessageComposer.svelte";
   import WorkspaceSetupDialog from "$lib/components/chat/WorkspaceSetupDialog.svelte";
@@ -36,6 +39,7 @@
   // Canonical data returned by Tauri commands. `transcriptMembers` and
   // `sessions` are valid only after the selected channel has loaded.
   let channels = $state<ChannelSummary[]>([]);
+  let directMessages = $state<DirectMessageSummary[]>([]);
   let agentUsers = $state<AgentUser[]>([]);
   let selectedChannelId = $state<string | null>(null);
   let transcript = $state<ChannelEvent[]>([]);
@@ -45,6 +49,7 @@
   let availability = $state<CodexAvailability | null>(null);
   let appError = $state<AppError | null>(null);
   let createAgentError = $state<AppError | null>(null);
+  let createDirectMessageError = $state<AppError | null>(null);
   let createChannelError = $state<AppError | null>(null);
   let inviteError = $state<AppError | null>(null);
   let retryErrors = $state<Record<string, AppError>>({});
@@ -54,6 +59,9 @@
   // Route-local presentation and request state. None of this is durable.
   let showMembers = $state(true);
   let showCreateAgentDialog = $state(false);
+  let showCreateChannelDialog = $state(false);
+  let showDirectMessageDialog = $state(false);
+  let pendingDirectMessageAgentUserId = $state<string | null>(null);
   let showWorkspaceSetup = $state(false);
   let isLoadingWorkspace = $state(true);
   let isLoadingTranscript = $state(false);
@@ -61,6 +69,7 @@
   let postingChannelIds = $state<string[]>([]);
   let isRechecking = $state(false);
   let isCreatingAgent = $state(false);
+  let isCreatingDirectMessage = $state(false);
   let isCreatingChannel = $state(false);
   let isInvitingAgent = $state(false);
   let hasLoadedChannelDetails = $state(false);
@@ -72,9 +81,19 @@
   let transcriptLoadGeneration = 0;
   let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
 
-  let selectedChannel = $derived(channels.find(({ channel }) => channel.id === selectedChannelId) ?? null);
+  let selectedDirectMessage = $derived(directMessages.find(
+    ({ channel }) => channel.channel.id === selectedChannelId
+  ) ?? null);
+  let conversations = $derived([...channels, ...directMessages.map(({ channel }) => channel)]);
+  let selectedChannel = $derived(conversations.find(({ channel }) => channel.id === selectedChannelId) ?? null);
   let activeMembers = $derived(hasLoadedChannelDetails ? transcriptMembers : selectedChannel?.members ?? []);
-  let activeChannelName = $derived(selectedChannel?.channel.name ?? "channel");
+  let isDirectMessage = $derived(selectedDirectMessage !== null);
+  let activeChannelName = $derived(selectedDirectMessage?.agent_user.display_name ?? selectedChannel?.channel.name ?? "conversation");
+  let pendingDirectMessageAgent = $derived(
+    showDirectMessageDialog
+      ? agentUsers.find(({ id }) => id === pendingDirectMessageAgentUserId) ?? null
+      : null
+  );
   let codexAvailable = $derived(availability?.state === "available");
   let isPosting = $derived(Boolean(selectedChannelId && postingChannelIds.includes(selectedChannelId)));
   let canDispatch = $derived(Boolean(selectedChannel && codexAvailable && !isPosting));
@@ -226,7 +245,7 @@
   }
 
   async function selectChannel(channelId: string) {
-    const channel = channels.find(({ channel: candidate }) => candidate.id === channelId);
+    const channel = conversations.find(({ channel: candidate }) => candidate.id === channelId);
     if (!channel) return;
     if (channelId === selectedChannelId) {
       await loadActiveChannel(channelId);
@@ -267,11 +286,16 @@
 
       availability = availabilityResponse.availability;
       channels = channelResponse.channels;
+      directMessages = channelResponse.direct_messages ?? [];
       agentUsers = agentUserResponse.agent_users;
       appError = null;
+      const workspaceConversations = [
+        ...channelResponse.channels,
+        ...(channelResponse.direct_messages ?? []).map(({ channel }) => channel)
+      ];
       const rememberedChannelId = window.localStorage.getItem(selectedChannelStorageKey);
-      const usableChannelId = [selectedChannelId, rememberedChannelId, channels[0]?.channel.id]
-        .find((channelId): channelId is string => Boolean(channelId && channels.some(({ channel }) => channel.id === channelId)));
+      const usableChannelId = [selectedChannelId, rememberedChannelId, workspaceConversations[0]?.channel.id]
+        .find((channelId): channelId is string => Boolean(channelId && workspaceConversations.some(({ channel }) => channel.id === channelId)));
 
       if (usableChannelId) {
         if (usableChannelId !== selectedChannelId) await selectChannel(usableChannelId);
@@ -335,6 +359,54 @@
       return false;
     } finally {
       isCreatingAgent = false;
+    }
+  }
+
+  function openDirectMessage(agentUserId: string) {
+    const existingDirectMessage = directMessages.find(
+      ({ agent_user }) => agent_user.id === agentUserId
+    );
+    if (existingDirectMessage) {
+      void selectChannel(existingDirectMessage.channel.channel.id);
+      return;
+    }
+
+    pendingDirectMessageAgentUserId = agentUserId;
+    createDirectMessageError = null;
+    showDirectMessageDialog = true;
+  }
+
+  function closeDirectMessageDialog() {
+    showDirectMessageDialog = false;
+    pendingDirectMessageAgentUserId = null;
+    createDirectMessageError = null;
+  }
+
+  async function createDirectMessage(details: { agentUserId: string; workingDirectory: string }): Promise<boolean> {
+    if (!codexAvailable || isCreatingDirectMessage) return false;
+
+    isCreatingDirectMessage = true;
+    createDirectMessageError = null;
+    try {
+      const response = await tauriClient.createDirectMessage({
+        agent_user_id: details.agentUserId,
+        working_directory: details.workingDirectory
+      });
+      // Invalidate any workspace read that began before the direct-message
+      // write so it cannot erase the returned durable conversation.
+      workspaceLoadGeneration += 1;
+      directMessages = [
+        ...directMessages.filter(({ agent_user }) => agent_user.id !== response.direct_message.agent_user.id),
+        response.direct_message
+      ];
+      await loadWorkspace({ resetAgentOutput: false });
+      await selectChannel(response.direct_message.channel.channel.id);
+      return true;
+    } catch (error) {
+      createDirectMessageError = toSafeAppError(error);
+      return false;
+    } finally {
+      isCreatingDirectMessage = false;
     }
   }
 
@@ -432,9 +504,23 @@
     createAgentError = null;
   }
 
+  function clearCreateDirectMessageError() {
+    createDirectMessageError = null;
+  }
+
   function closeCreateAgentDialog() {
     showCreateAgentDialog = false;
     clearCreateAgentError();
+  }
+
+  function openCreateChannelDialog() {
+    clearCreateChannelError();
+    showCreateChannelDialog = true;
+  }
+
+  function closeCreateChannelDialog() {
+    showCreateChannelDialog = false;
+    clearCreateChannelError();
   }
 
   function clearCreateChannelError() {
@@ -534,22 +620,25 @@
   <!-- Workspace navigation: channel selection and agent-user overview. -->
   <ChatSidebar
     {channels}
+    {directMessages}
     {agentUsers}
-    {activeMembers}
     {selectedChannelId}
     {isLoadingWorkspace}
     {codexAvailable}
     onSelectChannel={(channelId) => void selectChannel(channelId)}
     onReloadWorkspace={() => void loadWorkspace()}
+    onOpenCreateChannel={openCreateChannelDialog}
     onOpenCreateAgent={() => showCreateAgentDialog = true}
+    onOpenDirectMessage={openDirectMessage}
   />
 
   <!-- Main channel surface: header, durable transcript, and local composer. -->
-  <section class="conversation" aria-label={"Channel " + activeChannelName}>
+  <section class="conversation" aria-label={"Conversation " + activeChannelName}>
     <!-- Channel identity, availability, setup, and member-panel controls. -->
     <ChannelHeader
       {selectedChannel}
       {activeChannelName}
+      {isDirectMessage}
       {activeMembers}
       {availability}
       {isRechecking}
@@ -564,6 +653,7 @@
       {isRechecking}
       {selectedChannel}
       {activeChannelName}
+      {isDirectMessage}
       {activeMembers}
       {transcript}
       {visibleAgentOutput}
@@ -577,6 +667,8 @@
     <MessageComposer
       {activeChannelName}
       {activeMembers}
+      {isDirectMessage}
+      directMessageAgentUserId={selectedDirectMessage?.agent_user.id ?? null}
       {canDispatch}
       {codexAvailable}
       onSend={sendMessage}
@@ -609,19 +701,38 @@
   onClearCreateAgentError={clearCreateAgentError}
 />
 
-<!-- Route-controlled native dialog for agent, channel, and invitation setup. -->
+<!-- A durable channel gets its own focused working-context form. -->
+<CreateChannelDialog
+  open={showCreateChannelDialog}
+  {codexAvailable}
+  {createChannelError}
+  {isCreatingChannel}
+  onClose={closeCreateChannelDialog}
+  onCreateChannel={createChannel}
+  onClearCreateChannelError={clearCreateChannelError}
+/>
+
+<!-- A first direct message needs an explicit durable Codex working context. -->
+<DirectMessageDialog
+  open={showDirectMessageDialog}
+  agentUser={pendingDirectMessageAgent}
+  {codexAvailable}
+  error={createDirectMessageError}
+  isCreating={isCreatingDirectMessage}
+  onClose={closeDirectMessageDialog}
+  onCreateDirectMessage={createDirectMessage}
+  onClearError={clearCreateDirectMessageError}
+/>
+
+<!-- Route-controlled native dialog for invitations to the selected channel. -->
 <WorkspaceSetupDialog
   open={showWorkspaceSetup}
   {codexAvailable}
   {selectedChannel}
   {availableInvitees}
-  {createChannelError}
   {inviteError}
-  {isCreatingChannel}
   {isInvitingAgent}
   onClose={() => showWorkspaceSetup = false}
-  onCreateChannel={createChannel}
   onInviteAgent={inviteAgentToSelectedChannel}
-  onClearCreateChannelError={clearCreateChannelError}
   onClearInviteError={clearInviteError}
 />
