@@ -18,7 +18,7 @@ use tokio::{sync::Notify, task::JoinHandle};
 use crate::{
     codex_adapter::{
         validate_agent_event, ActiveAgentProcess, ActiveProcessRegistration, AgentError,
-        AgentEvent, AgentEventSink, CodingAgentAdapter, TurnProcessSupervisor,
+        AgentEvent, AgentEventSink, CodingAgentAdapter, TurnOutcome, TurnProcessSupervisor,
     },
     domain::{
         AgentFailureCode, AgentSessionId, AppError, AppResult, ChannelId, SanitizedFailure,
@@ -888,12 +888,6 @@ async fn invoke_adapter_attempt(
         }
     };
 
-    if turn_result.final_text.trim().is_empty() {
-        terminate_active_worker_process(inner, worker).await;
-        return Ok(AdapterAttemptDisposition::Failed(
-            AgentFailureCode::OutputInvalid,
-        ));
-    }
     // A provider session ID becomes durable only when two independent
     // adapter outputs corroborate it exactly. This rejects an ID appearing in
     // only the event stream, only the result, or with a different value.
@@ -903,7 +897,7 @@ async fn invoke_adapter_attempt(
             AgentFailureCode::OutputInvalid,
         ));
     }
-    if turn_result.final_text == turn_context::NO_REPLY_MARKER {
+    if matches!(&turn_result.outcome, TurnOutcome::NoReply) {
         if requires_visible_reply {
             return Ok(AdapterAttemptDisposition::Failed(
                 AgentFailureCode::OutputInvalid,
@@ -926,7 +920,16 @@ async fn invoke_adapter_attempt(
             )),
         };
     }
-    let final_text = turn_result.final_text;
+    let final_text = match turn_result.outcome {
+        TurnOutcome::VisibleText(text) => text,
+        TurnOutcome::NoReply => unreachable!("the no-reply outcome already returned"),
+    };
+    if final_text.trim().is_empty() {
+        terminate_active_worker_process(inner, worker).await;
+        return Ok(AdapterAttemptDisposition::Failed(
+            AgentFailureCode::OutputInvalid,
+        ));
+    }
     let provider_session_id = turn_result.provider_session_id;
     match repositories::complete_running_agent_turn(
         &dependencies.pool,
@@ -1409,7 +1412,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        codex_adapter::{AgentError, TurnResult},
+        codex_adapter::{AgentError, TurnOutcome, TurnResult},
         domain::{
             AgentFailureCode, AgentJobId, AgentJobStatus, AgentSession, AgentSessionId,
             AgentSessionStatus, AgentUser, AgentUserId, Channel, ChannelEventId,
@@ -2138,7 +2141,7 @@ mod tests {
                 ],
                 result: Ok(TurnResult {
                     provider_session_id: Some("safe-provider-session".to_owned()),
-                    final_text: "Final answer".to_owned(),
+                    outcome: TurnOutcome::VisibleText("Final answer".to_owned()),
                 }),
                 finish_receiver: Some(finish_receiver),
             }]),
@@ -2301,7 +2304,7 @@ mod tests {
                 events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: turn_context::NO_REPLY_MARKER.to_owned(),
+                    outcome: TurnOutcome::NoReply,
                 }),
                 finish_receiver: None,
             }]),
@@ -2423,7 +2426,7 @@ mod tests {
                 events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: turn_context::NO_REPLY_MARKER.to_owned(),
+                    outcome: TurnOutcome::NoReply,
                 }),
                 finish_receiver: None,
             }]),
@@ -2473,7 +2476,7 @@ mod tests {
                 events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: turn_context::NO_REPLY_MARKER.to_owned(),
+                    outcome: TurnOutcome::NoReply,
                 }),
                 finish_receiver: None,
             }]),
@@ -2551,7 +2554,7 @@ mod tests {
                 events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "This reply exceeds the ceiling.".to_owned(),
+                    outcome: TurnOutcome::VisibleText("This reply exceeds the ceiling.".to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -2712,7 +2715,7 @@ mod tests {
                 ],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "Safe final answer.".to_owned(),
+                    outcome: TurnOutcome::VisibleText("Safe final answer.".to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -2739,7 +2742,7 @@ mod tests {
                 }],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "must not complete".to_owned(),
+                    outcome: TurnOutcome::VisibleText("must not complete".to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -2795,7 +2798,7 @@ mod tests {
                 }],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "must not complete".to_owned(),
+                    outcome: TurnOutcome::VisibleText("must not complete".to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -2873,7 +2876,7 @@ mod tests {
                 ],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "final answer".to_owned(),
+                    outcome: TurnOutcome::VisibleText("final answer".to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -2933,7 +2936,7 @@ mod tests {
                 events: vec![AgentEvent::PromptAccepted],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: final_text.to_owned(),
+                    outcome: TurnOutcome::VisibleText(final_text.to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -3084,7 +3087,9 @@ mod tests {
                 events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "a deliberately delayed valid result".to_owned(),
+                    outcome: TurnOutcome::VisibleText(
+                        "a deliberately delayed valid result".to_owned(),
+                    ),
                 }),
                 finish_receiver: Some(release_receiver),
             }]),
@@ -3116,7 +3121,7 @@ mod tests {
                 events: vec![AgentEvent::TurnCompleted, AgentEvent::PromptAccepted],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "must not complete".to_owned(),
+                    outcome: TurnOutcome::VisibleText("must not complete".to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -3258,7 +3263,7 @@ mod tests {
                 events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "valid final answer".to_owned(),
+                    outcome: TurnOutcome::VisibleText("valid final answer".to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -3332,7 +3337,7 @@ mod tests {
                     events,
                     result: Ok(TurnResult {
                         provider_session_id: result_provider_session_id.map(str::to_owned),
-                        final_text: final_text.to_owned(),
+                        outcome: TurnOutcome::VisibleText(final_text.to_owned()),
                     }),
                     finish_receiver: None,
                 }]),
@@ -3509,7 +3514,7 @@ mod tests {
                     ],
                     result: Ok(TurnResult {
                         provider_session_id: Some(replacement_provider_session_id.to_owned()),
-                        final_text: "fresh final response".to_owned(),
+                        outcome: TurnOutcome::VisibleText("fresh final response".to_owned()),
                     }),
                     finish_receiver: None,
                 },

@@ -1,6 +1,6 @@
 # T29 — Recognize the private no-reply marker
 
-**Status:** not started  
+**Status:** complete
 **Depends on:** T27
 
 ## Goal
@@ -21,3 +21,12 @@ Turn one exact private provider output into a typed optional-silence result.
 
 - The marker cannot leak into the channel transcript or command arguments.
 - Marker recognition is exact, not trim- or substring-based.
+
+## Completion note
+
+2026-07-21 — The adapter and bootstrap renderer share one exact marker. The
+adapter returns `TurnOutcome::NoReply` only for that standalone final message;
+blank or marker-bearing visible text becomes `output_invalid` before any text
+delta is emitted. The runtime consumes the typed outcome, retaining its
+required-reply rejection and silent terminal transaction. Focused adapter and
+runtime tests pass.
