@@ -44,6 +44,11 @@ noise to the conversation. Its accessible “Load earlier messages” control
 requests the next `before` page using the oldest received sequence, then
 de-duplicates and merges it by durable event ID before display.
 
+While a selected channel's existing transcript is reconciled, the UI keeps its
+keyed message nodes mounted rather than replacing them with loading copy. The
+loading state is shown only for an initial empty read. This prevents ordinary
+durable updates from flashing the main pane or resetting its scroll position.
+
 # Event reconciliation
 
 The page listens for the four event names in

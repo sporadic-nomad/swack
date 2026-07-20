@@ -1,7 +1,7 @@
-import { render, screen } from "@testing-library/svelte";
-import { describe, expect, it, vi } from "vitest";
-import ChannelTranscript from "./ChannelTranscript.svelte";
+import { cleanup, render, screen } from "@testing-library/svelte";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChannelEvent } from "$lib/tauri-client";
+import ChannelTranscript from "./ChannelTranscript.svelte";
 
 const channel = {
   id: "channel-1",
@@ -11,18 +11,22 @@ const channel = {
   updated_at: "2026-07-20T00:00:00Z"
 };
 
+const selectedChannel = { channel, members: [] };
+
+const messageEvent: ChannelEvent = {
+  id: "event-1",
+  channel_id: channel.id,
+  seq: 1,
+  author_type: "local_user",
+  author_agent_user_id: null,
+  created_at: "2026-07-20T12:00:00Z",
+  type: "message",
+  text: "Keep this message mounted.",
+  target_agent_user_ids: ["agent-1"]
+};
+
 const transcript: ChannelEvent[] = [
-  {
-    id: "event-1",
-    channel_id: channel.id,
-    seq: 1,
-    author_type: "local_user",
-    author_agent_user_id: null,
-    created_at: "2026-07-20T12:00:00Z",
-    type: "message",
-    text: "Hello",
-    target_agent_user_ids: ["agent-1"]
-  },
+  messageEvent,
   {
     id: "event-2",
     channel_id: channel.id,
@@ -61,35 +65,68 @@ const transcript: ChannelEvent[] = [
   }
 ];
 
+function props(overrides = {}) {
+  return {
+    appError: null,
+    availability: { state: "available" as const, version: "1.0.0" },
+    isRechecking: false,
+    selectedChannel,
+    activeChannelName: "general",
+    isDirectMessage: false,
+    activeMembers: [],
+    transcript: [messageEvent],
+    visibleAgentOutput: [],
+    isLoadingTranscript: false,
+    hasOlderTranscriptEvents: false,
+    isLoadingEarlierTranscript: false,
+    onRecheckAvailability: vi.fn(),
+    onLoadEarlierTranscript: vi.fn(),
+    ...overrides
+  };
+}
+
 describe("ChannelTranscript", () => {
+  afterEach(cleanup);
+
   it("renders chat messages without runtime lifecycle noise", () => {
     render(ChannelTranscript, {
-      props: {
-        appError: null,
-        availability: null,
-        isRechecking: false,
-        selectedChannel: { channel, members: [] },
-        activeChannelName: "general",
-        isDirectMessage: false,
+      props: props({
+        transcript,
         activeMembers: [{
           member: { channel_id: channel.id, agent_user_id: "agent-1", joined_at: "2026-07-20T00:00:00Z" },
           agent_user: { id: "agent-1", display_name: "Atlas", provider: "codex", model: "gpt-5.6-terra" },
           agent_session_id: "session-1",
           session_status: "idle"
-        }],
-        transcript,
-        visibleAgentOutput: [],
-        isLoadingTranscript: false,
-        hasOlderTranscriptEvents: false,
-        isLoadingEarlierTranscript: false,
-        onRecheckAvailability: vi.fn(),
-        onLoadEarlierTranscript: vi.fn()
-      }
+        }]
+      })
     });
 
-    expect(screen.getByText("Hello")).toBeTruthy();
+    expect(screen.getByText(messageEvent.text)).toBeTruthy();
     expect(screen.getByText("Ready to help.")).toBeTruthy();
     expect(screen.queryByText("Agent turn completed")).toBeNull();
     expect(screen.queryByText("Read file started")).toBeNull();
+  });
+
+  it("keeps saved messages mounted during a reconciliation refresh", async () => {
+    const initialProps = props();
+    const { rerender } = render(ChannelTranscript, { props: initialProps });
+    const messageList = document.querySelector<HTMLElement>(".message-list");
+    const message = screen.getByText(messageEvent.text).closest("article");
+
+    expect(messageList).not.toBeNull();
+    expect(message).not.toBeNull();
+    messageList!.scrollTop = 128;
+
+    await rerender(props({ isLoadingTranscript: true }));
+
+    expect(screen.queryByText("Loading saved history…")).toBeNull();
+    expect(screen.getByText(messageEvent.text).closest("article")).toBe(message);
+    expect(messageList!.scrollTop).toBe(128);
+  });
+
+  it("shows loading copy for an initial empty transcript read", () => {
+    render(ChannelTranscript, { props: props({ transcript: [], isLoadingTranscript: true }) });
+
+    expect(screen.getByText("Loading saved history…")).toBeTruthy();
   });
 });
