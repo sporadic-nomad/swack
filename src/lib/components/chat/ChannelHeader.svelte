@@ -9,7 +9,7 @@
     activeMembers: ChannelMemberSummary[];
     availability: CodexAvailability | null;
     isRechecking: boolean;
-    onOpenSetup: () => void;
+    onOpenInvite: () => void;
     onRecheckAvailability: () => void;
     onToggleMembers: () => void;
   };
@@ -21,7 +21,7 @@
     activeMembers,
     availability,
     isRechecking,
-    onOpenSetup,
+    onOpenInvite,
     onRecheckAvailability,
     onToggleMembers
   }: Props = $props();
@@ -38,10 +38,10 @@
       <p>{selectedChannel ? `Codex working context: ${selectedChannel.channel.working_directory}` : "Choose a channel or direct message to read its history."}</p>
     </div>
   </div>
-  <!-- Route-backed setup, availability, and member-panel controls. -->
+  <!-- Route-backed invitation, availability, and member-panel controls. -->
   <div class="header-actions">
     {#if selectedChannel && !isDirectMessage}
-      <button class="setup-control" onclick={onOpenSetup} aria-haspopup="dialog" aria-controls="workspace-setup">Set up</button>
+      <button class="invite-control" onclick={onOpenInvite} aria-haspopup="dialog" aria-controls="channel-invite">Invite agent</button>
     {/if}
     {#if availability?.state === "unavailable"}
       <button class="availability-control" onclick={onRecheckAvailability} disabled={isRechecking}>

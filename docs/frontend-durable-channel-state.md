@@ -3,7 +3,7 @@ type: Decision
 title: Durable frontend channel state
 description: The Svelte channel UI reads canonical Tauri command data, reconciles durable notifications, and keeps live agent output transient.
 tags: [frontend, svelte, tauri, channels, events]
-timestamp: 2026-07-19T00:00:00Z
+timestamp: 2026-07-20T00:00:00Z
 ---
 
 # Decision
@@ -16,7 +16,7 @@ not issue raw `invoke` calls or accept unvalidated event payloads.
 `src/routes/+page.svelte` is the stateful coordinator for that boundary and
 for channel-selection, reconciliation, and command lifecycle state. Its
 workspace navigation, channel header, transcript, composer, member panel, and
-focused creation and workspace-setup dialogs live in components under
+focused creation and invitation dialogs live in components under
 [`src/lib/components/chat/`](../src/lib/components/chat/). Components receive
 typed display data and callbacks; command dispatch and durable-state
 reconciliation remain in the route coordinator.
@@ -110,11 +110,12 @@ security boundary. It shows safe route-owned validation errors, resets when
 reopened, and blocks close, Escape dismissal, and duplicate submission while a
 creation request is in flight.
 
-The separate workspace-setup dialog retains the availability-gated invitation
-form, which selects an existing, not-yet-invited agent for the currently
-selected channel. It renders the backend's safe validation error beside the
-control that caused it and stays closed until the user selects **Set up** from
-a workspace-channel header.
+An **Invite agent** control appears in each workspace-channel header (never a
+direct message). It opens a separate availability-gated dialog bound to that
+specific channel. The dialog has an agent-name filter and presents only
+existing, not-yet-invited agents beneath it. Selecting an agent creates its
+durable session without starting a turn; safe backend errors appear beside the
+agent list. Channel creation deliberately does not include invitation fields.
 
 Selecting an agent in the **Direct messages** sidebar either opens its existing
 private conversation or opens a focused setup dialog. The initial setup
