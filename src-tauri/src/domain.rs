@@ -749,12 +749,13 @@ pub struct ListAgentUsersResponse {
     pub agent_users: Vec<AgentUser>,
 }
 
-/// Request to create a durable channel with a user-selected Codex working directory.
+/// Request to create a durable channel with an optional Codex working directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateChannelRequest {
     pub name: String,
-    pub working_directory: String,
+    #[serde(default)]
+    pub working_directory: Option<String>,
 }
 
 /// Response returned after a channel is persisted.

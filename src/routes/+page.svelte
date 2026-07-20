@@ -493,7 +493,7 @@
     }
   }
 
-  async function createChannel(details: { name: string; workingDirectory: string }): Promise<boolean> {
+  async function createChannel(details: { name: string; workingDirectory: string | null }): Promise<boolean> {
     if (!codexAvailable || isCreatingChannel) return false;
 
     isCreatingChannel = true;

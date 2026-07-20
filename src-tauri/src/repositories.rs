@@ -63,8 +63,8 @@ impl CanonicalWorkingDirectory {
 
 /// Values allocated and validated by the channel service before insertion.
 ///
-/// Workspace channels always carry a directory. Direct messages may omit it
-/// until their user selects a project context.
+/// Workspace channels always carry a selected or Swack-generated directory.
+/// Direct messages may omit one until their user selects a project context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewChannel {
     pub id: ChannelId,

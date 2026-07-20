@@ -10,7 +10,7 @@ type DialogProps = {
   createChannelError: { code: "validation"; message: string } | null;
   isCreatingChannel: boolean;
   onClose: () => void;
-  onCreateChannel: (details: { name: string; workingDirectory: string }) => Promise<boolean>;
+  onCreateChannel: (details: { name: string; workingDirectory: string | null }) => Promise<boolean>;
   onClearCreateChannelError: () => void;
 };
 
@@ -35,12 +35,25 @@ describe("CreateChannelDialog", () => {
     renderDialog({ onCreateChannel });
 
     await fireEvent.input(screen.getByLabelText("Channel name"), { target: { value: "architecture" } });
-    await fireEvent.input(screen.getByLabelText("Working directory"), { target: { value: "/workspace/swack" } });
+    await fireEvent.input(screen.getByLabelText("Working directory (optional)"), { target: { value: "/workspace/swack" } });
     await fireEvent.click(screen.getByRole("button", { name: "Create channel" }));
 
     expect(onCreateChannel).toHaveBeenCalledWith({
       name: "architecture",
       workingDirectory: "/workspace/swack"
+    });
+  });
+
+  it("submits no directory when the user leaves the working context blank", async () => {
+    const onCreateChannel = vi.fn().mockResolvedValue(false);
+    renderDialog({ onCreateChannel });
+
+    await fireEvent.input(screen.getByLabelText("Channel name"), { target: { value: "general" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Create channel" }));
+
+    expect(onCreateChannel).toHaveBeenCalledWith({
+      name: "general",
+      workingDirectory: null
     });
   });
 
@@ -55,12 +68,12 @@ describe("CreateChannelDialog", () => {
     const { props, rerender } = renderDialog();
 
     await fireEvent.input(screen.getByLabelText("Channel name"), { target: { value: "architecture" } });
-    await fireEvent.input(screen.getByLabelText("Working directory"), { target: { value: "/workspace/swack" } });
+    await fireEvent.input(screen.getByLabelText("Working directory (optional)"), { target: { value: "/workspace/swack" } });
     await rerender({ ...props, open: false });
     await rerender({ ...props, open: true });
 
     await waitFor(() => expect((screen.getByLabelText("Channel name") as HTMLInputElement).value).toBe(""));
-    expect((screen.getByLabelText("Working directory") as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText("Working directory (optional)") as HTMLInputElement).value).toBe("");
   });
 
   it("keeps entered fields available after a safe create error", async () => {
@@ -68,7 +81,7 @@ describe("CreateChannelDialog", () => {
     const { props, rerender } = renderDialog({ onCreateChannel });
 
     await fireEvent.input(screen.getByLabelText("Channel name"), { target: { value: "architecture" } });
-    await fireEvent.input(screen.getByLabelText("Working directory"), { target: { value: "/workspace/swack" } });
+    await fireEvent.input(screen.getByLabelText("Working directory (optional)"), { target: { value: "/workspace/swack" } });
     await fireEvent.click(screen.getByRole("button", { name: "Create channel" }));
     await rerender({
       ...props,
@@ -77,7 +90,7 @@ describe("CreateChannelDialog", () => {
 
     expect(screen.getByRole("alert").textContent).toBe("The channel name is invalid.");
     expect((screen.getByLabelText("Channel name") as HTMLInputElement).value).toBe("architecture");
-    expect((screen.getByLabelText("Working directory") as HTMLInputElement).value).toBe("/workspace/swack");
+    expect((screen.getByLabelText("Working directory (optional)") as HTMLInputElement).value).toBe("/workspace/swack");
   });
 
   it("shows a spinner and prevents close or Escape dismissal while saving", () => {

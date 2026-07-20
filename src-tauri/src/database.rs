@@ -21,6 +21,8 @@ use crate::{
 
 const DATABASE_FILE_NAME: &str = "swack.sqlite3";
 const GENERAL_CODEX_WORKING_DIRECTORY_NAME: &str = "general-codex";
+/// Stable app-data subdirectory for generated workspace channel contexts.
+pub const GENERATED_CHANNEL_WORKING_DIRECTORY_ROOT_NAME: &str = "channel-contexts";
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const OPTIONAL_DIRECT_MESSAGE_WORKING_DIRECTORY_MIGRATION_VERSION: i64 = 6;
 
@@ -53,6 +55,20 @@ pub async fn open_app_database(app: &AppHandle) -> AppResult<InitializedDatabase
         .map_err(|error| database_initialization_error("creating app-data directory", error))?;
 
     open_database_at(&app_data_directory.join(DATABASE_FILE_NAME)).await
+}
+
+/// Resolves the durable app-owned root for generated workspace directories.
+///
+/// The command layer calls this only for a channel whose user omitted a working
+/// directory. Directory creation stays in the channel service, after request
+/// validation and immediately before the generated child directory is needed.
+pub fn generated_channel_working_directory_root(app: &AppHandle) -> AppResult<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .map(|app_data_directory| {
+            app_data_directory.join(GENERATED_CHANNEL_WORKING_DIRECTORY_ROOT_NAME)
+        })
+        .map_err(|_| AppError::internal())
 }
 
 /// Opens a database at a test-controlled temporary path using production migrations.

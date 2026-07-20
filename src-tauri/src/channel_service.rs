@@ -71,6 +71,8 @@ static NOOP_WORKER_NOTIFIER: NoopWorkerNotifier = NoopWorkerNotifier;
 pub(crate) const MAX_CHANNEL_NAME_LENGTH: usize = 160;
 /// Bounds an incoming path before filesystem canonicalization work begins.
 pub(crate) const MAX_WORKING_DIRECTORY_INPUT_LENGTH: usize = 32_000;
+/// Prefixes an app-created durable working directory with its channel UUID.
+const GENERATED_CHANNEL_DIRECTORY_PREFIX: &str = "swack-channel-";
 
 /// Durable changes accumulated inside one service-owned transaction.
 ///
@@ -140,6 +142,7 @@ impl PostCommitChanges {
 /// repository owns the SQLite writes, including the invitation transaction.
 pub struct ChannelService<'a> {
     pool: &'a SqlitePool,
+    generated_channel_working_directory_root: Option<&'a Path>,
     frontend_event_emitter: &'a dyn FrontendEventEmitter,
     worker_notifier: &'a dyn WorkerNotifier,
 }
@@ -147,8 +150,22 @@ pub struct ChannelService<'a> {
 impl<'a> ChannelService<'a> {
     /// Creates the service from the managed durable database pool.
     pub const fn new(pool: &'a SqlitePool) -> Self {
-        Self::with_post_commit_dependencies(
+        Self::with_dependencies(
             pool,
+            None,
+            &NOOP_FRONTEND_EVENT_EMITTER,
+            &NOOP_WORKER_NOTIFIER,
+        )
+    }
+
+    /// Creates the service with the app-owned root for generated channel directories.
+    pub const fn with_generated_channel_working_directory_root(
+        pool: &'a SqlitePool,
+        generated_channel_working_directory_root: &'a Path,
+    ) -> Self {
+        Self::with_dependencies(
+            pool,
+            Some(generated_channel_working_directory_root),
             &NOOP_FRONTEND_EVENT_EMITTER,
             &NOOP_WORKER_NOTIFIER,
         )
@@ -162,8 +179,18 @@ impl<'a> ChannelService<'a> {
         frontend_event_emitter: &'a dyn FrontendEventEmitter,
         worker_notifier: &'a dyn WorkerNotifier,
     ) -> Self {
+        Self::with_dependencies(pool, None, frontend_event_emitter, worker_notifier)
+    }
+
+    const fn with_dependencies(
+        pool: &'a SqlitePool,
+        generated_channel_working_directory_root: Option<&'a Path>,
+        frontend_event_emitter: &'a dyn FrontendEventEmitter,
+        worker_notifier: &'a dyn WorkerNotifier,
+    ) -> Self {
         Self {
             pool,
+            generated_channel_working_directory_root,
             frontend_event_emitter,
             worker_notifier,
         }
@@ -199,10 +226,11 @@ impl<'a> ChannelService<'a> {
         changes.publish(frontend_event_emitter, worker_notifier);
     }
 
-    /// Validates and persists a channel with an existing canonical directory.
+    /// Validates and persists a channel with a selected or generated directory.
     ///
-    /// The selected directory is the Codex working context, not a sandbox or
-    /// a security boundary. No Codex process starts as part of this workflow.
+    /// An omitted directory produces a unique app-owned folder. Every workspace
+    /// channel therefore retains a durable working context, but no Codex process
+    /// starts as part of this workflow.
     pub async fn create_channel(
         &self,
         app_state: &AppState,
@@ -210,8 +238,15 @@ impl<'a> ChannelService<'a> {
     ) -> AppResult<CreateChannelResponse> {
         app_state.gate_mutating_operation().await?;
 
-        let new_channel = NewChannelInput::from_request(request)?.into_new_channel()?;
-        let channel = repositories::insert_channel(self.pool, &new_channel).await?;
+        let new_channel = NewChannelInput::from_request(request)?
+            .into_new_channel(self.generated_channel_working_directory_root)?;
+        let channel = match repositories::insert_channel(self.pool, &new_channel.channel).await {
+            Ok(channel) => channel,
+            Err(error) => {
+                new_channel.remove_generated_directory();
+                return Err(error);
+            }
+        };
 
         Ok(CreateChannelResponse { channel })
     }
@@ -545,7 +580,22 @@ impl PostChannelMessageInput {
 /// Validated channel input before server-owned values are assigned.
 struct NewChannelInput {
     name: String,
-    working_directory: CanonicalWorkingDirectory,
+    working_directory: Option<CanonicalWorkingDirectory>,
+}
+
+/// A repository-ready channel and an optional generated directory to clean up on failure.
+struct NewChannelCreation {
+    channel: NewChannel,
+    generated_directory: Option<PathBuf>,
+}
+
+impl NewChannelCreation {
+    /// Removes only the empty child directory generated for a failed insert.
+    fn remove_generated_directory(&self) {
+        if let Some(directory) = &self.generated_directory {
+            let _ = fs::remove_dir(directory);
+        }
+    }
 }
 
 /// Validated values for the initial working context of an agent direct message.
@@ -576,27 +626,52 @@ impl NewDirectMessageInput {
 
 impl NewChannelInput {
     fn from_request(request: CreateChannelRequest) -> AppResult<Self> {
-        if request.working_directory.len() > MAX_WORKING_DIRECTORY_INPUT_LENGTH {
-            return Err(invalid_working_directory());
-        }
+        let name = normalize_channel_name(request.name)?;
+        let working_directory = request
+            .working_directory
+            .map(|working_directory| {
+                if working_directory.len() > MAX_WORKING_DIRECTORY_INPUT_LENGTH {
+                    return Err(invalid_working_directory());
+                }
+
+                canonicalize_working_directory(PathBuf::from(working_directory))
+            })
+            .transpose()?;
 
         Ok(Self {
-            name: normalize_channel_name(request.name)?,
-            working_directory: canonicalize_working_directory(PathBuf::from(
-                request.working_directory,
-            ))?,
+            name,
+            working_directory,
         })
     }
 
-    fn into_new_channel(self) -> AppResult<NewChannel> {
+    fn into_new_channel(
+        self,
+        generated_channel_working_directory_root: Option<&Path>,
+    ) -> AppResult<NewChannelCreation> {
+        let id = ChannelId::new();
         let created_at = Timestamp::now()?;
+        let (working_directory, generated_directory) = match self.working_directory {
+            Some(working_directory) => (working_directory, None),
+            None => {
+                let root =
+                    generated_channel_working_directory_root.ok_or_else(AppError::internal)?;
+                let generated_directory = create_generated_working_directory(root, id)?;
+                (
+                    generated_directory.working_directory,
+                    Some(generated_directory.directory),
+                )
+            }
+        };
 
-        Ok(NewChannel {
-            id: ChannelId::new(),
-            name: self.name,
-            working_directory: Some(self.working_directory),
-            created_at: created_at.clone(),
-            updated_at: created_at,
+        Ok(NewChannelCreation {
+            channel: NewChannel {
+                id,
+                name: self.name,
+                working_directory: Some(working_directory),
+                created_at: created_at.clone(),
+                updated_at: created_at,
+            },
+            generated_directory,
         })
     }
 }
@@ -674,6 +749,45 @@ fn canonicalize_working_directory(path: PathBuf) -> AppResult<CanonicalWorkingDi
 
     CanonicalWorkingDirectory::from_canonicalized_path(&canonical_path)
         .map_err(|_| invalid_working_directory())
+}
+
+/// One generated channel directory and the durable value that must be persisted.
+struct GeneratedWorkingDirectory {
+    working_directory: CanonicalWorkingDirectory,
+    directory: PathBuf,
+}
+
+/// Creates the durable fallback context for a workspace channel without a path.
+///
+/// The UUID is server-assigned before this runs, so this directory cannot collide
+/// with another channel's generated context. Its canonical path is persisted just
+/// like a user-selected directory, keeping later turns independent of launch cwd.
+fn create_generated_working_directory(
+    root: &Path,
+    channel_id: ChannelId,
+) -> AppResult<GeneratedWorkingDirectory> {
+    if !root.is_absolute() {
+        return Err(AppError::internal());
+    }
+    fs::create_dir_all(root).map_err(|_| AppError::internal())?;
+    let root = fs::canonicalize(root).map_err(|_| AppError::internal())?;
+    if !root.is_dir() {
+        return Err(AppError::internal());
+    }
+
+    let directory = root.join(format!("{GENERATED_CHANNEL_DIRECTORY_PREFIX}{channel_id}"));
+    fs::create_dir(&directory).map_err(|_| invalid_working_directory())?;
+
+    match canonicalize_working_directory(directory.clone()) {
+        Ok(working_directory) => Ok(GeneratedWorkingDirectory {
+            working_directory,
+            directory,
+        }),
+        Err(error) => {
+            let _ = fs::remove_dir(directory);
+            Err(error)
+        }
+    }
 }
 
 fn validate_existing_directory(path: &Path) -> AppResult<()> {
@@ -803,7 +917,7 @@ mod tests {
             create_channel_request("  ", &workspace),
             CreateChannelRequest {
                 name: "Project".to_owned(),
-                working_directory: "relative/workspace".to_owned(),
+                working_directory: Some("relative/workspace".to_owned()),
             },
             create_channel_request("Project", &missing_directory),
             create_channel_request("Project", &file),
@@ -839,10 +953,10 @@ mod tests {
             (
                 CreateChannelRequest {
                     name: "Project".to_owned(),
-                    working_directory: format!(
+                    working_directory: Some(format!(
                         "/{}",
                         "x".repeat(MAX_WORKING_DIRECTORY_INPUT_LENGTH)
-                    ),
+                    )),
                 },
                 "The working directory is invalid.",
             ),
@@ -862,6 +976,29 @@ mod tests {
             .expect("rejected channel metadata must not create a channel")
             .channels
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_channel_name_is_rejected_before_working_directory_validation() {
+        let (_temporary_directory, pool) = open_test_database().await;
+        let error = ChannelService::new(&pool)
+            .create_channel(
+                &available_app_state(),
+                CreateChannelRequest {
+                    name: "n".repeat(MAX_CHANNEL_NAME_LENGTH + 1),
+                    working_directory: Some(format!(
+                        "/{}",
+                        "x".repeat(MAX_WORKING_DIRECTORY_INPUT_LENGTH)
+                    )),
+                },
+            )
+            .await
+            .expect_err("an invalid name must stop validation before directory work");
+
+        assert_eq!(
+            error,
+            AppError::validation_with_message("The channel name is invalid.")
+        );
     }
 
     #[tokio::test]
@@ -893,6 +1030,91 @@ mod tests {
                 .expect("workspace channels retain a directory")
         )
         .is_absolute());
+    }
+
+    #[tokio::test]
+    async fn generated_channel_directory_uses_durable_app_owned_storage() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
+        let database_path = temporary_directory.path().join("channels.sqlite3");
+        let generated_root = temporary_directory.path().join("channel-contexts");
+        let pool = crate::database::open_test_database(&database_path)
+            .await
+            .expect("migrated temporary database should open");
+        let channel =
+            ChannelService::with_generated_channel_working_directory_root(&pool, &generated_root)
+                .create_channel(
+                    &available_app_state(),
+                    CreateChannelRequest {
+                        name: "General".to_owned(),
+                        working_directory: None,
+                    },
+                )
+                .await
+                .expect("a channel without a selected directory should create")
+                .channel;
+        let working_directory = PathBuf::from(
+            channel
+                .working_directory
+                .as_deref()
+                .expect("workspace channels always retain a directory"),
+        );
+
+        assert!(working_directory.is_dir());
+        assert!(working_directory.starts_with(
+            fs::canonicalize(&generated_root)
+                .expect("the app-owned generated-directory root should canonicalize")
+        ));
+        assert!(
+            working_directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(GENERATED_CHANNEL_DIRECTORY_PREFIX)),
+            "the fallback directory must be allocated specifically for the channel"
+        );
+
+        pool.close().await;
+        let reopened_pool = crate::database::open_test_database(&database_path)
+            .await
+            .expect("the database should reopen with its generated context intact");
+        let listed_channel = ChannelService::new(&reopened_pool)
+            .list_channels(ListChannelsRequest {})
+            .await
+            .expect("the persisted channel should remain listable")
+            .channels
+            .into_iter()
+            .next()
+            .expect("the generated channel should remain persisted")
+            .channel;
+        assert_eq!(listed_channel, channel);
+        assert!(working_directory.is_dir());
+    }
+
+    #[tokio::test]
+    async fn failed_channel_insert_removes_its_generated_directory() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let generated_root = temporary_directory.path().join("channel-contexts");
+        pool.close().await;
+
+        let error =
+            ChannelService::with_generated_channel_working_directory_root(&pool, &generated_root)
+                .create_channel(
+                    &available_app_state(),
+                    CreateChannelRequest {
+                        name: "General".to_owned(),
+                        working_directory: None,
+                    },
+                )
+                .await
+                .expect_err("a closed database must reject the channel insert");
+
+        assert_eq!(error.code, AppErrorCode::Internal);
+        assert!(
+            fs::read_dir(&generated_root)
+                .expect("the app-owned generated-directory root should exist")
+                .next()
+                .is_none(),
+            "a rejected insert must not leave a generated channel directory behind"
+        );
     }
 
     #[cfg(unix)]
@@ -2863,7 +3085,7 @@ mod tests {
     ) -> CreateChannelRequest {
         CreateChannelRequest {
             name: name.to_owned(),
-            working_directory: working_directory.to_string_lossy().into_owned(),
+            working_directory: Some(working_directory.to_string_lossy().into_owned()),
         }
     }
 
