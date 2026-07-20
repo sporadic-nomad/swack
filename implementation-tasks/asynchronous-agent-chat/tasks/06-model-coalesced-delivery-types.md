@@ -1,6 +1,6 @@
 # T06 — Model coalesced delivery types
 
-**Status:** not started  
+**Status:** complete
 **Depends on:** T01
 
 ## Goal
@@ -23,3 +23,9 @@ Define typed Rust representations for coalesced delivery work.
   alias.
 - Constructors and deserializers reject unknown delivery reasons and invalid
   cursor/range states.
+
+## Implementation notes
+
+- 2026-07-21 — Added the closed delivery-reason set, coalesced-delivery job
+  fields, dual session cursors, prepared-delivery ranges/activity data, and
+  focused validation coverage. Focused delivery-model checks passed.

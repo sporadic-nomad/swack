@@ -1,10 +1,6 @@
 //! SQLite queries and transaction helpers; this is the only SQL-owning layer.
 
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-    str::FromStr,
-};
+use std::{collections::HashSet, path::Path, str::FromStr};
 
 use chrono::{DateTime, Utc};
 use sqlx::{sqlite::SqliteRow, Row, Sqlite, SqlitePool, Transaction};
@@ -14,9 +10,9 @@ use crate::domain::{
     AgentJob, AgentJobId, AgentJobStatus, AgentSession, AgentSessionId, AgentSessionStatus,
     AgentUser, AgentUserId, AgentUserSummary, AppError, AppResult, Channel, ChannelEvent,
     ChannelEventId, ChannelEventPage, ChannelEventPayload, ChannelId, ChannelMember,
-    ChannelMemberSummary, ChannelSummary, DirectMessageSummary, EventAuthorType,
-    EventPageDirection, EventPageRequest, MessageEventPayload, Provider, SanitizedFailure,
-    SessionRebuiltEventPayload, Timestamp, ToolFinishedEventPayload, ToolOutcome,
+    ChannelMemberSummary, ChannelSummary, DeliveryReason, DeliveryReasons, DirectMessageSummary,
+    EventAuthorType, EventPageDirection, EventPageRequest, MessageEventPayload, Provider,
+    SanitizedFailure, SessionRebuiltEventPayload, Timestamp, ToolFinishedEventPayload, ToolOutcome,
     ToolStartedEventPayload, TurnFailedEventPayload, TurnFinishedEventPayload,
 };
 
@@ -146,15 +142,24 @@ impl NewChannelEvent {
 pub struct NewQueuedAgentJob {
     pub id: AgentJobId,
     pub agent_session_id: AgentSessionId,
-    pub trigger_event_seq: u64,
+    pub delivery_through_seq: u64,
+    pub delivery_reasons: DeliveryReasons,
+    pub bootstrap_history_through_seq: Option<u64>,
+    pub eligible_at: Timestamp,
     pub created_at: Timestamp,
 }
 
 impl NewQueuedAgentJob {
     fn validate(&self) -> AppResult<()> {
-        if self.trigger_event_seq == 0 {
+        if self.delivery_through_seq == 0
+            || self
+                .bootstrap_history_through_seq
+                .is_some_and(|sequence| sequence == 0 || sequence >= self.delivery_through_seq)
+            || (self.bootstrap_history_through_seq.is_some()
+                && !self.delivery_reasons.contains(DeliveryReason::Joined))
+        {
             return Err(AppError::validation_with_message(
-                "The trigger event sequence is invalid.",
+                "The delivery range is invalid.",
             ));
         }
 
@@ -219,7 +224,7 @@ pub struct ClaimedAgentJob {
 /// returns text to Rust, so a legacy oversized row cannot become an unbounded
 /// allocation on the provider-input path.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedTurnContextMessage {
+pub struct PreparedDeliveryContextMessage {
     pub sequence: u64,
     pub author_type: EventAuthorType,
     pub author_agent_user_id: Option<AgentUserId>,
@@ -831,7 +836,8 @@ async fn invite_agent_to_channel_in_transaction(
         agent_user_id: invitation.agent_user_id,
         provider_session_id: None,
         status: AgentSessionStatus::Idle,
-        last_delivered_seq: 0,
+        last_delivered_message_seq: 0,
+        last_processed_activity_seq: 0,
         last_completed_turn_seq: None,
         created_at: invitation.joined_at.clone(),
         updated_at: invitation.joined_at.clone(),
@@ -839,14 +845,15 @@ async fn invite_agent_to_channel_in_transaction(
     sqlx::query(
         "INSERT INTO agent_sessions ( \
              id, channel_id, agent_user_id, provider_session_id, status, \
-             last_delivered_seq, last_completed_turn_seq, created_at, updated_at \
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             last_delivered_message_seq, last_processed_activity_seq, last_completed_turn_seq, created_at, updated_at \
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(session.id.to_string())
     .bind(session.channel_id.to_string())
     .bind(session.agent_user_id.to_string())
     .bind(Option::<String>::None)
     .bind(agent_session_status_to_sql(session.status))
+    .bind(0_i64)
     .bind(0_i64)
     .bind(Option::<i64>::None)
     .bind(session.created_at.as_datetime())
@@ -908,11 +915,15 @@ pub async fn create_direct_message(
     })
 }
 
-/// Ensures direct-message posts explicitly target their one invited agent.
-pub async fn validate_direct_message_targets(
+/// Ensures direct-message posts explicitly address their one invited agent.
+///
+/// A direct-message room has one agent and is intentionally not a special
+/// delivery path: the durable address metadata still records the reply
+/// obligation before the normal all-participant snapshot is taken.
+pub async fn validate_direct_message_addresses(
     transaction: &mut Transaction<'_, Sqlite>,
     channel_id: ChannelId,
-    target_agent_user_ids: &[AgentUserId],
+    addressed_agent_user_ids: &[AgentUserId],
 ) -> AppResult<()> {
     let direct_agent_user_id: Option<String> =
         sqlx::query_scalar("SELECT agent_user_id FROM direct_messages WHERE channel_id = ?")
@@ -924,9 +935,9 @@ pub async fn validate_direct_message_targets(
     if let Some(direct_agent_user_id) = direct_agent_user_id {
         let expected_agent_user_id =
             AgentUserId::from_str(&direct_agent_user_id).map_err(|_| AppError::internal())?;
-        if target_agent_user_ids != [expected_agent_user_id] {
+        if addressed_agent_user_ids != [expected_agent_user_id] {
             return Err(AppError::validation_with_message(
-                "A direct message must target its agent.",
+                "A direct message must address its agent.",
             ));
         }
     }
@@ -992,36 +1003,36 @@ pub async fn append_channel_event_atomically(
     Ok(event)
 }
 
-/// Validates a channel and resolves every explicitly targeted invited agent to its session.
+/// Validates resolved address IDs against the current active membership.
 ///
-/// The channel and all targets are checked through the same caller-owned
-/// transaction before a message event or job is written. Returned session IDs
-/// preserve the supplied target order, while the query itself proves that
-/// every requested agent is already invited to the channel.
-pub async fn validate_channel_targets_and_get_session_ids(
+/// This deliberately has no relationship to delivery recipient selection.
+/// Visible message text is never inspected: clients resolve IDs before the
+/// request crosses the command boundary, and a later snapshot fans activity
+/// out to all active sessions.
+pub async fn validate_channel_addresses(
     transaction: &mut Transaction<'_, Sqlite>,
     channel_id: ChannelId,
-    target_agent_user_ids: &[AgentUserId],
-) -> AppResult<Vec<AgentSessionId>> {
+    addressed_agent_user_ids: &[AgentUserId],
+) -> AppResult<()> {
     ensure_channel_exists_in_transaction(transaction, channel_id).await?;
 
-    if target_agent_user_ids.is_empty() {
-        return Ok(Vec::new());
+    if addressed_agent_user_ids.is_empty() {
+        return Ok(());
     }
 
-    if target_agent_user_ids
+    if addressed_agent_user_ids
         .iter()
         .copied()
         .collect::<HashSet<_>>()
         .len()
-        != target_agent_user_ids.len()
+        != addressed_agent_user_ids.len()
     {
         return Err(AppError::validation_with_message(
-            "Agent targets must be unique.",
+            "Agent addresses must be unique.",
         ));
     }
 
-    let mut session_ids_by_agent = HashMap::with_capacity(target_agent_user_ids.len());
+    let mut active_addresses = HashSet::with_capacity(addressed_agent_user_ids.len());
     let mut query = sqlx::QueryBuilder::<Sqlite>::new(
         "SELECT agent_sessions.agent_user_id, agent_sessions.id \
          FROM agent_sessions \
@@ -1030,7 +1041,7 @@ pub async fn validate_channel_targets_and_get_session_ids(
     );
     query.push_bind(channel_id.to_string());
     query.push(" AND agent_users.is_deleted = 0 AND agent_sessions.agent_user_id IN (");
-    for (index, agent_user_id) in target_agent_user_ids.iter().enumerate() {
+    for (index, agent_user_id) in addressed_agent_user_ids.iter().enumerate() {
         if index > 0 {
             query.push(", ");
         }
@@ -1044,21 +1055,153 @@ pub async fn validate_channel_targets_and_get_session_ids(
         .await
         .map_err(AppError::from)?;
     for row in &rows {
-        session_ids_by_agent.insert(
-            decode_agent_user_id(row, "agent_user_id")?,
-            decode_agent_session_id(row, "id")?,
-        );
+        active_addresses.insert(decode_agent_user_id(row, "agent_user_id")?);
     }
 
-    target_agent_user_ids
-        .iter()
-        .map(|agent_user_id| {
-            session_ids_by_agent
-                .get(agent_user_id)
-                .copied()
-                .ok_or_else(AppError::not_found)
-        })
+    if active_addresses.len() != addressed_agent_user_ids.len() {
+        return Err(AppError::not_found());
+    }
+
+    Ok(())
+}
+
+/// Returns current active channel sessions in a stable durable order.
+///
+/// The optional authoring session is excluded for agent-produced activity so
+/// an agent never schedules itself solely because it wrote a message.
+pub async fn snapshot_active_recipient_session_ids(
+    transaction: &mut Transaction<'_, Sqlite>,
+    channel_id: ChannelId,
+    excluded_session_id: Option<AgentSessionId>,
+) -> AppResult<Vec<AgentSessionId>> {
+    ensure_channel_exists_in_transaction(transaction, channel_id).await?;
+    let rows = sqlx::query(
+        "SELECT agent_sessions.id \
+         FROM agent_sessions \
+         INNER JOIN agent_users ON agent_users.id = agent_sessions.agent_user_id \
+         WHERE agent_sessions.channel_id = ? \
+           AND agent_users.is_deleted = 0 \
+           AND (? IS NULL OR agent_sessions.id <> ?) \
+         ORDER BY agent_sessions.created_at ASC, agent_sessions.id ASC",
+    )
+    .bind(channel_id.to_string())
+    .bind(excluded_session_id.map(|id| id.to_string()))
+    .bind(excluded_session_id.map(|id| id.to_string()))
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(AppError::from)?;
+
+    rows.iter()
+        .map(|row| decode_agent_session_id(row, "id"))
         .collect()
+}
+
+/// Coalesces one committed delivery activity into current recipient sessions.
+///
+/// The event has already received its canonical sequence in the caller's
+/// transaction. Each recipient owns at most one queued delivery; a new item
+/// advances its high-water, unions reasons, and restarts the durable one-second
+/// quiet window. No notification is emitted from this SQL-owning layer.
+pub async fn append_activity_and_coalesce_deliveries(
+    transaction: &mut Transaction<'_, Sqlite>,
+    event: &ChannelEvent,
+    reason: DeliveryReason,
+    activity_at: &Timestamp,
+    excluded_session_id: Option<AgentSessionId>,
+    joined_session_history: Option<(AgentSessionId, Option<u64>)>,
+) -> AppResult<Vec<AgentJob>> {
+    if !event.payload.is_delivery_activity() {
+        return Err(AppError::validation_with_message(
+            "The delivery activity is invalid.",
+        ));
+    }
+    let eligible_at =
+        Timestamp::try_from(*activity_at.as_datetime() + chrono::Duration::seconds(1))?;
+    let recipient_session_ids =
+        snapshot_active_recipient_session_ids(transaction, event.channel_id, excluded_session_id)
+            .await?;
+    let mut jobs = Vec::with_capacity(recipient_session_ids.len());
+
+    for agent_session_id in recipient_session_ids {
+        let bootstrap_history_through_seq =
+            joined_session_history
+                .as_ref()
+                .and_then(|(joined_session_id, history)| {
+                    (*joined_session_id == agent_session_id)
+                        .then_some(*history)
+                        .flatten()
+                });
+        let mut reasons = DeliveryReasons::single(reason);
+        let existing = sqlx::query(
+            "SELECT id, agent_session_id, delivery_through_seq, delivery_reasons, bootstrap_history_through_seq, eligible_at, status, attempt_count, failure_json, started_at, finished_at, created_at \
+             FROM agent_jobs WHERE agent_session_id = ? AND status = 'queued'",
+        )
+        .bind(agent_session_id.to_string())
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(AppError::from)?;
+
+        let job = if let Some(row) = existing {
+            let queued = decode_agent_job(&row)?;
+            reasons = queued.delivery_reasons.union(&reasons);
+            let history = queued
+                .bootstrap_history_through_seq
+                .or(bootstrap_history_through_seq);
+            let changed = sqlx::query(
+                "UPDATE agent_jobs SET delivery_through_seq = ?, delivery_reasons = ?, \
+                 bootstrap_history_through_seq = ?, eligible_at = ? \
+                 WHERE id = ? AND status = 'queued'",
+            )
+            .bind(u64_to_i64(event.seq)?)
+            .bind(serde_json::to_string(&reasons).map_err(|_| AppError::internal())?)
+            .bind(history.map(u64_to_i64).transpose()?)
+            .bind(eligible_at.as_datetime())
+            .bind(queued.id.to_string())
+            .execute(&mut **transaction)
+            .await
+            .map_err(AppError::from)?;
+            if changed.rows_affected() != 1 {
+                return Err(AppError::conflict());
+            }
+            AgentJob {
+                delivery_through_seq: event.seq,
+                delivery_reasons: reasons,
+                bootstrap_history_through_seq: history,
+                eligible_at: eligible_at.clone(),
+                ..queued
+            }
+        } else {
+            insert_queued_agent_job(
+                transaction,
+                &NewQueuedAgentJob {
+                    id: AgentJobId::new(),
+                    agent_session_id,
+                    delivery_through_seq: event.seq,
+                    delivery_reasons: reasons,
+                    bootstrap_history_through_seq,
+                    eligible_at: eligible_at.clone(),
+                    created_at: activity_at.clone(),
+                },
+            )
+            .await?
+        };
+
+        // An executing session keeps its running state while its next queued
+        // delivery accumulates. Idle sessions expose their debounce state to
+        // frontend reconciliation immediately after the outer commit.
+        sqlx::query(
+            "UPDATE agent_sessions SET status = 'queued', updated_at = ? \
+             WHERE id = ? AND status = 'idle'",
+        )
+        .bind(activity_at.as_datetime())
+        .bind(agent_session_id.to_string())
+        .execute(&mut **transaction)
+        .await
+        .map_err(AppError::from)?;
+        jobs.push(job);
+    }
+
+    Ok(jobs)
 }
 
 /// Reads one canonical channel-event page using only the durable sequence key.
@@ -1173,7 +1316,7 @@ pub async fn get_agent_session(
 ) -> AppResult<AgentSession> {
     let row = sqlx::query(
         "SELECT id, channel_id, agent_user_id, provider_session_id, status, \
-                last_delivered_seq, last_completed_turn_seq, created_at, updated_at \
+                last_delivered_message_seq, last_processed_activity_seq, last_completed_turn_seq, created_at, updated_at \
          FROM agent_sessions \
          WHERE channel_id = ? AND agent_user_id = ?",
     )
@@ -1197,7 +1340,7 @@ pub async fn get_agent_session_by_id(
 ) -> AppResult<AgentSession> {
     let row = sqlx::query(
         "SELECT id, channel_id, agent_user_id, provider_session_id, status, \
-                last_delivered_seq, last_completed_turn_seq, created_at, updated_at \
+                last_delivered_message_seq, last_processed_activity_seq, last_completed_turn_seq, created_at, updated_at \
          FROM agent_sessions \
          WHERE id = ?",
     )
@@ -1216,7 +1359,7 @@ async fn get_agent_session_by_id_in_transaction(
 ) -> AppResult<AgentSession> {
     let row = sqlx::query(
         "SELECT id, channel_id, agent_user_id, provider_session_id, status, \
-                last_delivered_seq, last_completed_turn_seq, created_at, updated_at \
+                last_delivered_message_seq, last_processed_activity_seq, last_completed_turn_seq, created_at, updated_at \
          FROM agent_sessions \
          WHERE id = ?",
     )
@@ -1232,7 +1375,7 @@ async fn get_agent_session_by_id_in_transaction(
 /// Finds one durable agent job by its globally unique job identifier.
 pub async fn get_agent_job(pool: &SqlitePool, agent_job_id: AgentJobId) -> AppResult<AgentJob> {
     let row = sqlx::query(
-        "SELECT id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+        "SELECT id, agent_session_id, delivery_through_seq, delivery_reasons, bootstrap_history_through_seq, eligible_at, status, attempt_count, failure_json, \
                 started_at, finished_at, created_at \
          FROM agent_jobs \
          WHERE id = ?",
@@ -1251,7 +1394,7 @@ async fn get_agent_job_in_transaction(
     agent_job_id: AgentJobId,
 ) -> AppResult<AgentJob> {
     let row = sqlx::query(
-        "SELECT id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+        "SELECT id, agent_session_id, delivery_through_seq, delivery_reasons, bootstrap_history_through_seq, eligible_at, status, attempt_count, failure_json, \
                 started_at, finished_at, created_at \
          FROM agent_jobs \
          WHERE id = ?",
@@ -1271,7 +1414,7 @@ async fn get_agent_job_in_transaction(
 /// already gated Codex availability. SQLite's immediate transaction serializes
 /// retries with lifecycle workers, returns a stable conflict for every
 /// non-retryable job status, and retains `created_at` and
-/// `trigger_event_seq` unchanged.
+/// `delivery_through_seq` unchanged.
 pub async fn retry_agent_job(
     pool: &SqlitePool,
     agent_job_id: AgentJobId,
@@ -1325,7 +1468,10 @@ pub async fn retry_agent_job(
     let queued_job = AgentJob {
         id: job.id,
         agent_session_id: job.agent_session_id,
-        trigger_event_seq: job.trigger_event_seq,
+        delivery_through_seq: job.delivery_through_seq,
+        delivery_reasons: job.delivery_reasons,
+        bootstrap_history_through_seq: job.bootstrap_history_through_seq,
+        eligible_at: job.eligible_at,
         status: AgentJobStatus::Queued,
         attempt_count,
         failure: None,
@@ -1350,7 +1496,7 @@ pub async fn get_oldest_queued_agent_job(
     agent_session_id: AgentSessionId,
 ) -> AppResult<Option<AgentJob>> {
     let row = sqlx::query(
-        "SELECT id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+        "SELECT id, agent_session_id, delivery_through_seq, delivery_reasons, bootstrap_history_through_seq, eligible_at, status, attempt_count, failure_json, \
                 started_at, finished_at, created_at \
          FROM agent_jobs \
          WHERE agent_session_id = ? AND status = 'queued' \
@@ -1370,7 +1516,7 @@ async fn get_oldest_queued_agent_job_in_transaction(
     agent_session_id: AgentSessionId,
 ) -> AppResult<Option<AgentJob>> {
     let row = sqlx::query(
-        "SELECT id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+        "SELECT id, agent_session_id, delivery_through_seq, delivery_reasons, bootstrap_history_through_seq, eligible_at, status, attempt_count, failure_json, \
                 started_at, finished_at, created_at \
          FROM agent_jobs \
          WHERE agent_session_id = ? AND status = 'queued' \
@@ -1391,7 +1537,7 @@ pub async fn list_queued_agent_jobs(
     agent_session_id: AgentSessionId,
 ) -> AppResult<Vec<AgentJob>> {
     let rows = sqlx::query(
-        "SELECT id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+        "SELECT id, agent_session_id, delivery_through_seq, delivery_reasons, bootstrap_history_through_seq, eligible_at, status, attempt_count, failure_json, \
                 started_at, finished_at, created_at \
          FROM agent_jobs \
          WHERE agent_session_id = ? AND status = 'queued' \
@@ -1582,7 +1728,7 @@ pub async fn accept_running_agent_turn_input(
     let session =
         get_agent_session_by_id_in_transaction(&mut transaction, claim.session.id).await?;
     ensure_running_claim(&job, &session, claim)?;
-    if session.last_delivered_seq != expected_last_delivered_seq {
+    if session.last_delivered_message_seq != expected_last_delivered_seq {
         return Err(AppError::conflict());
     }
 
@@ -1599,7 +1745,8 @@ pub async fn accept_running_agent_turn_input(
     }
 
     let accepted_session = AgentSession {
-        last_delivered_seq: delivered_through_seq,
+        last_delivered_message_seq: delivered_through_seq,
+        last_processed_activity_seq: delivered_through_seq,
         updated_at: accepted_at,
         ..session
     };
@@ -1703,7 +1850,7 @@ pub async fn rebuild_running_agent_session(
             payload: ChannelEventPayload::SessionRebuilt(SessionRebuiltEventPayload {
                 agent_session_id: session.id,
                 agent_job_id: job.id,
-                trigger_event_seq: job.trigger_event_seq,
+                delivery_through_seq: job.delivery_through_seq,
             }),
             created_at: rebuilt_at.clone(),
         },
@@ -1726,7 +1873,7 @@ pub async fn rebuild_running_agent_session(
     }
     let cursor_reset = sqlx::query(
         "UPDATE agent_sessions \
-         SET last_delivered_seq = 0 \
+         SET last_delivered_message_seq = 0, last_processed_activity_seq = 0 \
          WHERE id = ? AND status = 'running'",
     )
     .bind(session.id.to_string())
@@ -1739,7 +1886,8 @@ pub async fn rebuild_running_agent_session(
 
     let rebuilt_session = AgentSession {
         provider_session_id: None,
-        last_delivered_seq: 0,
+        last_delivered_message_seq: 0,
+        last_processed_activity_seq: 0,
         updated_at: rebuilt_at,
         ..session
     };
@@ -1799,7 +1947,7 @@ pub async fn complete_running_agent_turn(
             payload: ChannelEventPayload::TurnFinished(TurnFinishedEventPayload {
                 agent_session_id: session.id,
                 agent_job_id: job.id,
-                trigger_event_seq: job.trigger_event_seq,
+                delivery_through_seq: job.delivery_through_seq,
             }),
             created_at: completed_at.clone(),
         },
@@ -1831,7 +1979,7 @@ pub async fn complete_running_agent_turn(
             expected_status: AgentSessionStatus::Running,
             next_status: AgentSessionStatus::Idle,
             provider_session_id: provider_session_id.clone(),
-            last_completed_turn_seq: Some(job.trigger_event_seq),
+            last_completed_turn_seq: Some(job.delivery_through_seq),
             updated_at: completed_at.clone(),
         },
     )
@@ -1849,7 +1997,7 @@ pub async fn complete_running_agent_turn(
     let completed_session = AgentSession {
         provider_session_id,
         status: AgentSessionStatus::Idle,
-        last_completed_turn_seq: Some(completed_job.trigger_event_seq),
+        last_completed_turn_seq: Some(completed_job.delivery_through_seq),
         updated_at: completed_at,
         ..session
     };
@@ -1893,7 +2041,7 @@ pub async fn fail_running_agent_turn(
             payload: ChannelEventPayload::TurnFailed(TurnFailedEventPayload {
                 agent_session_id: session.id,
                 agent_job_id: job.id,
-                trigger_event_seq: job.trigger_event_seq,
+                delivery_through_seq: job.delivery_through_seq,
                 failure: failure.clone(),
             }),
             created_at: failed_at.clone(),
@@ -1982,7 +2130,7 @@ pub async fn list_prepared_turn_context_messages(
     maximum_message_bytes: usize,
     maximum_total_bytes: usize,
     maximum_messages: usize,
-) -> AppResult<Vec<PreparedTurnContextMessage>> {
+) -> AppResult<Vec<PreparedDeliveryContextMessage>> {
     let maximum_message_bytes = i64::try_from(maximum_message_bytes)
         .map_err(|_| AppError::prepared_turn_context_limit())?;
     let maximum_total_bytes =
@@ -2032,7 +2180,7 @@ pub async fn list_prepared_turn_context_messages(
     .bind(oversized_text_bytes)
     .bind(oversized_text_bytes)
     .bind(session.channel_id.to_string())
-    .bind(u64_to_i64(session.last_delivered_seq)?)
+    .bind(u64_to_i64(session.last_delivered_message_seq)?)
     .bind(row_limit)
     .bind(maximum_messages)
     .bind(maximum_message_bytes)
@@ -2063,7 +2211,7 @@ pub async fn list_prepared_turn_context_messages(
                 return Err(AppError::prepared_turn_context_limit());
             }
 
-            Ok(PreparedTurnContextMessage {
+            Ok(PreparedDeliveryContextMessage {
                 sequence: decode_sequence(decode_i64(row, "seq")?)?,
                 author_type: decode_event_author_type(row, "author_type")?,
                 author_agent_user_id: decode_optional_agent_user_id(row, "author_agent_user_id")?,
@@ -2073,22 +2221,126 @@ pub async fn list_prepared_turn_context_messages(
         .collect()
 }
 
+/// Reads a bounded canonical activity slice for prepared delivery assembly.
+///
+/// Unlike the legacy message-only context helper this includes the typed
+/// membership activity needed to refresh a provider's participant directory.
+/// It deliberately returns one overflow row so callers can reject an
+/// otherwise unbounded prompt before retaining arbitrary transcript data.
+pub async fn list_prepared_delivery_activity_events(
+    pool: &SqlitePool,
+    channel_id: ChannelId,
+    after_sequence: u64,
+    through_sequence: u64,
+    maximum_events: usize,
+) -> AppResult<Vec<ChannelEvent>> {
+    let row_limit = i64::try_from(
+        maximum_events
+            .checked_add(1)
+            .ok_or_else(AppError::prepared_turn_context_limit)?,
+    )
+    .map_err(|_| AppError::prepared_turn_context_limit())?;
+    let rows = sqlx::query(
+        "SELECT id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at \
+         FROM channel_events \
+         WHERE channel_id = ? AND seq > ? AND seq <= ? \
+           AND json_extract(body_json, '$.type') IN ('message', 'member_joined', 'member_left') \
+         ORDER BY seq ASC LIMIT ?",
+    )
+    .bind(channel_id.to_string())
+    .bind(u64_to_i64(after_sequence)?)
+    .bind(u64_to_i64(through_sequence)?)
+    .bind(row_limit)
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::from)?;
+    if rows.len() > maximum_events {
+        return Err(AppError::prepared_turn_context_limit());
+    }
+    rows.iter().map(decode_channel_event).collect()
+}
+
+/// Reads only bounded historical messages preceding a joined-session boundary.
+pub async fn list_prepared_delivery_history_messages(
+    pool: &SqlitePool,
+    channel_id: ChannelId,
+    through_sequence: u64,
+    maximum_messages: usize,
+) -> AppResult<Vec<ChannelEvent>> {
+    let row_limit = i64::try_from(
+        maximum_messages
+            .checked_add(1)
+            .ok_or_else(AppError::prepared_turn_context_limit)?,
+    )
+    .map_err(|_| AppError::prepared_turn_context_limit())?;
+    let rows = sqlx::query(
+        "SELECT id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at \
+         FROM channel_events \
+         WHERE channel_id = ? AND seq <= ? \
+           AND json_extract(body_json, '$.type') = 'message' \
+         ORDER BY seq ASC LIMIT ?",
+    )
+    .bind(channel_id.to_string())
+    .bind(u64_to_i64(through_sequence)?)
+    .bind(row_limit)
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::from)?;
+    if rows.len() > maximum_messages {
+        return Err(AppError::prepared_turn_context_limit());
+    }
+    rows.iter().map(decode_channel_event).collect()
+}
+
+/// Reads public delivery metadata that is intentionally absent from sidebar DTOs.
+pub async fn get_channel_delivery_state(
+    pool: &SqlitePool,
+    channel_id: ChannelId,
+) -> AppResult<(u64, u8)> {
+    let row = sqlx::query(
+        "SELECT participant_directory_version, consecutive_agent_message_count \
+         FROM channels WHERE id = ?",
+    )
+    .bind(channel_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)?
+    .ok_or_else(AppError::not_found)?;
+    let version = decode_delivery_cursor(decode_i64(&row, "participant_directory_version")?)?;
+    let count = u8::try_from(decode_i64(&row, "consecutive_agent_message_count")?)
+        .map_err(|_| AppError::internal())?;
+    if count > 10 {
+        return Err(AppError::internal());
+    }
+    Ok((version, count))
+}
+
 /// Inserts a queued agent job in a caller-owned transaction.
 pub async fn insert_queued_agent_job(
     transaction: &mut Transaction<'_, Sqlite>,
     new_job: &NewQueuedAgentJob,
 ) -> AppResult<AgentJob> {
     new_job.validate()?;
-    let trigger_event_seq = u64_to_i64(new_job.trigger_event_seq)?;
+    let delivery_through_seq = u64_to_i64(new_job.delivery_through_seq)?;
+    let bootstrap_history_through_seq = new_job
+        .bootstrap_history_through_seq
+        .map(u64_to_i64)
+        .transpose()?;
+    let delivery_reasons =
+        serde_json::to_string(&new_job.delivery_reasons).map_err(|_| AppError::internal())?;
     sqlx::query(
         "INSERT INTO agent_jobs ( \
-             id, agent_session_id, trigger_event_seq, status, attempt_count, failure_json, \
+             id, agent_session_id, delivery_through_seq, delivery_reasons, \
+             bootstrap_history_through_seq, eligible_at, status, attempt_count, failure_json, \
              started_at, finished_at, created_at \
-         ) VALUES (?, ?, ?, 'queued', 0, NULL, NULL, NULL, ?)",
+         ) VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, NULL, NULL, NULL, ?)",
     )
     .bind(new_job.id.to_string())
     .bind(new_job.agent_session_id.to_string())
-    .bind(trigger_event_seq)
+    .bind(delivery_through_seq)
+    .bind(delivery_reasons)
+    .bind(bootstrap_history_through_seq)
+    .bind(new_job.eligible_at.as_datetime())
     .bind(new_job.created_at.as_datetime())
     .execute(&mut **transaction)
     .await
@@ -2097,7 +2349,10 @@ pub async fn insert_queued_agent_job(
     Ok(AgentJob {
         id: new_job.id,
         agent_session_id: new_job.agent_session_id,
-        trigger_event_seq: new_job.trigger_event_seq,
+        delivery_through_seq: new_job.delivery_through_seq,
+        delivery_reasons: new_job.delivery_reasons.clone(),
+        bootstrap_history_through_seq: new_job.bootstrap_history_through_seq,
+        eligible_at: new_job.eligible_at.clone(),
         status: AgentJobStatus::Queued,
         attempt_count: 0,
         failure: None,
@@ -2200,9 +2455,9 @@ pub async fn advance_agent_session_delivery_cursor(
     }
     let result = sqlx::query(
         "UPDATE agent_sessions \
-         SET last_delivered_seq = ?, updated_at = ? \
+         SET last_delivered_message_seq = ?, last_processed_activity_seq = ?, updated_at = ? \
          WHERE id = ? \
-             AND last_delivered_seq = ? \
+             AND last_delivered_message_seq = ? \
              AND EXISTS ( \
                  SELECT 1 \
                  FROM channel_events \
@@ -2211,6 +2466,7 @@ pub async fn advance_agent_session_delivery_cursor(
                      AND json_extract(channel_events.body_json, '$.type') = 'message' \
              )",
     )
+    .bind(delivered_through_seq)
     .bind(delivered_through_seq)
     .bind(updated_at.as_datetime())
     .bind(agent_session_id.to_string())
@@ -2226,11 +2482,10 @@ pub async fn advance_agent_session_delivery_cursor(
 /// Finds prior-process jobs that were executing at shutdown, without mutating any queue.
 ///
 /// The current delivery high-water mark is temporarily exposed through the
-/// existing `AgentJob::trigger_event_seq` DTO field. Delivery-specific
-/// repository types will replace that temporary mapping.
+/// current coalesced-delivery model without changing durable state.
 pub async fn list_jobs_requiring_startup_recovery(pool: &SqlitePool) -> AppResult<Vec<AgentJob>> {
     let rows = sqlx::query(
-        "SELECT id, agent_session_id, delivery_through_seq AS trigger_event_seq, status, attempt_count, failure_json, \
+        "SELECT id, agent_session_id, delivery_through_seq, delivery_reasons, bootstrap_history_through_seq, eligible_at, status, attempt_count, failure_json, \
                 started_at, finished_at, created_at \
          FROM agent_jobs \
          WHERE status IN ('starting', 'running') \
@@ -2337,17 +2592,18 @@ fn decode_channel_event(row: &SqliteRow) -> AppResult<ChannelEvent> {
 }
 
 fn decode_agent_session(row: &SqliteRow) -> AppResult<AgentSession> {
-    Ok(AgentSession {
-        id: decode_agent_session_id(row, "id")?,
-        channel_id: decode_channel_id(row, "channel_id")?,
-        agent_user_id: decode_agent_user_id(row, "agent_user_id")?,
-        provider_session_id: row.try_get("provider_session_id").map_err(AppError::from)?,
-        status: decode_agent_session_status(row, "status")?,
-        last_delivered_seq: decode_delivery_cursor(decode_i64(row, "last_delivered_seq")?)?,
-        last_completed_turn_seq: decode_optional_sequence(row, "last_completed_turn_seq")?,
-        created_at: decode_timestamp(row, "created_at")?,
-        updated_at: decode_timestamp(row, "updated_at")?,
-    })
+    AgentSession::new(
+        decode_agent_session_id(row, "id")?,
+        decode_channel_id(row, "channel_id")?,
+        decode_agent_user_id(row, "agent_user_id")?,
+        row.try_get("provider_session_id").map_err(AppError::from)?,
+        decode_agent_session_status(row, "status")?,
+        decode_delivery_cursor(decode_i64(row, "last_delivered_message_seq")?)?,
+        decode_delivery_cursor(decode_i64(row, "last_processed_activity_seq")?)?,
+        decode_optional_sequence(row, "last_completed_turn_seq")?,
+        decode_timestamp(row, "created_at")?,
+        decode_timestamp(row, "updated_at")?,
+    )
 }
 
 fn decode_agent_job(row: &SqliteRow) -> AppResult<AgentJob> {
@@ -2357,17 +2613,23 @@ fn decode_agent_job(row: &SqliteRow) -> AppResult<AgentJob> {
         .map(|failure_json| serde_json::from_str(failure_json).map_err(|_| AppError::internal()))
         .transpose()?;
 
-    Ok(AgentJob {
-        id: decode_agent_job_id(row, "id")?,
-        agent_session_id: decode_agent_session_id(row, "agent_session_id")?,
-        trigger_event_seq: decode_sequence(decode_i64(row, "trigger_event_seq")?)?,
-        status: decode_agent_job_status(row, "status")?,
-        attempt_count: decode_attempt_count(row, "attempt_count")?,
+    let delivery_reasons: DeliveryReasons =
+        serde_json::from_str(&decode_string(row, "delivery_reasons")?)
+            .map_err(|_| AppError::internal())?;
+    AgentJob::new(
+        decode_agent_job_id(row, "id")?,
+        decode_agent_session_id(row, "agent_session_id")?,
+        decode_sequence(decode_i64(row, "delivery_through_seq")?)?,
+        delivery_reasons,
+        decode_optional_sequence(row, "bootstrap_history_through_seq")?,
+        decode_timestamp(row, "eligible_at")?,
+        decode_agent_job_status(row, "status")?,
+        decode_attempt_count(row, "attempt_count")?,
         failure,
-        started_at: decode_optional_timestamp(row, "started_at")?,
-        finished_at: decode_optional_timestamp(row, "finished_at")?,
-        created_at: decode_timestamp(row, "created_at")?,
-    })
+        decode_optional_timestamp(row, "started_at")?,
+        decode_optional_timestamp(row, "finished_at")?,
+        decode_timestamp(row, "created_at")?,
+    )
 }
 
 fn decode_channel_id(row: &SqliteRow, column: &str) -> AppResult<ChannelId> {
@@ -2591,7 +2853,8 @@ mod tests {
 
     use super::*;
     use crate::domain::{
-        AgentFailureCode, ChannelEventType, MessageEventPayload, TurnStartedEventPayload,
+        AgentFailureCode, ChannelEventType, DeliveryReason, DeliveryReasons, MessageEventPayload,
+        TurnStartedEventPayload,
     };
 
     #[test]
@@ -3018,7 +3281,7 @@ mod tests {
                 payload: ChannelEventPayload::TurnStarted(TurnStartedEventPayload {
                     agent_session_id: session.id,
                     agent_job_id: AgentJobId::new(),
-                    trigger_event_seq: message.seq,
+                    delivery_through_seq: message.seq,
                 }),
                 created_at: timestamp(5),
             },
@@ -3047,7 +3310,7 @@ mod tests {
         let unchanged = get_agent_session(&pool, channel.id, agent.id)
             .await
             .expect("session should remain readable");
-        assert_eq!(unchanged.last_delivered_seq, 0);
+        assert_eq!(unchanged.last_delivered_message_seq, 0);
 
         let mut transaction = pool.begin().await.expect("transaction should begin");
         assert!(
@@ -3070,12 +3333,12 @@ mod tests {
         let advanced = get_agent_session(&pool, channel.id, agent.id)
             .await
             .expect("session should remain readable");
-        assert_eq!(advanced.last_delivered_seq, message.seq);
+        assert_eq!(advanced.last_delivered_message_seq, message.seq);
         assert_eq!(
             list_prepared_turn_context_messages(&pool, &advanced, 32_000, 256 * 1024, 1_024)
                 .await
                 .expect("context messages should list"),
-            Vec::<PreparedTurnContextMessage>::new(),
+            Vec::<PreparedDeliveryContextMessage>::new(),
             "the delivered message is not repeated after the cursor advances"
         );
     }
@@ -3271,7 +3534,10 @@ mod tests {
         .await
         .expect("accepted prompt should move the message cursor")
         .expect("the prepared turn contained one message");
-        assert_eq!(accepted.session.last_delivered_seq, prompt_message.seq);
+        assert_eq!(
+            accepted.session.last_delivered_message_seq,
+            prompt_message.seq
+        );
         let tool_event = append_running_agent_tool_lifecycle(
             &pool,
             &running,
@@ -3408,7 +3674,7 @@ mod tests {
         .await
         .expect("resumed input should acknowledge")
         .expect("current prompt is a message");
-        assert_eq!(accepted.session.last_delivered_seq, prompt.seq);
+        assert_eq!(accepted.session.last_delivered_message_seq, prompt.seq);
 
         let rebuilt = rebuild_running_agent_session(&pool, &running, timestamp(10))
             .await
@@ -3418,7 +3684,7 @@ mod tests {
         assert_eq!(rebuilt.session.status, AgentSessionStatus::Running);
         assert_eq!(rebuilt.session.provider_session_id, None);
         assert_eq!(
-            rebuilt.session.last_delivered_seq, 0,
+            rebuilt.session.last_delivered_message_seq, 0,
             "a fresh provider cannot inherit an acknowledged resume cursor"
         );
         assert!(matches!(
@@ -3426,7 +3692,7 @@ mod tests {
             ChannelEventPayload::SessionRebuilt(ref payload)
                 if payload.agent_session_id == session.id
                     && payload.agent_job_id == queued_job.id
-                    && payload.trigger_event_seq == prompt.seq
+                    && payload.delivery_through_seq == prompt.seq
         ));
 
         let durable_session = get_agent_session_by_id(&pool, session.id)
@@ -3434,7 +3700,7 @@ mod tests {
             .expect("session should remain readable");
         assert_eq!(durable_session.status, AgentSessionStatus::Running);
         assert_eq!(durable_session.provider_session_id, None);
-        assert_eq!(durable_session.last_delivered_seq, 0);
+        assert_eq!(durable_session.last_delivered_message_seq, 0);
         assert_eq!(
             list_prepared_turn_context_messages(
                 &pool,
@@ -3561,7 +3827,7 @@ mod tests {
     async fn insert_queued_job(
         pool: &SqlitePool,
         agent_session_id: AgentSessionId,
-        trigger_event_seq: u64,
+        delivery_through_seq: u64,
         timestamp_second: u32,
     ) -> AgentJob {
         let mut transaction = pool.begin().await.expect("transaction should begin");
@@ -3570,7 +3836,10 @@ mod tests {
             &NewQueuedAgentJob {
                 id: AgentJobId::new(),
                 agent_session_id,
-                trigger_event_seq,
+                delivery_through_seq,
+                delivery_reasons: DeliveryReasons::single(DeliveryReason::Messages),
+                bootstrap_history_through_seq: None,
+                eligible_at: timestamp(timestamp_second),
                 created_at: timestamp(timestamp_second),
             },
         )
@@ -3629,7 +3898,8 @@ mod tests {
         assert_eq!(session.agent_user_id, invitation.agent_user_id);
         assert_eq!(session.id, invitation.agent_session_id);
         assert_eq!(session.status, AgentSessionStatus::Idle);
-        assert_eq!(session.last_delivered_seq, 0);
+        assert_eq!(session.last_delivered_message_seq, 0);
+        assert_eq!(session.last_processed_activity_seq, 0);
         assert_eq!(session.last_completed_turn_seq, None);
         assert_eq!(session.provider_session_id, None);
         assert_eq!(session.created_at, invitation.joined_at);

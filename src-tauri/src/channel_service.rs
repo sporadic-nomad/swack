@@ -10,10 +10,10 @@ use sqlx::SqlitePool;
 use crate::{
     app_state::AppState,
     domain::{
-        AgentJobId, AgentSessionId, AppError, AppResult, Channel, ChannelEventId,
-        ChannelEventPayload, ChannelId, CreateChannelRequest, CreateChannelResponse,
-        CreateDirectMessageRequest, CreateDirectMessageResponse, DeleteChannelRequest,
-        DeleteChannelResponse, EventAuthorType, GetAgentSessionRequest, GetAgentSessionResponse,
+        AgentSessionId, AppError, AppResult, Channel, ChannelEventId, ChannelEventPayload,
+        ChannelId, CreateChannelRequest, CreateChannelResponse, CreateDirectMessageRequest,
+        CreateDirectMessageResponse, DeleteChannelRequest, DeleteChannelResponse, DeliveryReason,
+        EventAuthorType, GetAgentSessionRequest, GetAgentSessionResponse,
         InviteAgentToChannelRequest, InviteAgentToChannelResponse, ListChannelEventsRequest,
         ListChannelEventsResponse, ListChannelsRequest, ListChannelsResponse, MessageEventPayload,
         PostChannelMessageRequest, PostChannelMessageResponse, RetryAgentJobRequest,
@@ -25,7 +25,7 @@ use crate::{
     },
     repositories::{
         self, CanonicalWorkingDirectory, DirectMessageCreation, NewAgentInvitation, NewChannel,
-        NewChannelEvent, NewDirectMessage, NewQueuedAgentJob,
+        NewChannelEvent, NewDirectMessage,
     },
     runtime::WorkerNotifier,
 };
@@ -404,7 +404,7 @@ impl<'a> ChannelService<'a> {
         })
     }
 
-    /// Persists one local-user message and jobs for only its explicit agent targets.
+    /// Persists one local-user message and coalesces it to every active agent.
     ///
     /// Availability is checked before any input or durable-state validation.
     /// Once available, the channel and every target invitation are validated in
@@ -432,13 +432,13 @@ impl<'a> ChannelService<'a> {
             .await
             .map_err(AppError::from)?;
 
-        repositories::validate_direct_message_targets(
+        repositories::validate_direct_message_addresses(
             &mut transaction,
             input.channel_id,
             &input.payload.addressed_agent_user_ids,
         )
         .await?;
-        let target_session_ids = repositories::validate_channel_targets_and_get_session_ids(
+        repositories::validate_channel_addresses(
             &mut transaction,
             input.channel_id,
             &input.payload.addressed_agent_user_ids,
@@ -456,21 +456,25 @@ impl<'a> ChannelService<'a> {
             },
         )
         .await?;
-        let mut jobs = Vec::with_capacity(target_session_ids.len());
-        for agent_session_id in target_session_ids {
-            jobs.push(
-                repositories::insert_queued_agent_job(
-                    &mut transaction,
-                    &NewQueuedAgentJob {
-                        id: AgentJobId::new(),
-                        agent_session_id,
-                        trigger_event_seq: event.seq,
-                        created_at: created_at.clone(),
-                    },
-                )
-                .await?,
-            );
-        }
+        // A local post resets the autonomous-message ceiling atomically with
+        // its all-participant delivery snapshot.
+        sqlx::query(
+            "UPDATE channels SET consecutive_agent_message_count = 0, updated_at = ? WHERE id = ?",
+        )
+        .bind(created_at.as_datetime())
+        .bind(input.channel_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+        let jobs = repositories::append_activity_and_coalesce_deliveries(
+            &mut transaction,
+            &event,
+            DeliveryReason::Messages,
+            &created_at,
+            None,
+            None,
+        )
+        .await?;
 
         let mut changes = PostCommitChanges::default();
         changes.record_channel_event(event.clone());
@@ -528,7 +532,7 @@ impl<'a> ChannelService<'a> {
         let input = PostChannelMessageInput::from_request(request)?;
         let created_at = Timestamp::now()?;
         let mut transaction = self.pool.begin().await.map_err(AppError::from)?;
-        let target_session_ids = repositories::validate_channel_targets_and_get_session_ids(
+        repositories::validate_channel_addresses(
             &mut transaction,
             input.channel_id,
             &input.payload.addressed_agent_user_ids,
@@ -549,21 +553,15 @@ impl<'a> ChannelService<'a> {
             },
         )
         .await?;
-        let mut jobs = Vec::with_capacity(target_session_ids.len());
-        for agent_session_id in target_session_ids {
-            jobs.push(
-                repositories::insert_queued_agent_job(
-                    &mut transaction,
-                    &NewQueuedAgentJob {
-                        id: AgentJobId::new(),
-                        agent_session_id,
-                        trigger_event_seq: event.seq,
-                        created_at: created_at.clone(),
-                    },
-                )
-                .await?,
-            );
-        }
+        let jobs = repositories::append_activity_and_coalesce_deliveries(
+            &mut transaction,
+            &event,
+            DeliveryReason::Messages,
+            &created_at,
+            None,
+            None,
+        )
+        .await?;
         transaction.commit().await.map_err(AppError::from)?;
 
         Ok(PostChannelMessageResponse { event, jobs })
@@ -580,7 +578,7 @@ impl PostChannelMessageInput {
     fn from_request(request: PostChannelMessageRequest) -> AppResult<Self> {
         let payload = MessageEventPayload {
             text: request.text.trim().to_owned(),
-            addressed_agent_user_ids: request.target_agent_user_ids,
+            addressed_agent_user_ids: request.addressed_agent_user_ids,
         };
 
         // V1 rejects duplicate explicit targets instead of silently changing a
@@ -835,8 +833,8 @@ mod tests {
 
     use super::*;
     use crate::domain::{
-        AgentFailureCode, AgentJob, AgentJobStatus, AgentSessionStatus, AgentUser, AgentUserId,
-        AppErrorCode, ChannelEventPayload, ChannelEventType, CodexAvailability,
+        AgentFailureCode, AgentJob, AgentJobId, AgentJobStatus, AgentSessionStatus, AgentUser,
+        AgentUserId, AppErrorCode, ChannelEventPayload, ChannelEventType, CodexAvailability,
         CodexUnavailableReason, CreateDirectMessageRequest, DeleteChannelRequest, EventAuthorType,
         EventPageDirection, EventPageRequest, GetAgentSessionRequest, ListChannelEventsRequest,
         MessageEventPayload, Provider, RetryAgentJobRequest, SanitizedFailure,
@@ -1202,7 +1200,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: channel.id,
                     text: "The completed turn can be removed.".to_owned(),
-                    target_agent_user_ids: vec![agent.id],
+                    addressed_agent_user_ids: vec![agent.id],
                 },
             )
             .await
@@ -1320,7 +1318,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: channel.id,
                     text: "Please review this change.".to_owned(),
-                    target_agent_user_ids: vec![agent.id],
+                    addressed_agent_user_ids: vec![agent.id],
                 },
             )
             .await
@@ -1439,7 +1437,7 @@ mod tests {
                     PostChannelMessageRequest {
                         channel_id: first.channel.channel.id,
                         text: "This must dispatch.".to_owned(),
-                        target_agent_user_ids: Vec::new(),
+                        addressed_agent_user_ids: Vec::new(),
                     },
                 )
                 .await
@@ -1453,7 +1451,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: first.channel.channel.id,
                     text: "Please review this change.".to_owned(),
-                    target_agent_user_ids: vec![agent.id],
+                    addressed_agent_user_ids: vec![agent.id],
                 },
             )
             .await
@@ -1665,7 +1663,7 @@ mod tests {
             ChannelEventPayload::TurnStarted(TurnStartedEventPayload {
                 agent_session_id: invited.session.id,
                 agent_job_id: AgentJobId::new(),
-                trigger_event_seq: local_message.seq,
+                delivery_through_seq: local_message.seq,
             }),
         )
         .await;
@@ -1843,7 +1841,7 @@ mod tests {
         assert_eq!(invited.session.agent_user_id, agent_user.id);
         assert_eq!(invited.session.provider_session_id, None);
         assert_eq!(invited.session.status, AgentSessionStatus::Idle);
-        assert_eq!(invited.session.last_delivered_seq, 0);
+        assert_eq!(invited.session.last_delivered_message_seq, 0);
         assert_eq!(invited.session.last_completed_turn_seq, None);
         assert_eq!(invited.session.created_at, invited.member.joined_at);
         assert_eq!(invited.session.updated_at, invited.member.joined_at);
@@ -1916,7 +1914,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: channel.id,
                     text: "  Please investigate the failing check.  ".to_owned(),
-                    target_agent_user_ids: vec![second_agent.id, first_agent.id],
+                    addressed_agent_user_ids: vec![second_agent.id, first_agent.id],
                 },
             )
             .await
@@ -1943,7 +1941,7 @@ mod tests {
             "job order must match the explicit target order retained in the audit payload"
         );
         for job in &response.jobs {
-            assert_eq!(job.trigger_event_seq, response.event.seq);
+            assert_eq!(job.delivery_through_seq, response.event.seq);
             assert_eq!(job.status, crate::domain::AgentJobStatus::Queued);
             assert_eq!(job.attempt_count, 0);
             assert_eq!(job.failure, None);
@@ -2015,7 +2013,7 @@ mod tests {
                     PostChannelMessageRequest {
                         channel_id: channel.id,
                         text: "Please investigate this.".to_owned(),
-                        target_agent_user_ids: vec![invited_agent.id, uninvited_agent.id],
+                        addressed_agent_user_ids: vec![invited_agent.id, uninvited_agent.id],
                     },
                 )
                 .await
@@ -2076,7 +2074,7 @@ mod tests {
                     PostChannelMessageRequest {
                         channel_id: channel.id,
                         text: "Please review this.".to_owned(),
-                        target_agent_user_ids: vec![agent.id, agent.id],
+                        addressed_agent_user_ids: vec![agent.id, agent.id],
                     },
                 )
                 .await
@@ -2122,7 +2120,7 @@ mod tests {
                     PostChannelMessageRequest {
                         channel_id: channel.id,
                         text: "   ".to_owned(),
-                        target_agent_user_ids: vec![AgentUserId::new()],
+                        addressed_agent_user_ids: vec![AgentUserId::new()],
                     },
                 )
                 .await
@@ -2161,7 +2159,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: channel.id,
                     text: "\n  An ordinary human-only note.  \t".to_owned(),
-                    target_agent_user_ids: Vec::new(),
+                    addressed_agent_user_ids: Vec::new(),
                 },
             )
             .await
@@ -2250,7 +2248,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: channel.id,
                     text: "First deferred message".to_owned(),
-                    target_agent_user_ids: vec![agent.id],
+                    addressed_agent_user_ids: vec![agent.id],
                 },
                 &first_deferred_barrier,
             ),
@@ -2259,7 +2257,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: channel.id,
                     text: "Second deferred message".to_owned(),
-                    target_agent_user_ids: vec![agent.id],
+                    addressed_agent_user_ids: vec![agent.id],
                 },
                 &second_deferred_barrier,
             )
@@ -2301,7 +2299,7 @@ mod tests {
                         PostChannelMessageRequest {
                             channel_id: channel.id,
                             text: "First concurrent message".to_owned(),
-                            target_agent_user_ids: vec![agent.id],
+                            addressed_agent_user_ids: vec![agent.id],
                         },
                     )
                     .await
@@ -2314,7 +2312,7 @@ mod tests {
                         PostChannelMessageRequest {
                             channel_id: channel.id,
                             text: "Second concurrent message".to_owned(),
-                            target_agent_user_ids: vec![agent.id],
+                            addressed_agent_user_ids: vec![agent.id],
                         },
                     )
                     .await
@@ -2336,11 +2334,11 @@ mod tests {
         assert_eq!(second_response.jobs.len(), 1);
         assert_ne!(first_response.jobs[0].id, second_response.jobs[0].id);
         assert_eq!(
-            first_response.jobs[0].trigger_event_seq,
+            first_response.jobs[0].delivery_through_seq,
             first_response.event.seq
         );
         assert_eq!(
-            second_response.jobs[0].trigger_event_seq,
+            second_response.jobs[0].delivery_through_seq,
             second_response.event.seq
         );
 
@@ -2494,7 +2492,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: channel.id,
                     text: "First active turn".to_owned(),
-                    target_agent_user_ids: vec![first_agent.id],
+                    addressed_agent_user_ids: vec![first_agent.id],
                 },
             )
             .await
@@ -2509,7 +2507,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: channel.id,
                     text: "Second active turn".to_owned(),
-                    target_agent_user_ids: vec![second_agent.id],
+                    addressed_agent_user_ids: vec![second_agent.id],
                 },
             )
             .await
@@ -2524,7 +2522,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: channel.id,
                     text: "Later queued turn".to_owned(),
-                    target_agent_user_ids: vec![first_agent.id],
+                    addressed_agent_user_ids: vec![first_agent.id],
                 },
             )
             .await
@@ -2739,7 +2737,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: channel.id,
                     text: "Retry me".to_owned(),
-                    target_agent_user_ids: vec![agent.id],
+                    addressed_agent_user_ids: vec![agent.id],
                 },
             )
             .await
@@ -2754,7 +2752,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: channel.id,
                     text: "Wait behind the retry".to_owned(),
-                    target_agent_user_ids: vec![agent.id],
+                    addressed_agent_user_ids: vec![agent.id],
                 },
             )
             .await
@@ -2788,7 +2786,10 @@ mod tests {
             .expect("a failed job should be deliberately retryable");
         assert_eq!(retried.job.id, failed_job.id);
         assert_eq!(retried.job.agent_session_id, failed_job.agent_session_id);
-        assert_eq!(retried.job.trigger_event_seq, failed_job.trigger_event_seq);
+        assert_eq!(
+            retried.job.delivery_through_seq,
+            failed_job.delivery_through_seq
+        );
         assert_eq!(retried.job.created_at, failed_job.created_at);
         assert_eq!(retried.job.status, AgentJobStatus::Queued);
         assert_eq!(retried.job.attempt_count, failed_job.attempt_count + 1);
@@ -2850,7 +2851,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: channel.id,
                     text: "Exercise every retry state".to_owned(),
-                    target_agent_user_ids: agents.iter().map(|(agent, _)| agent.id).collect(),
+                    addressed_agent_user_ids: agents.iter().map(|(agent, _)| agent.id).collect(),
                 },
             )
             .await
@@ -3016,7 +3017,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: channel.id,
                     text: "Persist this before notifying anyone.".to_owned(),
-                    target_agent_user_ids: vec![second_agent.id, first_agent.id],
+                    addressed_agent_user_ids: vec![second_agent.id, first_agent.id],
                 },
             )
             .await
@@ -3109,7 +3110,7 @@ mod tests {
                     PostChannelMessageRequest {
                         channel_id: channel.id,
                         text: "Do not notify this failed post.".to_owned(),
-                        target_agent_user_ids: vec![invited_agent.id, AgentUserId::new()],
+                        addressed_agent_user_ids: vec![invited_agent.id, AgentUserId::new()],
                     },
                 )
                 .await
@@ -3166,7 +3167,7 @@ mod tests {
                 PostChannelMessageRequest {
                     channel_id: channel.id,
                     text: "Retry this job.".to_owned(),
-                    target_agent_user_ids: vec![agent.id],
+                    addressed_agent_user_ids: vec![agent.id],
                 },
             )
             .await

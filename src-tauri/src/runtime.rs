@@ -527,22 +527,25 @@ async fn invoke_adapter_attempt(
     worker: WorkerIdentity,
     claim: &ClaimedAgentJob,
 ) -> AppResult<AdapterAttemptDisposition> {
-    let turn =
-        match turn_context::load_prepared_turn(&dependencies.pool, claim.session.id, claim.job.id)
-            .await
-        {
-            Ok(turn) => turn,
-            Err(error) => {
-                tracing::warn!(
-                    agent_session_id = %claim.session.id,
-                    error_code = ?error.code,
-                    "Unable to load a running agent turn"
-                );
-                return Ok(AdapterAttemptDisposition::Failed(
-                    prepared_turn_load_failure_code(error),
-                ));
-            }
-        };
+    let delivery = match turn_context::load_prepared_delivery(
+        &dependencies.pool,
+        claim.session.id,
+        claim.job.id,
+    )
+    .await
+    {
+        Ok(turn) => turn,
+        Err(error) => {
+            tracing::warn!(
+                agent_session_id = %claim.session.id,
+                error_code = ?error.code,
+                "Unable to load a running agent turn"
+            );
+            return Ok(AdapterAttemptDisposition::Failed(
+                prepared_turn_load_failure_code(error),
+            ));
+        }
+    };
     let (sink, mut events) = AgentEventSink::channel();
     let sink_monitor = sink.monitor();
     let process_supervisor: Arc<dyn TurnProcessSupervisor> =
@@ -550,8 +553,16 @@ async fn invoke_adapter_attempt(
             inner: inner.clone(),
             worker,
         });
-    let expected_last_delivered_seq = turn.message_range.after_sequence;
-    let highest_delivered_seq = turn.highest_delivered_seq;
+    let expected_last_delivered_seq = claim.session.last_delivered_message_seq;
+    let highest_delivered_seq = delivery
+        .delivered_activity
+        .iter()
+        .filter_map(|activity| match activity {
+            crate::domain::PreparedDeliveryActivity::Message(message) => Some(message.sequence),
+            crate::domain::PreparedDeliveryActivity::MemberJoined { .. }
+            | crate::domain::PreparedDeliveryActivity::MemberLeft { .. } => None,
+        })
+        .max();
     // The receiver stays open until every adapter sender drops. This lets the
     // runtime commit ordered tool events that were already emitted when the
     // provider future resolves, while the prompt acknowledgement advances the
@@ -564,7 +575,7 @@ async fn invoke_adapter_attempt(
         let run_turn =
             dependencies
                 .adapter
-                .run_turn(&claim.session, turn, sink, process_supervisor);
+                .run_turn(&claim.session, delivery, sink, process_supervisor);
         tokio::pin!(run_turn);
         let sink_failure = sink_monitor.wait_for_failure();
         tokio::pin!(sink_failure);
@@ -1189,8 +1200,9 @@ mod tests {
         domain::{
             AgentFailureCode, AgentJobId, AgentJobStatus, AgentSession, AgentSessionId,
             AgentSessionStatus, AgentUser, AgentUserId, Channel, ChannelEventId,
-            ChannelEventPayload, ChannelId, EventAuthorType, MessageEventPayload, Provider,
-            SanitizedFailure, ToolStartedEventPayload, TurnFailedEventPayload,
+            ChannelEventPayload, ChannelId, DeliveryReason, DeliveryReasons, EventAuthorType,
+            MessageEventPayload, Provider, SanitizedFailure, ToolStartedEventPayload,
+            TurnFailedEventPayload,
         },
         events::{ChannelEventCreatedEvent, FrontendEventEmission, FrontendEventEmitter},
         repositories::{
@@ -1272,7 +1284,7 @@ mod tests {
         fn run_turn<'a>(
             &'a self,
             session: &'a AgentSession,
-            _turn: crate::domain::PreparedTurn,
+            _turn: crate::domain::PreparedDelivery,
             sink: AgentEventSink,
             _process_supervisor: Arc<dyn TurnProcessSupervisor>,
         ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
@@ -1310,7 +1322,7 @@ mod tests {
     #[derive(Clone, Debug)]
     struct ObservedAdapterCall {
         provider_session_id: Option<String>,
-        turn: crate::domain::PreparedTurn,
+        turn: crate::domain::PreparedDelivery,
     }
 
     struct ScriptedTurn {
@@ -1348,7 +1360,7 @@ mod tests {
         fn run_turn<'a>(
             &'a self,
             session: &'a AgentSession,
-            turn: crate::domain::PreparedTurn,
+            turn: crate::domain::PreparedDelivery,
             sink: AgentEventSink,
             _process_supervisor: Arc<dyn TurnProcessSupervisor>,
         ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
@@ -1394,7 +1406,7 @@ mod tests {
         fn run_turn<'a>(
             &'a self,
             _session: &'a AgentSession,
-            _turn: crate::domain::PreparedTurn,
+            _turn: crate::domain::PreparedDelivery,
             sink: AgentEventSink,
             process_supervisor: Arc<dyn TurnProcessSupervisor>,
         ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
@@ -1422,7 +1434,7 @@ mod tests {
         fn run_turn<'a>(
             &'a self,
             _session: &'a AgentSession,
-            _turn: crate::domain::PreparedTurn,
+            _turn: crate::domain::PreparedDelivery,
             sink: AgentEventSink,
             process_supervisor: Arc<dyn TurnProcessSupervisor>,
         ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
@@ -1907,8 +1919,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(session.status, AgentSessionStatus::Idle);
-        assert_eq!(session.last_delivered_seq, 1);
-        assert_eq!(session.last_completed_turn_seq, Some(job.trigger_event_seq));
+        assert_eq!(session.last_delivered_message_seq, 1);
+        assert_eq!(
+            session.last_completed_turn_seq,
+            Some(job.delivery_through_seq)
+        );
         assert_eq!(
             session.provider_session_id.as_deref(),
             Some("safe-provider-session")
@@ -2223,7 +2238,7 @@ mod tests {
             repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
                 .await
                 .unwrap()
-                .last_delivered_seq,
+                .last_delivered_message_seq,
             1,
             "a valid prompt acknowledgement may advance only the delivery cursor"
         );
@@ -2406,7 +2421,7 @@ mod tests {
             repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
                 .await
                 .unwrap()
-                .last_delivered_seq,
+                .last_delivered_message_seq,
             0
         );
         runtime.shutdown().await;
@@ -2799,9 +2814,14 @@ mod tests {
         assert_eq!(
             observed_calls[0]
                 .turn
-                .messages
+                .delivered_activity
                 .iter()
-                .map(|message| message.text.as_str())
+                .filter_map(|activity| match activity {
+                    crate::domain::PreparedDeliveryActivity::Message(message) => {
+                        Some(message.text.as_str())
+                    }
+                    _ => None,
+                })
                 .collect::<Vec<_>>(),
             vec!["message 1"],
             "the original resume receives only its normal incremental context"
@@ -2809,9 +2829,14 @@ mod tests {
         assert_eq!(
             observed_calls[1]
                 .turn
-                .messages
+                .delivered_activity
                 .iter()
-                .map(|message| message.text.as_str())
+                .filter_map(|activity| match activity {
+                    crate::domain::PreparedDeliveryActivity::Message(message) => {
+                        Some(message.text.as_str())
+                    }
+                    _ => None,
+                })
                 .collect::<Vec<_>>(),
             vec!["durable history", "message 1"],
             "the fresh provider receives the complete durable message transcript"
@@ -2821,7 +2846,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(session.status, AgentSessionStatus::Idle);
-        assert_eq!(session.last_delivered_seq, job.trigger_event_seq);
+        assert_eq!(session.last_delivered_message_seq, job.delivery_through_seq);
         assert_eq!(
             session.provider_session_id.as_deref(),
             Some(replacement_provider_session_id),
@@ -2861,7 +2886,7 @@ mod tests {
             ChannelEventPayload::SessionRebuilt(payload)
                 if payload.agent_session_id == fixture.session.id
                     && payload.agent_job_id == job.id
-                    && payload.trigger_event_seq == job.trigger_event_seq
+                    && payload.delivery_through_seq == job.delivery_through_seq
         ));
         assert_eq!(
             emitter
@@ -2984,7 +3009,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(session.status, AgentSessionStatus::Failed);
-        assert_eq!(session.last_delivered_seq, 0, "stdin was never accepted");
+        assert_eq!(
+            session.last_delivered_message_seq, 0,
+            "stdin was never accepted"
+        );
         let transcript = repositories::list_channel_event_page(
             &fixture.pool,
             fixture.channel.id,
@@ -3107,7 +3135,7 @@ mod tests {
             loop {
                 if repositories::get_agent_session_by_id(pool, session_id)
                     .await
-                    .is_ok_and(|session| session.last_delivered_seq == cursor)
+                    .is_ok_and(|session| session.last_delivered_message_seq == cursor)
                 {
                     return;
                 }
@@ -3304,7 +3332,7 @@ mod tests {
                     payload: ChannelEventPayload::TurnFailed(TurnFailedEventPayload {
                         agent_session_id: self.session.id,
                         agent_job_id: AgentJobId::new(),
-                        trigger_event_seq: 1,
+                        delivery_through_seq: 1,
                         failure: SanitizedFailure::new(AgentFailureCode::ProcessFailed),
                     }),
                     created_at: Timestamp::now().unwrap(),
@@ -3317,7 +3345,7 @@ mod tests {
         async fn set_saved_provider_session_and_cursor(
             &self,
             provider_session_id: &str,
-            last_delivered_seq: u64,
+            last_delivered_message_seq: u64,
         ) {
             let session = repositories::get_agent_session_by_id(&self.pool, self.session.id)
                 .await
@@ -3337,12 +3365,12 @@ mod tests {
             )
             .await
             .unwrap());
-            if last_delivered_seq != 0 {
+            if last_delivered_message_seq != 0 {
                 assert!(repositories::advance_agent_session_delivery_cursor(
                     &mut transaction,
                     session.id,
-                    session.last_delivered_seq,
-                    last_delivered_seq,
+                    session.last_delivered_message_seq,
+                    last_delivered_message_seq,
                     &updated_at,
                 )
                 .await
@@ -3379,7 +3407,10 @@ mod tests {
                 &NewQueuedAgentJob {
                     id: AgentJobId::new(),
                     agent_session_id: session_id,
-                    trigger_event_seq: trigger_sequence.min(event.seq),
+                    delivery_through_seq: trigger_sequence.min(event.seq),
+                    delivery_reasons: DeliveryReasons::single(DeliveryReason::Messages),
+                    bootstrap_history_through_seq: None,
+                    eligible_at: Timestamp::now().unwrap(),
                     created_at: Timestamp::now().unwrap(),
                 },
             )

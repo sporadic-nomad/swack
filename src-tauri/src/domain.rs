@@ -199,7 +199,7 @@ pub enum AgentSessionStatus {
     NeedsRebuild,
 }
 
-/// The durable state of one explicitly requested agent turn.
+/// The durable state of one coalesced agent delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentJobStatus {
@@ -209,6 +209,86 @@ pub enum AgentJobStatus {
     Completed,
     Interrupted,
     Failed,
+}
+
+/// One canonical reason why a session has pending delivery work.
+///
+/// This is deliberately closed. Persisted work must never acquire an
+/// application-defined fallback meaning when a newer client or database value
+/// is encountered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryReason {
+    Messages,
+    MembershipChanged,
+    Joined,
+}
+
+/// A nonempty, duplicate-free set of coalesced delivery reasons.
+///
+/// The internal order is canonical so equivalent sets serialize identically.
+/// SQLite also enforces this shape for raw writers, while this type protects
+/// every Rust DTO and repository boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct DeliveryReasons(Vec<DeliveryReason>);
+
+impl DeliveryReasons {
+    /// Creates a validated reason set from one or more distinct reasons.
+    pub fn new(reasons: impl IntoIterator<Item = DeliveryReason>) -> AppResult<Self> {
+        let mut reasons = reasons.into_iter().collect::<Vec<_>>();
+        reasons.sort_unstable();
+
+        if reasons.is_empty() || reasons.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(AppError::validation_with_message(
+                "The delivery reasons are invalid.",
+            ));
+        }
+
+        Ok(Self(reasons))
+    }
+
+    /// Creates a reason set containing exactly one delivery cause.
+    pub fn single(reason: DeliveryReason) -> Self {
+        Self(vec![reason])
+    }
+
+    /// Returns whether this set contains one canonical delivery cause.
+    pub fn contains(&self, reason: DeliveryReason) -> bool {
+        self.0.binary_search(&reason).is_ok()
+    }
+
+    /// Returns the canonical reason values for persistence or prompt rendering.
+    pub fn as_slice(&self) -> &[DeliveryReason] {
+        &self.0
+    }
+
+    /// Returns the validated union of two delivery-reason sets.
+    pub fn union(&self, other: &Self) -> Self {
+        let mut reasons = self.0.clone();
+        reasons.extend(other.0.iter().copied());
+        reasons.sort_unstable();
+        reasons.dedup();
+        Self(reasons)
+    }
+}
+
+impl TryFrom<Vec<DeliveryReason>> for DeliveryReasons {
+    type Error = AppError;
+
+    fn try_from(reasons: Vec<DeliveryReason>) -> Result<Self, Self::Error> {
+        Self::new(reasons)
+    }
+}
+
+impl<'de> Deserialize<'de> for DeliveryReasons {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Vec::<DeliveryReason>::deserialize(deserializer)
+            .and_then(|reasons| Self::try_from(reasons).map_err(de::Error::custom))
+    }
 }
 
 /// The sanitized outcome of a compact tool lifecycle event.
@@ -431,7 +511,7 @@ pub struct ToolFinishedEventPayload {
 pub struct TurnStartedEventPayload {
     pub agent_session_id: AgentSessionId,
     pub agent_job_id: AgentJobId,
-    pub trigger_event_seq: u64,
+    pub delivery_through_seq: u64,
 }
 
 /// A notification that an agent turn completed successfully.
@@ -439,7 +519,7 @@ pub struct TurnStartedEventPayload {
 pub struct TurnFinishedEventPayload {
     pub agent_session_id: AgentSessionId,
     pub agent_job_id: AgentJobId,
-    pub trigger_event_seq: u64,
+    pub delivery_through_seq: u64,
 }
 
 /// A notification that an agent turn failed with a safe failure summary.
@@ -447,7 +527,7 @@ pub struct TurnFinishedEventPayload {
 pub struct TurnFailedEventPayload {
     pub agent_session_id: AgentSessionId,
     pub agent_job_id: AgentJobId,
-    pub trigger_event_seq: u64,
+    pub delivery_through_seq: u64,
     pub failure: SanitizedFailure,
 }
 
@@ -456,7 +536,7 @@ pub struct TurnFailedEventPayload {
 pub struct TurnInterruptedEventPayload {
     pub agent_session_id: AgentSessionId,
     pub agent_job_id: AgentJobId,
-    pub trigger_event_seq: u64,
+    pub delivery_through_seq: u64,
 }
 
 /// A notification that a missing Codex provider session was rebuilt from transcript history.
@@ -464,7 +544,7 @@ pub struct TurnInterruptedEventPayload {
 pub struct SessionRebuiltEventPayload {
     pub agent_session_id: AgentSessionId,
     pub agent_job_id: AgentJobId,
-    pub trigger_event_seq: u64,
+    pub delivery_through_seq: u64,
 }
 
 /// The complete, closed set of body JSON shapes allowed in the V1 transcript.
@@ -532,14 +612,18 @@ impl ChannelEventPayload {
                 validate_compact_tool_text(&payload.tool_name)?;
                 validate_compact_tool_text(&payload.label)
             }
-            Self::TurnStarted(payload) => validate_trigger_sequence(payload.trigger_event_seq),
-            Self::TurnFinished(payload) => validate_trigger_sequence(payload.trigger_event_seq),
+            Self::TurnStarted(payload) => validate_delivery_sequence(payload.delivery_through_seq),
+            Self::TurnFinished(payload) => validate_delivery_sequence(payload.delivery_through_seq),
             Self::TurnFailed(payload) => {
-                validate_trigger_sequence(payload.trigger_event_seq)?;
+                validate_delivery_sequence(payload.delivery_through_seq)?;
                 payload.failure.validate()
             }
-            Self::TurnInterrupted(payload) => validate_trigger_sequence(payload.trigger_event_seq),
-            Self::SessionRebuilt(payload) => validate_trigger_sequence(payload.trigger_event_seq),
+            Self::TurnInterrupted(payload) => {
+                validate_delivery_sequence(payload.delivery_through_seq)
+            }
+            Self::SessionRebuilt(payload) => {
+                validate_delivery_sequence(payload.delivery_through_seq)
+            }
         }
     }
 }
@@ -611,7 +695,7 @@ impl ChannelEvent {
 }
 
 /// The durable Codex context and lifecycle state for one invited agent user.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AgentSession {
     pub id: AgentSessionId,
     pub channel_id: ChannelId,
@@ -619,18 +703,113 @@ pub struct AgentSession {
     #[serde(skip)]
     pub(crate) provider_session_id: Option<String>,
     pub status: AgentSessionStatus,
-    pub last_delivered_seq: u64,
+    /// The last canonical chat message the provider accepted for this session.
+    pub last_delivered_message_seq: u64,
+    /// The last canonical activity item the provider accepted for this session.
+    ///
+    /// Unlike the message cursor, this advances for membership-only updates.
+    pub last_processed_activity_seq: u64,
     pub last_completed_turn_seq: Option<u64>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
 
-/// One durable request to run an invited agent user's Codex turn.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl AgentSession {
+    /// Builds a session only when both durable cursors remain ordered.
+    pub fn new(
+        id: AgentSessionId,
+        channel_id: ChannelId,
+        agent_user_id: AgentUserId,
+        provider_session_id: Option<String>,
+        status: AgentSessionStatus,
+        last_delivered_message_seq: u64,
+        last_processed_activity_seq: u64,
+        last_completed_turn_seq: Option<u64>,
+        created_at: Timestamp,
+        updated_at: Timestamp,
+    ) -> AppResult<Self> {
+        let session = Self {
+            id,
+            channel_id,
+            agent_user_id,
+            provider_session_id,
+            status,
+            last_delivered_message_seq,
+            last_processed_activity_seq,
+            last_completed_turn_seq,
+            created_at,
+            updated_at,
+        };
+        session.validate()?;
+        Ok(session)
+    }
+
+    /// Validates the cursor relationships guaranteed by the durable schema.
+    pub fn validate(&self) -> AppResult<()> {
+        if self.last_delivered_message_seq > self.last_processed_activity_seq
+            || self
+                .last_completed_turn_seq
+                .is_some_and(|sequence| sequence > self.last_processed_activity_seq)
+        {
+            return Err(AppError::validation_with_message(
+                "The session cursors are invalid.",
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct AgentSessionWire {
+    id: AgentSessionId,
+    channel_id: ChannelId,
+    agent_user_id: AgentUserId,
+    #[serde(default)]
+    provider_session_id: Option<String>,
+    status: AgentSessionStatus,
+    last_delivered_message_seq: u64,
+    last_processed_activity_seq: u64,
+    last_completed_turn_seq: Option<u64>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+}
+
+impl<'de> Deserialize<'de> for AgentSession {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = AgentSessionWire::deserialize(deserializer)?;
+        Self::new(
+            wire.id,
+            wire.channel_id,
+            wire.agent_user_id,
+            wire.provider_session_id,
+            wire.status,
+            wire.last_delivered_message_seq,
+            wire.last_processed_activity_seq,
+            wire.last_completed_turn_seq,
+            wire.created_at,
+            wire.updated_at,
+        )
+        .map_err(de::Error::custom)
+    }
+}
+
+/// One durable coalesced delivery for an invited agent session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AgentJob {
     pub id: AgentJobId,
     pub agent_session_id: AgentSessionId,
-    pub trigger_event_seq: u64,
+    /// The latest canonical activity sequence covered by this delivery.
+    pub delivery_through_seq: u64,
+    /// The coalesced causes represented by this delivery.
+    pub delivery_reasons: DeliveryReasons,
+    /// The message boundary that is historical bootstrap context for a joined session.
+    pub bootstrap_history_through_seq: Option<u64>,
+    /// The durable quiet-window deadline after which this delivery may run.
+    pub eligible_at: Timestamp,
     pub status: AgentJobStatus,
     pub attempt_count: u32,
     pub failure: Option<SanitizedFailure>,
@@ -639,68 +818,355 @@ pub struct AgentJob {
     pub created_at: Timestamp,
 }
 
-/// Provider-neutral immutable input for one agent turn.
-///
-/// This is deliberately an internal Rust value rather than a command DTO. The
-/// runtime creates it from durable state immediately before a provider turn,
-/// and adapters receive the rendered prompt through their stdin path.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedTurn {
-    pub session_id: AgentSessionId,
-    pub channel: PreparedTurnChannel,
-    pub agent: PreparedTurnAgent,
-    pub trigger_event_seq: u64,
-    pub message_range: PreparedTurnMessageRange,
-    /// The message sequence that may safely become this session's delivery cursor.
-    ///
-    /// It is `None` when the turn has no newly delivered chat messages. It
-    /// never represents a lifecycle or tool event.
-    pub highest_delivered_seq: Option<u64>,
-    pub messages: Vec<PreparedTurnMessage>,
+impl AgentJob {
+    /// Builds one coalesced delivery after validating its durable range rules.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: AgentJobId,
+        agent_session_id: AgentSessionId,
+        delivery_through_seq: u64,
+        delivery_reasons: DeliveryReasons,
+        bootstrap_history_through_seq: Option<u64>,
+        eligible_at: Timestamp,
+        status: AgentJobStatus,
+        attempt_count: u32,
+        failure: Option<SanitizedFailure>,
+        started_at: Option<Timestamp>,
+        finished_at: Option<Timestamp>,
+        created_at: Timestamp,
+    ) -> AppResult<Self> {
+        let job = Self {
+            id,
+            agent_session_id,
+            delivery_through_seq,
+            delivery_reasons,
+            bootstrap_history_through_seq,
+            eligible_at,
+            status,
+            attempt_count,
+            failure,
+            started_at,
+            finished_at,
+            created_at,
+        };
+        job.validate()?;
+        Ok(job)
+    }
+
+    /// Validates the high-water sequence and joined-history relationship.
+    pub fn validate(&self) -> AppResult<()> {
+        validate_delivery_sequence(self.delivery_through_seq)?;
+        if self
+            .bootstrap_history_through_seq
+            .is_some_and(|sequence| sequence == 0 || sequence >= self.delivery_through_seq)
+            || (self.bootstrap_history_through_seq.is_some()
+                && !self.delivery_reasons.contains(DeliveryReason::Joined))
+        {
+            return Err(AppError::validation_with_message(
+                "The delivery range is invalid.",
+            ));
+        }
+        if let Some(failure) = &self.failure {
+            failure.validate()?;
+        }
+
+        Ok(())
+    }
 }
 
-/// Durable channel metadata supplied to a provider-neutral prepared turn.
+#[derive(Deserialize)]
+struct AgentJobWire {
+    id: AgentJobId,
+    agent_session_id: AgentSessionId,
+    delivery_through_seq: u64,
+    delivery_reasons: DeliveryReasons,
+    bootstrap_history_through_seq: Option<u64>,
+    eligible_at: Timestamp,
+    status: AgentJobStatus,
+    attempt_count: u32,
+    failure: Option<SanitizedFailure>,
+    started_at: Option<Timestamp>,
+    finished_at: Option<Timestamp>,
+    created_at: Timestamp,
+}
+
+impl<'de> Deserialize<'de> for AgentJob {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = AgentJobWire::deserialize(deserializer)?;
+        Self::new(
+            wire.id,
+            wire.agent_session_id,
+            wire.delivery_through_seq,
+            wire.delivery_reasons,
+            wire.bootstrap_history_through_seq,
+            wire.eligible_at,
+            wire.status,
+            wire.attempt_count,
+            wire.failure,
+            wire.started_at,
+            wire.finished_at,
+            wire.created_at,
+        )
+        .map_err(de::Error::custom)
+    }
+}
+
+/// Provider-neutral immutable input for one coalesced agent delivery.
+///
+/// This is deliberately an internal Rust value rather than a command DTO. The
+/// runtime creates it from durable state immediately before a provider delivery,
+/// and adapters receive the rendered prompt through their stdin path.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedTurnChannel {
+pub struct PreparedDelivery {
+    pub session_id: AgentSessionId,
+    pub channel: PreparedDeliveryChannel,
+    pub agent: PreparedDeliveryAgent,
+    pub delivery_through_seq: u64,
+    pub delivery_reasons: DeliveryReasons,
+    pub bootstrap_history_through_seq: Option<u64>,
+    pub historical_message_range: PreparedDeliveryMessageRange,
+    pub delivered_activity_range: PreparedDeliveryActivityRange,
+    /// Earlier chat messages supplied only as non-actionable session history.
+    pub historical_messages: Vec<PreparedDeliveryMessage>,
+    /// Newly delivered messages and membership changes in canonical sequence order.
+    pub delivered_activity: Vec<PreparedDeliveryActivity>,
+    pub participant_directory: ParticipantDirectory,
+    pub is_direct_message: bool,
+    pub requires_visible_reply: bool,
+    pub consecutive_agent_message_count: u8,
+}
+
+impl PreparedDelivery {
+    /// Validates ranges and fixed ceiling state before a provider can receive them.
+    pub fn validate(&self) -> AppResult<()> {
+        validate_delivery_sequence(self.delivery_through_seq)?;
+        self.historical_message_range.validate()?;
+        self.delivered_activity_range.validate()?;
+        if self.delivered_activity_range.through_sequence != self.delivery_through_seq
+            || self.consecutive_agent_message_count > 10
+            || (self.bootstrap_history_through_seq.is_some()
+                && (!self.delivery_reasons.contains(DeliveryReason::Joined)
+                    || self.bootstrap_history_through_seq >= Some(self.delivery_through_seq)))
+        {
+            return Err(AppError::validation_with_message(
+                "The prepared delivery is invalid.",
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+/// Durable channel metadata supplied to a provider-neutral prepared delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedDeliveryChannel {
     pub id: ChannelId,
     pub name: String,
     pub working_directory: Option<String>,
 }
 
-/// Immutable agent-user configuration supplied to a prepared turn.
+/// Immutable agent-user configuration supplied to a prepared delivery.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedTurnAgent {
+pub struct PreparedDeliveryAgent {
     pub id: AgentUserId,
     pub display_name: String,
     pub model: String,
     pub instructions: String,
 }
 
-/// The inclusive range of completed chat messages newly supplied to a turn.
+/// The inclusive range of completed chat messages in one prepared-delivery section.
 ///
 /// Sequence gaps are expected because lifecycle and tool events are excluded
-/// from Codex context. `first_message_seq` and `last_message_seq` are both
-/// `None` for an empty new-context range.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedTurnMessageRange {
+/// from chat-message context. `first_message_seq` and `last_message_seq` are
+/// both `None` for an empty range.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PreparedDeliveryMessageRange {
     pub after_sequence: u64,
     pub first_message_seq: Option<u64>,
     pub last_message_seq: Option<u64>,
 }
 
-/// One completed canonical chat message quoted in a prepared turn.
+impl PreparedDeliveryMessageRange {
+    /// Builds a message range after checking its cursor ordering.
+    pub fn new(
+        after_sequence: u64,
+        first_message_seq: Option<u64>,
+        last_message_seq: Option<u64>,
+    ) -> AppResult<Self> {
+        let range = Self {
+            after_sequence,
+            first_message_seq,
+            last_message_seq,
+        };
+        range.validate()?;
+        Ok(range)
+    }
+
+    /// Verifies that an empty range has no boundaries and a nonempty range is ordered.
+    pub fn validate(&self) -> AppResult<()> {
+        match (self.first_message_seq, self.last_message_seq) {
+            (None, None) => Ok(()),
+            (Some(first), Some(last)) if first > self.after_sequence && first <= last => Ok(()),
+            _ => Err(AppError::validation_with_message(
+                "The message range is invalid.",
+            )),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PreparedDeliveryMessageRangeWire {
+    after_sequence: u64,
+    first_message_seq: Option<u64>,
+    last_message_seq: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for PreparedDeliveryMessageRange {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = PreparedDeliveryMessageRangeWire::deserialize(deserializer)?;
+        Self::new(
+            wire.after_sequence,
+            wire.first_message_seq,
+            wire.last_message_seq,
+        )
+        .map_err(de::Error::custom)
+    }
+}
+
+/// The inclusive canonical activity range covered by a prepared delivery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PreparedDeliveryActivityRange {
+    pub after_sequence: u64,
+    pub through_sequence: u64,
+    pub first_activity_seq: Option<u64>,
+    pub last_activity_seq: Option<u64>,
+}
+
+impl PreparedDeliveryActivityRange {
+    /// Builds an activity range after checking high-water and item boundaries.
+    pub fn new(
+        after_sequence: u64,
+        through_sequence: u64,
+        first_activity_seq: Option<u64>,
+        last_activity_seq: Option<u64>,
+    ) -> AppResult<Self> {
+        let range = Self {
+            after_sequence,
+            through_sequence,
+            first_activity_seq,
+            last_activity_seq,
+        };
+        range.validate()?;
+        Ok(range)
+    }
+
+    /// Verifies that an activity range cannot run backwards or beyond its high-water.
+    pub fn validate(&self) -> AppResult<()> {
+        if self.through_sequence == 0 || self.after_sequence > self.through_sequence {
+            return Err(AppError::validation_with_message(
+                "The activity range is invalid.",
+            ));
+        }
+
+        match (self.first_activity_seq, self.last_activity_seq) {
+            (None, None) => Ok(()),
+            (Some(first), Some(last))
+                if first > self.after_sequence
+                    && first <= last
+                    && last <= self.through_sequence =>
+            {
+                Ok(())
+            }
+            _ => Err(AppError::validation_with_message(
+                "The activity range is invalid.",
+            )),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PreparedDeliveryActivityRangeWire {
+    after_sequence: u64,
+    through_sequence: u64,
+    first_activity_seq: Option<u64>,
+    last_activity_seq: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for PreparedDeliveryActivityRange {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = PreparedDeliveryActivityRangeWire::deserialize(deserializer)?;
+        Self::new(
+            wire.after_sequence,
+            wire.through_sequence,
+            wire.first_activity_seq,
+            wire.last_activity_seq,
+        )
+        .map_err(de::Error::custom)
+    }
+}
+
+/// One completed canonical chat message quoted in a prepared delivery.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedTurnMessage {
+pub struct PreparedDeliveryMessage {
     pub sequence: u64,
-    pub author: PreparedTurnMessageAuthor,
+    pub author: PreparedDeliveryMessageAuthor,
     pub text: String,
+    pub addressed_agent_user_ids: Vec<AgentUserId>,
 }
 
 /// The trusted identity attached to a prepared chat message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PreparedTurnMessageAuthor {
+pub enum PreparedDeliveryMessageAuthor {
     LocalUser,
     AgentUser(AgentUserId),
+}
+
+/// One newly delivered activity item in canonical sequence order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreparedDeliveryActivity {
+    Message(PreparedDeliveryMessage),
+    MemberJoined {
+        sequence: u64,
+        agent_user_id: AgentUserId,
+    },
+    MemberLeft {
+        sequence: u64,
+        agent_user_id: AgentUserId,
+    },
+}
+
+impl PreparedDeliveryActivity {
+    /// Returns the canonical channel sequence owned by this activity item.
+    pub const fn sequence(&self) -> u64 {
+        match self {
+            Self::Message(message) => message.sequence,
+            Self::MemberJoined { sequence, .. } | Self::MemberLeft { sequence, .. } => *sequence,
+        }
+    }
+}
+
+/// The current public participant directory for a prepared delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParticipantDirectory {
+    pub version: u64,
+    pub participants: Vec<ParticipantDirectoryParticipant>,
+}
+
+/// Public, non-sensitive data for one active channel participant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParticipantDirectoryParticipant {
+    pub agent_user_id: AgentUserId,
+    pub display_name: String,
+    pub role_summary: String,
 }
 
 /// A safe, finite reason why the fixed Codex availability check is unavailable.
@@ -896,13 +1362,16 @@ pub struct ListChannelEventsResponse {
     pub members: Vec<ChannelMemberSummary>,
 }
 
-/// Request to persist one explicit local-user message and its selected agent targets.
+/// Request to persist one local-user message and its resolved address metadata.
+///
+/// Addressing determines an agent's reply obligation; it never narrows the
+/// channel-wide delivery recipient snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostChannelMessageRequest {
     pub channel_id: ChannelId,
     pub text: String,
-    pub target_agent_user_ids: Vec<AgentUserId>,
+    pub addressed_agent_user_ids: Vec<AgentUserId>,
 }
 
 /// Response from the atomic message-and-jobs transaction.
@@ -1170,10 +1639,10 @@ fn validate_compact_tool_text(value: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn validate_trigger_sequence(sequence: u64) -> AppResult<()> {
+fn validate_delivery_sequence(sequence: u64) -> AppResult<()> {
     if sequence == 0 {
         Err(AppError::validation_with_message(
-            "The trigger event sequence is invalid.",
+            "The delivery sequence is invalid.",
         ))
     } else {
         Ok(())
@@ -1309,6 +1778,106 @@ mod tests {
                 "state": "unavailable",
                 "reason": "version_check_timed_out"
             })
+        );
+    }
+
+    #[test]
+    fn coalesced_delivery_reasons_are_closed_canonical_and_duplicate_free() {
+        let reasons = DeliveryReasons::new([DeliveryReason::Joined, DeliveryReason::Messages])
+            .expect("distinct known reasons should form a delivery set");
+        assert_eq!(
+            serde_json::to_value(&reasons).unwrap(),
+            serde_json::json!(["messages", "joined"])
+        );
+        assert!(reasons.contains(DeliveryReason::Messages));
+        assert!(reasons.contains(DeliveryReason::Joined));
+        assert!(!reasons.contains(DeliveryReason::MembershipChanged));
+
+        for invalid_reasons in [
+            serde_json::json!([]),
+            serde_json::json!(["messages", "messages"]),
+            serde_json::json!(["messages", "unknown_reason"]),
+        ] {
+            assert!(serde_json::from_value::<DeliveryReasons>(invalid_reasons).is_err());
+        }
+    }
+
+    #[test]
+    fn delivery_models_reject_invalid_cursor_and_range_states() {
+        let timestamp = Timestamp::now().unwrap();
+        let reasons = DeliveryReasons::single(DeliveryReason::Messages);
+        assert!(AgentSession::new(
+            AgentSessionId::new(),
+            ChannelId::new(),
+            AgentUserId::new(),
+            None,
+            AgentSessionStatus::Idle,
+            2,
+            1,
+            None,
+            timestamp.clone(),
+            timestamp.clone(),
+        )
+        .is_err());
+        let valid_session = AgentSession::new(
+            AgentSessionId::new(),
+            ChannelId::new(),
+            AgentUserId::new(),
+            Some("private-provider-session".to_owned()),
+            AgentSessionStatus::Idle,
+            2,
+            3,
+            Some(3),
+            timestamp.clone(),
+            timestamp.clone(),
+        )
+        .expect("ordered cursors should form a valid session");
+        let decoded_session = serde_json::from_value::<AgentSession>(
+            serde_json::to_value(&valid_session).unwrap(),
+        )
+        .expect("the non-serialized provider ID should default on a DTO round trip");
+        assert_eq!(decoded_session.provider_session_id, None);
+        assert_eq!(decoded_session.last_processed_activity_seq, 3);
+        assert!(AgentJob::new(
+            AgentJobId::new(),
+            AgentSessionId::new(),
+            3,
+            reasons,
+            Some(2),
+            timestamp.clone(),
+            AgentJobStatus::Queued,
+            0,
+            None,
+            None,
+            None,
+            timestamp.clone(),
+        )
+        .is_err());
+        assert!(PreparedDeliveryMessageRange::new(4, Some(4), Some(5)).is_err());
+        assert!(PreparedDeliveryActivityRange::new(4, 3, None, None).is_err());
+
+        let session_json = serde_json::json!({
+            "id": AgentSessionId::new(),
+            "channel_id": ChannelId::new(),
+            "agent_user_id": AgentUserId::new(),
+            "provider_session_id": null,
+            "status": "idle",
+            "last_delivered_message_seq": 4,
+            "last_processed_activity_seq": 3,
+            "last_completed_turn_seq": null,
+            "created_at": timestamp,
+            "updated_at": timestamp,
+        });
+        assert!(serde_json::from_value::<AgentSession>(session_json).is_err());
+
+        assert!(
+            serde_json::from_value::<PreparedDeliveryActivityRange>(serde_json::json!({
+                "after_sequence": 1,
+                "through_sequence": 4,
+                "first_activity_seq": 3,
+                "last_activity_seq": 5,
+            }))
+            .is_err()
         );
     }
 

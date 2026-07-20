@@ -21,8 +21,8 @@ use tokio::{
 
 use crate::{
     app_state::{AppState, VerifiedCodexExecutable},
-    domain::{AgentFailureCode, AgentSession, PreparedTurn, ToolOutcome},
-    turn_context::render_prepared_turn_prompt,
+    domain::{AgentFailureCode, AgentSession, PreparedDelivery, ToolOutcome},
+    turn_context::render_prepared_delivery_prompt,
 };
 
 const CODEX_SANDBOX_ARGUMENT: &str = "--sandbox";
@@ -471,7 +471,7 @@ pub trait CodingAgentAdapter: Send + Sync {
     fn run_turn<'a>(
         &'a self,
         session: &'a AgentSession,
-        turn: PreparedTurn,
+        turn: PreparedDelivery,
         sink: AgentEventSink,
         process_supervisor: Arc<dyn TurnProcessSupervisor>,
     ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>>;
@@ -500,7 +500,7 @@ impl CodexAdapter {
     async fn command_spec(
         &self,
         session: &AgentSession,
-        turn: &PreparedTurn,
+        turn: &PreparedDelivery,
     ) -> Result<CodexCommandSpec, AgentError> {
         let executable = self
             .app_state
@@ -514,7 +514,7 @@ impl CodexAdapter {
     async fn spawn_turn(
         &self,
         session: &AgentSession,
-        turn: &PreparedTurn,
+        turn: &PreparedDelivery,
     ) -> Result<Child, AgentError> {
         tracing::debug!(
             agent_session_id = %session.id,
@@ -539,7 +539,7 @@ impl CodexAdapter {
     }
 
     /// Applies fixed process configuration after command arguments are built.
-    fn configure_child_process(&self, command: &mut Command, turn: &PreparedTurn) {
+    fn configure_child_process(&self, command: &mut Command, turn: &PreparedDelivery) {
         if turn.channel.working_directory.is_none() {
             command.current_dir(&self.general_codex_working_directory);
         }
@@ -555,12 +555,12 @@ impl CodingAgentAdapter for CodexAdapter {
     fn run_turn<'a>(
         &'a self,
         session: &'a AgentSession,
-        turn: PreparedTurn,
+        turn: PreparedDelivery,
         sink: AgentEventSink,
         process_supervisor: Arc<dyn TurnProcessSupervisor>,
     ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
         Box::pin(async move {
-            let prompt = render_prepared_turn_prompt(&turn);
+            let prompt = render_prepared_delivery_prompt(&turn);
             let is_resumed_session = session.provider_session_id.is_some();
             let child = Arc::new(ManagedCodexChild::new(
                 self.spawn_turn(session, &turn).await?,
@@ -1575,7 +1575,7 @@ impl CodexCommandSpec {
 fn build_codex_command_spec(
     executable: VerifiedCodexExecutable,
     session: &AgentSession,
-    turn: &PreparedTurn,
+    turn: &PreparedDelivery,
 ) -> Result<CodexCommandSpec, AgentError> {
     if session.id != turn.session_id {
         return Err(AgentError::InvalidTurn);
@@ -1699,9 +1699,11 @@ mod tests {
     use crate::{
         app_state::AppState,
         domain::{
-            AgentSessionId, AgentSessionStatus, AgentUserId, ChannelId, PreparedTurnAgent,
-            PreparedTurnChannel, PreparedTurnMessage, PreparedTurnMessageAuthor,
-            PreparedTurnMessageRange, Timestamp,
+            AgentSessionId, AgentSessionStatus, AgentUserId, ChannelId, DeliveryReason,
+            DeliveryReasons, ParticipantDirectory, PreparedDeliveryActivity,
+            PreparedDeliveryActivityRange, PreparedDeliveryAgent, PreparedDeliveryChannel,
+            PreparedDeliveryMessage, PreparedDeliveryMessageAuthor, PreparedDeliveryMessageRange,
+            Timestamp,
         },
     };
 
@@ -2238,7 +2240,8 @@ mod tests {
             agent_user_id: AgentUserId::new(),
             provider_session_id: provider_session_id.map(str::to_owned),
             status: AgentSessionStatus::Running,
-            last_delivered_seq: 4,
+            last_delivered_message_seq: 4,
+            last_processed_activity_seq: 4,
             last_completed_turn_seq: Some(3),
             created_at: timestamp.clone(),
             updated_at: timestamp,
@@ -2249,32 +2252,48 @@ mod tests {
         session_id: AgentSessionId,
         working_directory: &str,
         prompt_text: &str,
-    ) -> PreparedTurn {
-        PreparedTurn {
+    ) -> PreparedDelivery {
+        PreparedDelivery {
             session_id,
-            channel: PreparedTurnChannel {
+            channel: PreparedDeliveryChannel {
                 id: ChannelId::new(),
                 name: "Project alpha".to_owned(),
                 working_directory: Some(working_directory.to_owned()),
             },
-            agent: PreparedTurnAgent {
+            agent: PreparedDeliveryAgent {
                 id: AgentUserId::new(),
                 display_name: "Review agent".to_owned(),
                 model: "gpt-5-codex".to_owned(),
                 instructions: "Review the change carefully.".to_owned(),
             },
-            trigger_event_seq: 5,
-            message_range: PreparedTurnMessageRange {
-                after_sequence: 4,
-                first_message_seq: Some(5),
-                last_message_seq: Some(5),
+            delivery_through_seq: 5,
+            delivery_reasons: DeliveryReasons::single(DeliveryReason::Messages),
+            bootstrap_history_through_seq: None,
+            historical_message_range: PreparedDeliveryMessageRange {
+                after_sequence: 0,
+                first_message_seq: None,
+                last_message_seq: None,
             },
-            highest_delivered_seq: Some(5),
-            messages: vec![PreparedTurnMessage {
+            delivered_activity_range: PreparedDeliveryActivityRange {
+                after_sequence: 4,
+                through_sequence: 5,
+                first_activity_seq: Some(5),
+                last_activity_seq: Some(5),
+            },
+            historical_messages: Vec::new(),
+            delivered_activity: vec![PreparedDeliveryActivity::Message(PreparedDeliveryMessage {
                 sequence: 5,
-                author: PreparedTurnMessageAuthor::LocalUser,
+                author: PreparedDeliveryMessageAuthor::LocalUser,
                 text: prompt_text.to_owned(),
-            }],
+                addressed_agent_user_ids: Vec::new(),
+            })],
+            participant_directory: ParticipantDirectory {
+                version: 0,
+                participants: Vec::new(),
+            },
+            is_direct_message: false,
+            requires_visible_reply: false,
+            consecutive_agent_message_count: 0,
         }
     }
 
@@ -2293,9 +2312,15 @@ mod tests {
             .collect()
     }
 
-    fn assert_prompt_is_not_an_argument(command_spec: &CodexCommandSpec, turn: &PreparedTurn) {
-        let prompt = render_prepared_turn_prompt(turn);
-        assert!(prompt.contains(&turn.messages[0].text));
+    fn assert_prompt_is_not_an_argument(
+        command_spec: &CodexCommandSpec,
+        delivery: &PreparedDelivery,
+    ) {
+        let prompt = render_prepared_delivery_prompt(delivery);
+        let PreparedDeliveryActivity::Message(message) = &delivery.delivered_activity[0] else {
+            panic!("test delivery must contain a message");
+        };
+        assert!(prompt.contains(&message.text));
         assert!(command_spec
             .arguments()
             .iter()
@@ -2303,7 +2328,7 @@ mod tests {
         assert!(command_spec
             .arguments()
             .iter()
-            .all(|argument| !argument.to_string_lossy().contains(&turn.messages[0].text)));
+            .all(|argument| !argument.to_string_lossy().contains(&message.text)));
     }
 
     async fn consume_jsonl_fixture(
