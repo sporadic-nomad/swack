@@ -3734,6 +3734,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recipient_snapshots_include_only_active_sessions_and_exclude_the_author() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let channel = new_channel("Recipients", "/workspace/recipients", 1);
+        let first_agent = agent_user("First recipient", 1);
+        let second_agent = agent_user("Second recipient", 1);
+        let deleted_agent = agent_user("Deleted recipient", 1);
+        insert_channel(&pool, &channel)
+            .await
+            .expect("channel should insert");
+        for agent in [&first_agent, &second_agent, &deleted_agent] {
+            insert_agent_user(&pool, agent)
+                .await
+                .expect("agent should insert");
+        }
+        let first_session =
+            invite_agent_to_channel(&pool, &invitation(channel.id, first_agent.id, 2))
+                .await
+                .expect("first invitation should succeed")
+                .session;
+        let second_session =
+            invite_agent_to_channel(&pool, &invitation(channel.id, second_agent.id, 3))
+                .await
+                .expect("second invitation should succeed")
+                .session;
+        let deleted_session =
+            invite_agent_to_channel(&pool, &invitation(channel.id, deleted_agent.id, 4))
+                .await
+                .expect("third invitation should succeed")
+                .session;
+
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        assert_eq!(
+            snapshot_active_recipient_session_ids(&mut transaction, channel.id, None)
+                .await
+                .expect("all active sessions should be snapshot"),
+            vec![first_session.id, second_session.id, deleted_session.id],
+            "recipient snapshots use session creation order rather than address metadata"
+        );
+        assert_eq!(
+            snapshot_active_recipient_session_ids(
+                &mut transaction,
+                channel.id,
+                Some(second_session.id)
+            )
+            .await
+            .expect("the author session should be excluded"),
+            vec![first_session.id, deleted_session.id],
+            "agent-authored activity must never queue a self-reply"
+        );
+        transaction
+            .commit()
+            .await
+            .expect("initial snapshot read should commit");
+
+        deactivate_agent_user(&pool, deleted_agent.id)
+            .await
+            .expect("inactive agent should leave future recipient snapshots");
+
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        assert_eq!(
+            snapshot_active_recipient_session_ids(&mut transaction, channel.id, None)
+                .await
+                .expect("active sessions should remain snapshotable"),
+            vec![first_session.id, second_session.id],
+            "deactivated agents are excluded even though their durable sessions remain for history"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_message_addresses_must_match_its_single_agent_id_exactly() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let agent = agent_user("Direct recipient", 1);
+        insert_agent_user(&pool, &agent)
+            .await
+            .expect("agent should insert");
+        let direct_message = create_direct_message(
+            &pool,
+            &NewDirectMessage {
+                channel: new_channel("Direct recipient", "/workspace/direct-recipient", 2),
+                agent_user_id: agent.id,
+                agent_session_id: AgentSessionId::new(),
+                joined_at: timestamp(2),
+            },
+        )
+        .await
+        .expect("direct message should create");
+        let channel_id = match direct_message {
+            DirectMessageCreation::Created { channel, .. } => channel.id,
+            DirectMessageCreation::Existing { .. } => {
+                panic!("the first direct-message creation must allocate a channel")
+            }
+        };
+
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        validate_direct_message_addresses(&mut transaction, channel_id, &[agent.id])
+            .await
+            .expect("the direct-message agent is the only valid implicit address");
+        for addresses in [Vec::new(), vec![AgentUserId::new()]] {
+            assert_eq!(
+                validate_direct_message_addresses(&mut transaction, channel_id, &addresses)
+                    .await
+                    .expect_err("a direct message must use its mapped durable agent ID"),
+                AppError::validation_with_message("A direct message must address its agent.")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn channels_list_with_stable_member_summaries_and_idle_sessions() {
         let (_temporary_directory, pool) = open_repository_test_database().await;
         let first_channel = new_channel("First", "/workspace/first", 1);

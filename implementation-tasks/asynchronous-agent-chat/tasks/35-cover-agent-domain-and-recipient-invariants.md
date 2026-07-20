@@ -1,6 +1,6 @@
 # T35 — Cover agent, domain, and recipient invariants
 
-**Status:** not started  
+**Status:** complete
 **Depends on:** T04–T09, T14
 
 ## Goal
@@ -25,3 +25,11 @@ Prove typed metadata and recipient selection follow durable IDs and membership.
 - Tests establish the T00 agent-output policy: no agent-authored final output
   persists addressed IDs in this prototype.
 - Invalid wire/domain states fail at the layer that receives them.
+
+## Completion note
+
+2026-07-21: Verified the existing role-summary, typed-payload, legacy-wire,
+and agent-output invariants, then added focused repository coverage for active
+recipient snapshots. The new tests prove stable session ordering, author
+exclusion, exclusion of deactivated agents, and the exact durable agent ID
+required by a direct message. Focused Rust tests pass.
