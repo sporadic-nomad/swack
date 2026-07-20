@@ -1,6 +1,6 @@
 # T23 — Claim only eligible deliveries
 
-**Status:** not started  
+**Status:** complete
 **Depends on:** T06, T16
 
 ## Goal

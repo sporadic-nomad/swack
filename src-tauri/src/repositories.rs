@@ -88,11 +88,13 @@ pub struct CreatedAgentInvitation {
 
 /// Durable effects of publishing one member-joined activity after membership
 /// creation. The joining session receives a joined/history delivery; existing
-/// sessions receive a roster-change delivery.
+/// sessions receive a roster-change delivery. Each affected session is
+/// returned with its reconciled durable state for post-commit publication.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreatedMemberJoinedActivity {
     pub event: ChannelEvent,
     pub jobs: Vec<AgentJob>,
+    pub sessions: Vec<AgentSession>,
 }
 
 /// One invitation and all of its initial durable delivery effects.
@@ -1520,8 +1522,12 @@ async fn append_member_joined_activity_in_transaction(
     Ok(CreatedMemberJoinedActivity {
         event,
         jobs: deliveries
+            .iter()
+            .map(|delivery| delivery.job.clone())
+            .collect(),
+        sessions: deliveries
             .into_iter()
-            .map(|delivery| delivery.job)
+            .map(|delivery| delivery.session)
             .collect(),
     })
 }
@@ -4561,6 +4567,78 @@ mod tests {
                 .expect("session ID lookup should succeed")
                 .id,
             first_session.id
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_waits_for_the_durable_deadline_and_preserves_the_session_execution_lock() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, _agent, session) = create_invited_session(&pool).await;
+        let first_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "First queued delivery.", 3),
+        )
+        .await
+        .expect("first message should persist");
+        let second_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "Activity during the active turn.", 4),
+        )
+        .await
+        .expect("second message should persist");
+        let first_job = insert_queued_job(&pool, session.id, first_message.seq, 6).await;
+
+        assert_eq!(
+            earliest_queued_delivery_deadline(&pool, session.id)
+                .await
+                .expect("queued deadline should load"),
+            Some(timestamp(6))
+        );
+        assert!(
+            claim_oldest_queued_agent_job(&pool, session.id, timestamp(5))
+                .await
+                .expect("early claim should query safely")
+                .is_none(),
+            "a restart or early wake must not claim before the persisted deadline"
+        );
+        assert_eq!(
+            get_agent_job(&pool, first_job.id)
+                .await
+                .expect("unclaimed job should remain readable")
+                .status,
+            AgentJobStatus::Queued
+        );
+        assert_eq!(
+            get_agent_session_by_id(&pool, session.id)
+                .await
+                .expect("unclaimed session should remain readable")
+                .status,
+            AgentSessionStatus::Idle
+        );
+
+        let first_claim = claim_oldest_queued_agent_job(&pool, session.id, timestamp(6))
+            .await
+            .expect("claim at the deadline should succeed")
+            .expect("the eligible delivery should be claimed");
+        assert_eq!(first_claim.job.id, first_job.id);
+        assert_eq!(first_claim.job.status, AgentJobStatus::Starting);
+        assert_eq!(first_claim.session.status, AgentSessionStatus::Starting);
+
+        let queued_behind_active_turn =
+            insert_queued_job(&pool, session.id, second_message.seq, 7).await;
+        assert!(
+            claim_oldest_queued_agent_job(&pool, session.id, timestamp(7))
+                .await
+                .expect("concurrent claim should query safely")
+                .is_none(),
+            "an eligible follow-up delivery stays queued while this session owns a starting turn"
+        );
+        assert_eq!(
+            get_agent_job(&pool, queued_behind_active_turn.id)
+                .await
+                .expect("follow-up job should remain readable")
+                .status,
+            AgentJobStatus::Queued
         );
     }
 
