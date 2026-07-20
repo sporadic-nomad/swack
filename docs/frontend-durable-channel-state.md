@@ -117,12 +117,15 @@ control that caused it and stays closed until the user selects **Set up** from
 a workspace-channel header.
 
 Selecting an agent in the **Direct messages** sidebar either opens its existing
-private conversation or opens a focused setup dialog. The initial setup
-collects an existing absolute directory for Codex's working context; it never
-implicitly reuses another conversation's directory. A direct-message composer
-does not offer mentions and sends the mapped agent's one explicit target ID on
-every post. The backend validates that target again. The UI does not provide
-V1 actions for calls, attachments, editing, or deletion.
+private conversation or opens a focused setup dialog. The initial setup may
+collect an existing absolute directory for Codex's working context, but the
+user may leave it empty for a general conversation; it never implicitly reuses
+another conversation's directory. A folderless conversation starts Codex in
+Swack's neutral app-owned general-chat directory rather than inheriting the
+desktop launch directory. A direct-message composer does not offer mentions
+and sends the mapped agent's one explicit target ID on every post. The backend
+validates that target again. The UI does not provide V1 actions for calls,
+attachments, editing, or deletion.
 
 The composer has no separate target picker. Typing `@` opens an invited-agent
 suggestion menu, and choosing a suggestion inserts that agent's display-name

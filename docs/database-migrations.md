@@ -35,6 +35,14 @@ the binary to be rebuilt with the current embedded migration set.
 - `0005_direct_messages.sql` adds the one-agent-to-one-channel direct-message
   mapping, requires its matching durable session, and rejects any additional
   agent membership in a mapped direct message.
+- `0006_optional_direct_message_working_directory.sql` rebuilds `channels`
+  without the directory `NOT NULL` constraint so a direct message may begin as
+  a general conversation; non-null directory values retain the canonical-path
+  storage guard. SQLite must disable foreign-key enforcement for this parent
+  table rebuild, so the database initializer runs this one embedded script on
+  a single connection outside SQLx 0.8.6's otherwise transactional SQLite
+  migration runner, records the normal SQLx checksum afterward, and verifies
+  the complete embedded migration set.
 
 Migration versions are ordered and never reused after release. A migrated
 database records each embedded migration once; rerunning initialization is
@@ -75,13 +83,15 @@ to every new identifier and lifecycle timestamp. Its JSON columns use SQLite's
 application-specific channel-event and sanitized-failure payload types before
 they are written.
 
-The `channels.working_directory` constraint is only a platform-neutral
-syntactic storage guard. It accepts normalized-looking POSIX absolute paths
-and the verbatim drive and UNC path forms that `std::fs::canonicalize` emits on
-Windows, while rejecting relative paths and obvious `.` and `..` segments. SQL
-cannot establish that the path exists, is a directory, has been canonicalized
-by the filesystem, or does not traverse symlinks. The channel-creation service
-must perform those filesystem checks before storing a channel.
+The non-null `channels.working_directory` constraint is only a
+platform-neutral syntactic storage guard. It accepts normalized-looking POSIX
+absolute paths and the verbatim drive and UNC path forms that
+`std::fs::canonicalize` emits on Windows, while rejecting relative paths and
+obvious `.` and `..` segments. A null value is reserved for a direct message
+without a selected project context. SQL cannot establish that a non-null path
+exists, is a directory, has been canonicalized by the filesystem, or does not
+traverse a symlink. The channel-creation service must perform those filesystem
+checks before storing a channel.
 
 # Related documents
 

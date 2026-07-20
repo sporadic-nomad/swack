@@ -49,7 +49,7 @@ export type AgentUserSummary = {
 export type Channel = {
   id: Uuid;
   name: string;
-  working_directory: string;
+  working_directory: string | null;
   created_at: Timestamp;
   updated_at: Timestamp;
 };
@@ -211,7 +211,7 @@ export type ListAgentUsersRequest = Record<string, never>;
 export type ListAgentUsersResponse = { agent_users: AgentUser[] };
 export type CreateChannelRequest = { name: string; working_directory: string };
 export type CreateChannelResponse = { channel: Channel };
-export type CreateDirectMessageRequest = { agent_user_id: Uuid; working_directory: string };
+export type CreateDirectMessageRequest = { agent_user_id: Uuid; working_directory?: string | null };
 export type CreateDirectMessageResponse = { direct_message: DirectMessageSummary };
 export type ListChannelsRequest = Record<string, never>;
 export type ListChannelsResponse = { channels: ChannelSummary[]; direct_messages: DirectMessageSummary[] };

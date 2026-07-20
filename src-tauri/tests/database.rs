@@ -15,7 +15,7 @@ async fn fresh_temporary_database_runs_embedded_migrations_idempotently() {
 
     assert_eq!(
         applied_migration_versions(&test_database.pool).await,
-        vec![1, 2, 3, 4, 5],
+        vec![1, 2, 3, 4, 5, 6],
         "a fresh database should receive every embedded migration"
     );
 
@@ -24,7 +24,7 @@ async fn fresh_temporary_database_runs_embedded_migrations_idempotently() {
         .expect("running embedded migrations a second time should succeed");
     assert_eq!(
         applied_migration_versions(&test_database.pool).await,
-        vec![1, 2, 3, 4, 5],
+        vec![1, 2, 3, 4, 5, 6],
         "rerunning migrations should not record migrations twice"
     );
 
@@ -34,7 +34,7 @@ async fn fresh_temporary_database_runs_embedded_migrations_idempotently() {
         .expect("opening an already migrated temporary database should succeed");
     assert_eq!(
         applied_migration_versions(&reopened_pool).await,
-        vec![1, 2, 3, 4, 5],
+        vec![1, 2, 3, 4, 5, 6],
         "reopening a migrated database should not reapply migrations"
     );
     reopened_pool.close().await;

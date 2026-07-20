@@ -14,7 +14,7 @@ const agentUser = {
 afterEach(cleanup);
 
 describe("DirectMessageDialog", () => {
-  it("collects an explicit Codex working context before creating a direct message", async () => {
+  it("creates a direct message without requiring a Codex working context", async () => {
     const onCreateDirectMessage = vi.fn().mockResolvedValue(true);
     render(DirectMessageDialog, {
       props: {
@@ -29,8 +29,31 @@ describe("DirectMessageDialog", () => {
       }
     });
 
-    await fireEvent.input(screen.getByLabelText("Working directory"), {
-      target: { value: "/projects/swack" }
+    await fireEvent.click(screen.getByRole("button", { name: "Start direct message" }));
+
+    expect(onCreateDirectMessage).toHaveBeenCalledWith({
+      agentUserId: "agent-terra",
+      workingDirectory: null
+    });
+  });
+
+  it("includes an optional working context when provided", async () => {
+    const onCreateDirectMessage = vi.fn().mockResolvedValue(true);
+    render(DirectMessageDialog, {
+      props: {
+        open: true,
+        agentUser,
+        codexAvailable: true,
+        error: null,
+        isCreating: false,
+        onClose: vi.fn(),
+        onCreateDirectMessage,
+        onClearError: vi.fn()
+      }
+    });
+
+    await fireEvent.input(screen.getByLabelText("Working directory (optional)"), {
+      target: { value: " /projects/swack " }
     });
     await fireEvent.click(screen.getByRole("button", { name: "Start direct message" }));
 

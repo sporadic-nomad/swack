@@ -40,7 +40,7 @@ channel or direct message maps to one durable room.
 ## Direct message
 
 A private, durable conversation between the local user and one agent. It has
-one backing channel, one agent session, an explicit Codex working context, and
+one backing channel, one agent session, an optional Codex working context, and
 the same ordered event history as a workspace channel.
 
 ## Room event

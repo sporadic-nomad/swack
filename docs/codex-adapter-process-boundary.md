@@ -27,22 +27,28 @@ The adapter validates the stored model, canonical channel directory, and
 optional provider session ID again before it creates a command. It uses no
 shell and accepts no caller-owned extra arguments.
 
-For a new provider session, the exact argument sequence is:
+For a new provider session with a selected working context, the exact argument
+sequence is:
 
 ```text
 --sandbox danger-full-access --ask-for-approval never exec \
   --json --model <model> --cd <canonical-directory> -
 ```
 
-For a persisted provider session, the exact sequence is:
+For a persisted provider session with a selected working context, the exact
+sequence is:
 
 ```text
 --sandbox danger-full-access --ask-for-approval never exec resume \
   --json --model <model> --cd <canonical-directory> <provider-session-id> -
 ```
 
-The trailing `-` selects stdin. The prompt is written to that stdin pipe and
-the pipe is explicitly closed after the write. Prompt text, transcript
+For a direct message without a selected context, the adapter omits the `--cd`
+pair and sets the child process cwd to Swack's canonical app-data
+`general-codex` directory. This neutral directory prevents the process from
+inheriting the desktop launch directory; it is not a sandbox or security
+boundary. The trailing `-` selects stdin. The prompt is written to that stdin
+pipe and the pipe is explicitly closed after the write. Prompt text, transcript
 messages, and profile instructions never appear in the executable arguments.
 V1 does not use either `--dangerously-bypass-approvals-and-sandbox` flag.
 

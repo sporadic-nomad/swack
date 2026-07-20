@@ -3,7 +3,7 @@
 
   type DirectMessageDetails = {
     agentUserId: string;
-    workingDirectory: string;
+    workingDirectory: string | null;
   };
 
   type Props = {
@@ -28,8 +28,8 @@
     onClearError
   }: Props = $props();
 
-  // The route owns selection. This focused dialog owns only the missing
-  // working-context value required to create the agent's first DM.
+  // The route owns selection. This focused dialog optionally collects an
+  // initial project context for the agent's first DM.
   let dialog = $state<HTMLDialogElement | null>(null);
   let workingDirectory = $state("");
   let isSubmitting = $state(false);
@@ -55,7 +55,11 @@
     if (!agentUser || !codexAvailable || isSaving) return;
     isSubmitting = true;
     try {
-      if (await onCreateDirectMessage({ agentUserId: agentUser.id, workingDirectory })) {
+      const selectedDirectory = workingDirectory.trim();
+      if (await onCreateDirectMessage({
+        agentUserId: agentUser.id,
+        workingDirectory: selectedDirectory || null
+      })) {
         workingDirectory = "";
         onClose();
       }
@@ -76,7 +80,7 @@
   <div class="setup-heading">
     <div>
       <h2 id="direct-message-title">Message {agentUser?.display_name ?? "agent"}</h2>
-      <p>Choose the working context for this private conversation's Codex session.</p>
+      <p>Start a private conversation. You can optionally set a project context now.</p>
     </div>
     <button
       class="close-setup"
@@ -91,7 +95,7 @@
     {#if !codexAvailable}
       <p class="create-agent-advisory">Codex is unavailable. Recheck it before starting a direct message.</p>
     {/if}
-    <label for="direct-message-working-directory">Working directory</label>
+    <label for="direct-message-working-directory">Working directory (optional)</label>
     <input
       id="direct-message-working-directory"
       bind:value={workingDirectory}
@@ -100,9 +104,8 @@
       placeholder="/absolute/path/to/project"
       autocomplete="off"
       aria-describedby="direct-message-working-directory-note"
-      required
     />
-    <p class="form-copy" id="direct-message-working-directory-note">Enter an existing absolute directory. It is Codex's working context, not a sandbox or security boundary.</p>
+    <p class="form-copy" id="direct-message-working-directory-note">Leave blank for a general conversation. A provided directory must exist and is Codex's working context, not a sandbox or security boundary.</p>
     {#if error}<p class="form-error" role="alert">{error.message}</p>{/if}
     <button class="form-submit" type="submit" disabled={!agentUser || !codexAvailable || isSaving}>
       {isSaving ? "Starting direct message…" : "Start direct message"}

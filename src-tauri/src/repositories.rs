@@ -62,11 +62,14 @@ impl CanonicalWorkingDirectory {
 }
 
 /// Values allocated and validated by the channel service before insertion.
+///
+/// Workspace channels always carry a directory. Direct messages may omit it
+/// until their user selects a project context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewChannel {
     pub id: ChannelId,
     pub name: String,
-    pub working_directory: CanonicalWorkingDirectory,
+    pub working_directory: Option<CanonicalWorkingDirectory>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -368,7 +371,7 @@ pub async fn get_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId) -> Ap
     decode_agent_user(&row)
 }
 
-/// Inserts one channel whose directory was already canonicalized by the service layer.
+/// Inserts one channel whose optional directory was already canonicalized by the service layer.
 pub async fn insert_channel(pool: &SqlitePool, new_channel: &NewChannel) -> AppResult<Channel> {
     let mut transaction = pool.begin().await.map_err(AppError::from)?;
     let channel = insert_channel_in_transaction(&mut transaction, new_channel).await?;
@@ -387,7 +390,12 @@ async fn insert_channel_in_transaction(
     )
     .bind(new_channel.id.to_string())
     .bind(&new_channel.name)
-    .bind(new_channel.working_directory.as_str())
+    .bind(
+        new_channel
+            .working_directory
+            .as_ref()
+            .map(CanonicalWorkingDirectory::as_str),
+    )
     .bind(new_channel.created_at.as_datetime())
     .bind(new_channel.updated_at.as_datetime())
     .execute(&mut **transaction)
@@ -397,7 +405,10 @@ async fn insert_channel_in_transaction(
     Ok(Channel {
         id: new_channel.id,
         name: new_channel.name.clone(),
-        working_directory: new_channel.working_directory.as_str().to_owned(),
+        working_directory: new_channel
+            .working_directory
+            .as_ref()
+            .map(|working_directory| working_directory.as_str().to_owned()),
         created_at: new_channel.created_at.clone(),
         updated_at: new_channel.updated_at.clone(),
     })
@@ -419,6 +430,21 @@ pub async fn get_channel(pool: &SqlitePool, channel_id: ChannelId) -> AppResult<
     .ok_or_else(AppError::not_found)?;
 
     decode_channel(&row)
+}
+
+/// Returns whether a channel is durably mapped as a private direct message.
+pub async fn is_direct_message_channel(
+    pool: &SqlitePool,
+    channel_id: ChannelId,
+) -> AppResult<bool> {
+    let direct_message: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM direct_messages WHERE channel_id = ? LIMIT 1")
+            .bind(channel_id.to_string())
+            .fetch_optional(pool)
+            .await
+            .map_err(AppError::from)?;
+
+    Ok(direct_message.is_some())
 }
 
 /// Lists workspace channels and direct messages from one consistent read snapshot.
@@ -2155,7 +2181,9 @@ fn decode_channel(row: &SqliteRow) -> AppResult<Channel> {
     Ok(Channel {
         id: decode_channel_id(row, "channel_id")?,
         name: decode_string(row, "channel_name")?,
-        working_directory: decode_string(row, "channel_working_directory")?,
+        working_directory: row
+            .try_get("channel_working_directory")
+            .map_err(AppError::from)?,
         created_at: decode_timestamp(row, "channel_created_at")?,
         updated_at: decode_timestamp(row, "channel_updated_at")?,
     })
@@ -3298,10 +3326,10 @@ mod tests {
         NewChannel {
             id: ChannelId::new(),
             name: name.to_owned(),
-            working_directory: CanonicalWorkingDirectory::from_canonicalized_path(Path::new(
-                directory,
-            ))
-            .expect("test path should be absolute"),
+            working_directory: Some(
+                CanonicalWorkingDirectory::from_canonicalized_path(Path::new(directory))
+                    .expect("test path should be absolute"),
+            ),
             created_at: timestamp(timestamp_second),
             updated_at: timestamp(timestamp_second),
         }

@@ -80,8 +80,9 @@ preserves per-session FIFO order.
 The finite `input_limit_exceeded` category records a pre-process refusal when
 the newly delivered message backlog cannot fit Swack's bounded prompt-context
 budget, or when a legacy durable value fails pre-render validation (including a
-missing, non-directory, or noncanonical channel working directory). It contains
-no transcript excerpt or provider diagnostic.
+selected channel working directory that is missing, non-directory, or
+noncanonical). An intentionally unset direct-message context is valid. The
+failure contains no transcript excerpt or provider diagnostic.
 
 A missing saved provider session is not a terminal job failure. While an
 authorized job is still running, Swack records `session_rebuilt`, clears only

@@ -288,6 +288,15 @@ mod tests {
         .is_ok());
         assert!(serde_json::from_value::<CreateDirectMessageRequest>(json!({
             "agent_user_id": "00000000-0000-4000-8000-000000000002",
+            "working_directory": null
+        }))
+        .is_ok());
+        assert!(serde_json::from_value::<CreateDirectMessageRequest>(json!({
+            "agent_user_id": "00000000-0000-4000-8000-000000000002"
+        }))
+        .is_ok());
+        assert!(serde_json::from_value::<CreateDirectMessageRequest>(json!({
+            "agent_user_id": "00000000-0000-4000-8000-000000000002",
             "working_directory": "/projects/alpha",
             "channel_id": "00000000-0000-4000-8000-000000000001"
         }))

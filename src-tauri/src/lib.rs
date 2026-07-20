@@ -29,8 +29,13 @@ pub fn run() {
                 tauri::async_runtime::block_on(database::open_app_database(app.handle()))
                     .expect("failed to initialize Swack's local database");
             let startup_recovery = initialized_database.startup_recovery;
+            let general_codex_working_directory =
+                initialized_database.general_codex_working_directory;
             let app_state = tauri::async_runtime::block_on(app_state::AppState::initialize());
-            let codex_adapter = codex_adapter::CodexAdapter::new(app_state.clone());
+            let codex_adapter = codex_adapter::CodexAdapter::new(
+                app_state.clone(),
+                general_codex_working_directory,
+            );
             let runtime_manager = runtime::RuntimeManager::new(
                 initialized_database.pool.clone(),
                 std::sync::Arc::new(codex_adapter.clone()),

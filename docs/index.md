@@ -19,7 +19,7 @@ decisions that should remain discoverable across implementation work.
 * [SQLite repository layer](./repository-layer.md) - SQL ownership and the
   durable agent, channel, and invitation repository contract.
 * [Durable direct messages](./direct-messages.md) - One private,
-  channel-backed conversation per agent with an explicit Codex working
+  channel-backed conversation per agent with an optional Codex working
   context.
 * [Launch-scoped Codex availability](./codex-availability.md) - Fixed Codex
   discovery, rechecks, and read-only behavior when the CLI is unavailable.

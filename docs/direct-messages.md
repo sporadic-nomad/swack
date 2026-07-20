@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: Durable direct messages
-description: Each agent can have one private channel-backed direct message with an explicit Codex working context.
+description: Each agent can have one private channel-backed direct message with an optional Codex working context.
 tags: [backend, frontend, direct-messages, agents]
 timestamp: 2026-07-20T00:00:00Z
 ---
@@ -27,9 +27,12 @@ creating a second message pipeline.
 ## Creation and dispatch
 
 Selecting an agent without a direct message opens a focused setup dialog. The
-user must choose an existing absolute directory for Codex's working context;
-Swack does not silently borrow the currently selected channel's directory.
-That directory is not a sandbox or security boundary.
+user may choose an existing absolute directory for Codex's working context or
+leave it unset for a general conversation; Swack does not silently borrow the
+currently selected channel's directory. When unset, Codex runs without a
+`--cd` argument but starts in Swack's neutral app-data `general-codex`
+directory rather than the desktop launch directory. That directory is not a
+sandbox or security boundary.
 
 `create_direct_message` is availability-gated, creates the backing channel,
 membership, idle session, and mapping in one transaction, and returns the

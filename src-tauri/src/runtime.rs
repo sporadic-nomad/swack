@@ -2567,7 +2567,13 @@ mod tests {
     #[tokio::test]
     async fn legacy_noncanonical_directory_fails_before_adapter_process_invocation() {
         let fixture = RuntimeFixture::new().await;
-        let working_directory = PathBuf::from(&fixture.channel.working_directory);
+        let working_directory = PathBuf::from(
+            fixture
+                .channel
+                .working_directory
+                .as_deref()
+                .expect("the fixture channel should have a working directory"),
+        );
         let directory_name = working_directory
             .file_name()
             .expect("the test working directory should have a final component");
@@ -3074,7 +3080,7 @@ mod tests {
             let channel = Channel {
                 id: ChannelId::new(),
                 name: "Runtime test".to_owned(),
-                working_directory: working_directory.to_string_lossy().into_owned(),
+                working_directory: Some(working_directory.to_string_lossy().into_owned()),
                 created_at: Timestamp::now().unwrap(),
                 updated_at: Timestamp::now().unwrap(),
             };
@@ -3083,10 +3089,10 @@ mod tests {
                 &NewChannel {
                     id: channel.id,
                     name: channel.name.clone(),
-                    working_directory: CanonicalWorkingDirectory::from_canonicalized_path(
-                        &working_directory,
-                    )
-                    .unwrap(),
+                    working_directory: Some(
+                        CanonicalWorkingDirectory::from_canonicalized_path(&working_directory)
+                            .unwrap(),
+                    ),
                     created_at: channel.created_at.clone(),
                     updated_at: channel.updated_at.clone(),
                 },

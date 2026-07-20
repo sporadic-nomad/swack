@@ -96,7 +96,7 @@
     </section>
 
     <!-- Every agent has at most one durable direct message; selecting an agent
-      reopens it or asks for its initial Codex working context. -->
+      reopens it or offers an optional initial Codex project context. -->
     <section class="direct-section">
       <div class="section-heading">
         <button class="section-title" aria-expanded="true">

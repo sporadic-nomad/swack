@@ -333,12 +333,12 @@ impl From<&AgentUser> for AgentUserSummary {
     }
 }
 
-/// A durable conversation whose selected directory is Codex's working context.
+/// A durable conversation with an optional Codex working context.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
     pub id: ChannelId,
     pub name: String,
-    pub working_directory: String,
+    pub working_directory: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -616,7 +616,7 @@ pub struct PreparedTurn {
 pub struct PreparedTurnChannel {
     pub id: ChannelId,
     pub name: String,
-    pub working_directory: String,
+    pub working_directory: Option<String>,
 }
 
 /// Immutable agent-user configuration supplied to a prepared turn.
@@ -768,7 +768,8 @@ pub struct CreateChannelResponse {
 #[serde(deny_unknown_fields)]
 pub struct CreateDirectMessageRequest {
     pub agent_user_id: AgentUserId,
-    pub working_directory: String,
+    #[serde(default)]
+    pub working_directory: Option<String>,
 }
 
 /// Response containing the agent's unique direct-message conversation.

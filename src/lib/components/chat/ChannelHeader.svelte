@@ -35,7 +35,11 @@
   <div class="channel-title">
     <div>
       <h1>{#if selectedChannel}<span>{isDirectMessage ? "@" : "#"}</span>{/if}{activeChannelName}</h1>
-      <p>{selectedChannel ? `Codex working context: ${selectedChannel.channel.working_directory}` : "Choose a channel or direct message to read its history."}</p>
+      <p>{selectedChannel
+        ? selectedChannel.channel.working_directory
+          ? `Codex working context: ${selectedChannel.channel.working_directory}`
+          : "No project context selected. Codex uses Swack's neutral general-chat directory."
+        : "Choose a channel or direct message to read its history."}</p>
     </div>
   </div>
   <!-- Route-backed setup, availability, and member-panel controls. -->

@@ -382,7 +382,7 @@
     createDirectMessageError = null;
   }
 
-  async function createDirectMessage(details: { agentUserId: string; workingDirectory: string }): Promise<boolean> {
+  async function createDirectMessage(details: { agentUserId: string; workingDirectory: string | null }): Promise<boolean> {
     if (!codexAvailable || isCreatingDirectMessage) return false;
 
     isCreatingDirectMessage = true;
@@ -712,7 +712,7 @@
   onClearCreateChannelError={clearCreateChannelError}
 />
 
-<!-- A first direct message needs an explicit durable Codex working context. -->
+<!-- A first direct message may optionally receive a durable Codex project context. -->
 <DirectMessageDialog
   open={showDirectMessageDialog}
   agentUser={pendingDirectMessageAgent}

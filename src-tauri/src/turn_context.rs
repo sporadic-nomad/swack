@@ -66,8 +66,9 @@ pub async fn load_prepared_turn(
     }
 
     let channel = repositories::get_channel(pool, session.channel_id).await?;
+    let is_direct_message = repositories::is_direct_message_channel(pool, channel.id).await?;
     let agent_user = repositories::get_agent_user(pool, session.agent_user_id).await?;
-    validate_durable_prepared_turn_fields(&channel, &agent_user)?;
+    validate_durable_prepared_turn_fields(&channel, is_direct_message, &agent_user)?;
     let messages = repositories::list_prepared_turn_context_messages(
         pool,
         &session,
@@ -114,9 +115,10 @@ pub async fn load_prepared_turn(
 /// refusal to `input_limit_exceeded` without persisting the invalid value.
 fn validate_durable_prepared_turn_fields(
     channel: &crate::domain::Channel,
+    is_direct_message: bool,
     agent_user: &crate::domain::AgentUser,
 ) -> AppResult<()> {
-    channel_service::validate_durable_channel(channel)
+    channel_service::validate_durable_channel(channel, is_direct_message)
         .and_then(|()| agent_user_service::validate_durable_agent_user(agent_user))
         .map_err(|_| AppError::prepared_turn_context_limit())
 }
@@ -140,10 +142,10 @@ pub fn render_prepared_turn_prompt(turn: &PreparedTurn) -> String {
     prompt.push_str("<swack-channel-metadata quoted-data=\"true\">\n");
     write_escaped_field(&mut prompt, "channel-id", &turn.channel.id.to_string());
     write_escaped_field(&mut prompt, "channel-name", &turn.channel.name);
-    write_escaped_field(
+    write_optional_escaped_field(
         &mut prompt,
         "working-directory",
-        &turn.channel.working_directory,
+        turn.channel.working_directory.as_deref(),
     );
     write_numeric_field(
         &mut prompt,
@@ -218,6 +220,14 @@ fn write_escaped_field(prompt: &mut String, field_name: &str, value: &str) {
     );
 }
 
+/// Writes nullable channel context without inventing a filesystem location.
+fn write_optional_escaped_field(prompt: &mut String, field_name: &str, value: Option<&str>) {
+    match value {
+        Some(value) => write_escaped_field(prompt, field_name, value),
+        None => write_escaped_field(prompt, field_name, "not selected"),
+    }
+}
+
 fn write_numeric_field(prompt: &mut String, field_name: &str, value: u64) {
     let _ = writeln!(prompt, "<{field_name}>{value}</{field_name}>");
 }
@@ -284,7 +294,7 @@ mod tests {
             channel: PreparedTurnChannel {
                 id: ChannelId::new(),
                 name: "<untrusted channel>".to_owned(),
-                working_directory: "/workspace/project".to_owned(),
+                working_directory: Some("/workspace/project".to_owned()),
             },
             agent: PreparedTurnAgent {
                 id: agent_user_id,
@@ -712,6 +722,76 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn loader_refuses_an_unset_working_directory_for_a_workspace_channel() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
+        let pool =
+            crate::database::open_test_database(&temporary_directory.path().join("turns.sqlite3"))
+                .await
+                .expect("test database should open");
+        let (channel, _agent, session) =
+            create_invited_session(&pool, temporary_directory.path()).await;
+        let trigger = append_message(
+            &pool,
+            channel.id,
+            EventAuthorType::LocalUser,
+            None,
+            "trigger",
+            4,
+        )
+        .await;
+        let job = create_running_job(&pool, session.id, trigger.seq).await;
+        sqlx::query("UPDATE channels SET working_directory = NULL WHERE id = ?")
+            .bind(channel.id.to_string())
+            .execute(&pool)
+            .await
+            .expect("test may emulate a tampered workspace row");
+
+        assert_eq!(
+            load_prepared_turn(&pool, session.id, job.id)
+                .await
+                .expect_err("an unset workspace directory must not reach prompt rendering"),
+            AppError::prepared_turn_context_limit()
+        );
+    }
+
+    #[tokio::test]
+    async fn loader_allows_an_unset_working_directory_for_a_direct_message() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
+        let pool =
+            crate::database::open_test_database(&temporary_directory.path().join("turns.sqlite3"))
+                .await
+                .expect("test database should open");
+        let (channel, agent, session) =
+            create_invited_session(&pool, temporary_directory.path()).await;
+        let trigger = append_message(
+            &pool,
+            channel.id,
+            EventAuthorType::LocalUser,
+            None,
+            "trigger",
+            4,
+        )
+        .await;
+        let job = create_running_job(&pool, session.id, trigger.seq).await;
+        sqlx::query("UPDATE channels SET working_directory = NULL WHERE id = ?")
+            .bind(channel.id.to_string())
+            .execute(&pool)
+            .await
+            .expect("test may emulate an unset direct-message context");
+        sqlx::query("INSERT INTO direct_messages (channel_id, agent_user_id) VALUES (?, ?)")
+            .bind(channel.id.to_string())
+            .bind(agent.id.to_string())
+            .execute(&pool)
+            .await
+            .expect("the sole invited agent should map the channel as a direct message");
+
+        let turn = load_prepared_turn(&pool, session.id, job.id)
+            .await
+            .expect("an unset direct-message context should be valid");
+        assert_eq!(turn.channel.working_directory, None);
+    }
+
     async fn create_running_job(
         pool: &SqlitePool,
         agent_session_id: AgentSessionId,
@@ -802,10 +882,12 @@ mod tests {
         let channel = NewChannel {
             id: ChannelId::new(),
             name: "Project".to_owned(),
-            working_directory: CanonicalWorkingDirectory::from_canonicalized_path(
-                &fs::canonicalize(&workspace).expect("workspace should canonicalize"),
-            )
-            .expect("canonical workspace should be valid"),
+            working_directory: Some(
+                CanonicalWorkingDirectory::from_canonicalized_path(
+                    &fs::canonicalize(&workspace).expect("workspace should canonicalize"),
+                )
+                .expect("canonical workspace should be valid"),
+            ),
             created_at: timestamp(1),
             updated_at: timestamp(1),
         };

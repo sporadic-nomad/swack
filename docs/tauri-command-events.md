@@ -78,21 +78,24 @@ The V1 channel command surface has exactly these operations:
   atomically creates the membership and one idle agent session, rejects unknown
   IDs and duplicate invitations through stable errors, and requires Codex
   availability before writing. It does not start Codex.
-- `create_direct_message` accepts an agent-user UUID and an existing absolute
-  working directory. It atomically creates the agent's one private channel,
-  matching membership, and idle session, or returns that agent's existing
-  direct message. It requires Codex availability before writing and does not
-  start Codex.
+- `create_direct_message` accepts an agent-user UUID and an optional existing
+  absolute working directory. It atomically creates the agent's one private
+  channel, matching membership, and idle session, or returns that agent's
+  existing direct message. A missing directory represents a general
+  conversation and causes Codex to run without `--cd` from Swack's neutral
+  app-data directory. It requires Codex availability before writing and does
+  not start Codex.
 
 The offline `create_agent_user` exception is limited to immutable profile
 persistence. Channel creation, direct-message creation, invitation, message
 posting, and job retry retain their Codex-availability gates because they
 create or operate runnable channel state.
 
-The frontend must describe the selected working directory as **Codex's working
+The frontend must describe a selected working directory as **Codex's working
 context, not a sandbox or security boundary**. Codex is launched with the
 desktop user's configured full access, so choosing a channel directory does not
-confine what the agent can read or change. V1 intentionally has no channel
+confine what the agent can read or change. Workspace channels require a
+directory; direct messages may omit one. V1 intentionally has no channel
 rename, deletion, or agent-removal command.
 
 ## Message-post command

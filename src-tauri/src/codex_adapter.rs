@@ -484,12 +484,16 @@ pub trait CodingAgentAdapter: Send + Sync {
 #[derive(Clone)]
 pub struct CodexAdapter {
     app_state: AppState,
+    general_codex_working_directory: PathBuf,
 }
 
 impl CodexAdapter {
-    /// Creates the adapter from the same shared launch state managed by Tauri.
-    pub(crate) fn new(app_state: AppState) -> Self {
-        Self { app_state }
+    /// Creates the adapter from Tauri's shared launch state and app-owned cwd.
+    pub(crate) fn new(app_state: AppState, general_codex_working_directory: PathBuf) -> Self {
+        Self {
+            app_state,
+            general_codex_working_directory,
+        }
     }
 
     async fn command_spec(
@@ -513,13 +517,21 @@ impl CodexAdapter {
     ) -> Result<Child, AgentError> {
         let command_spec = self.command_spec(session, turn).await?;
         let mut command = command_spec.into_command();
+        self.configure_child_process(&mut command, turn);
+
+        command.spawn().map_err(|_| AgentError::ProcessStartFailed)
+    }
+
+    /// Applies fixed process configuration after command arguments are built.
+    fn configure_child_process(&self, command: &mut Command, turn: &PreparedTurn) {
+        if turn.channel.working_directory.is_none() {
+            command.current_dir(&self.general_codex_working_directory);
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-
-        command.spawn().map_err(|_| AgentError::ProcessStartFailed)
     }
 }
 
@@ -1545,7 +1557,12 @@ fn build_codex_command_spec(
     }
 
     let model = validate_model(&turn.agent.model)?;
-    let working_directory = validate_canonical_working_directory(&turn.channel.working_directory)?;
+    let working_directory = turn
+        .channel
+        .working_directory
+        .as_deref()
+        .map(validate_canonical_working_directory)
+        .transpose()?;
     let provider_session_id = session
         .provider_session_id
         .as_deref()
@@ -1575,14 +1592,17 @@ fn build_codex_command_spec(
     })
 }
 
-fn turn_arguments(model: String, working_directory: PathBuf) -> [OsString; 5] {
-    [
+fn turn_arguments(model: String, working_directory: Option<PathBuf>) -> Vec<OsString> {
+    let mut arguments = vec![
         OsString::from(CODEX_JSON_ARGUMENT),
         OsString::from(CODEX_MODEL_ARGUMENT),
         OsString::from(model),
-        OsString::from(CODEX_DIRECTORY_ARGUMENT),
-        working_directory.into_os_string(),
-    ]
+    ];
+    if let Some(working_directory) = working_directory {
+        arguments.push(OsString::from(CODEX_DIRECTORY_ARGUMENT));
+        arguments.push(working_directory.into_os_string());
+    }
+    arguments
 }
 
 fn validate_model(value: &str) -> Result<String, AgentError> {
@@ -1734,6 +1754,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn turn_without_a_working_context_omits_the_cd_argument() {
+        let app_state = available_app_state();
+        let executable = app_state
+            .verified_codex_executable()
+            .await
+            .expect("the test state should contain a verified executable");
+        let session = session(None);
+        let mut turn = turn(session.id, "/workspace/project", "general prompt");
+        turn.channel.working_directory = None;
+
+        let command_spec = build_codex_command_spec(executable, &session, &turn)
+            .expect("a general direct message should not need a working directory");
+
+        assert_eq!(
+            command_spec_arguments(&command_spec),
+            vec![
+                "--sandbox",
+                "danger-full-access",
+                "--ask-for-approval",
+                "never",
+                "exec",
+                "--json",
+                "--model",
+                "gpt-5-codex",
+                "-",
+            ]
+        );
+    }
+
+    #[test]
+    fn turn_without_a_working_context_uses_the_app_owned_general_directory() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
+        let adapter = CodexAdapter::new(
+            available_app_state(),
+            temporary_directory.path().to_path_buf(),
+        );
+        let session = session(None);
+        let mut turn = turn(session.id, "/workspace/project", "general prompt");
+        turn.channel.working_directory = None;
+        let mut command = Command::new("codex");
+
+        adapter.configure_child_process(&mut command, &turn);
+
+        assert_eq!(
+            command.as_std().get_current_dir(),
+            Some(temporary_directory.path()),
+            "folderless direct messages must not inherit Swack's launch directory"
+        );
+    }
+
+    #[tokio::test]
     async fn command_spec_rejects_tampered_durable_values_before_process_creation() {
         let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
         let working_directory = canonical_directory(temporary_directory.path());
@@ -1758,13 +1829,13 @@ mod tests {
         );
 
         turn.agent.model = "gpt-5-codex".to_owned();
-        turn.channel.working_directory = "relative-directory".to_owned();
+        turn.channel.working_directory = Some("relative-directory".to_owned());
         assert_eq!(
             build_codex_command_spec(executable.clone(), &session, &turn).unwrap_err(),
             AgentError::InvalidWorkingDirectory
         );
 
-        turn.channel.working_directory = working_directory;
+        turn.channel.working_directory = Some(working_directory);
         session.provider_session_id = Some("bad\nprovider-session".to_owned());
         assert_eq!(
             build_codex_command_spec(executable.clone(), &session, &turn).unwrap_err(),
@@ -2133,7 +2204,7 @@ mod tests {
             channel: PreparedTurnChannel {
                 id: ChannelId::new(),
                 name: "Project alpha".to_owned(),
-                working_directory: working_directory.to_owned(),
+                working_directory: Some(working_directory.to_owned()),
             },
             agent: PreparedTurnAgent {
                 id: AgentUserId::new(),

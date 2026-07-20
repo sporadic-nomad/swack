@@ -551,20 +551,25 @@ struct NewChannelInput {
 /// Validated values for the initial working context of an agent direct message.
 struct NewDirectMessageInput {
     agent_user_id: crate::domain::AgentUserId,
-    working_directory: CanonicalWorkingDirectory,
+    working_directory: Option<CanonicalWorkingDirectory>,
 }
 
 impl NewDirectMessageInput {
     fn from_request(request: CreateDirectMessageRequest) -> AppResult<Self> {
-        if request.working_directory.len() > MAX_WORKING_DIRECTORY_INPUT_LENGTH {
-            return Err(invalid_working_directory());
-        }
+        let working_directory = request
+            .working_directory
+            .map(|working_directory| {
+                if working_directory.len() > MAX_WORKING_DIRECTORY_INPUT_LENGTH {
+                    return Err(invalid_working_directory());
+                }
+
+                canonicalize_working_directory(PathBuf::from(working_directory))
+            })
+            .transpose()?;
 
         Ok(Self {
             agent_user_id: request.agent_user_id,
-            working_directory: canonicalize_working_directory(PathBuf::from(
-                request.working_directory,
-            ))?,
+            working_directory,
         })
     }
 }
@@ -589,7 +594,7 @@ impl NewChannelInput {
         Ok(NewChannel {
             id: ChannelId::new(),
             name: self.name,
-            working_directory: self.working_directory,
+            working_directory: Some(self.working_directory),
             created_at: created_at.clone(),
             updated_at: created_at,
         })
@@ -606,18 +611,29 @@ fn normalize_channel_name(value: String) -> AppResult<String> {
 
 /// Revalidates durable channel data before it is quoted in a provider prompt.
 ///
-/// Channel creation stores a trimmed name and a canonical, existing directory.
-/// A legacy or externally altered row must meet that full filesystem-backed
-/// contract before prompt assembly can interpolate it. The adapter retains its
-/// immediately-before-spawn check because the directory can still change after
-/// this read.
-pub(crate) fn validate_durable_channel(channel: &Channel) -> AppResult<()> {
+/// Workspace channels store a trimmed name and a canonical, existing directory.
+/// Only a direct message may intentionally omit that context. Any stored
+/// directory must meet the full filesystem-backed contract before prompt
+/// assembly can interpolate it. The adapter retains its immediately-before-
+/// spawn check because the directory can still change after this read.
+pub(crate) fn validate_durable_channel(
+    channel: &Channel,
+    is_direct_message: bool,
+) -> AppResult<()> {
     validate_normalized_channel_name(&channel.name)?;
-    if channel.working_directory.len() > MAX_WORKING_DIRECTORY_INPUT_LENGTH {
+    let Some(working_directory) = channel.working_directory.as_deref() else {
+        return if is_direct_message {
+            Ok(())
+        } else {
+            Err(invalid_working_directory())
+        };
+    };
+
+    if working_directory.len() > MAX_WORKING_DIRECTORY_INPUT_LENGTH {
         return Err(invalid_working_directory());
     }
 
-    let durable_path = Path::new(&channel.working_directory);
+    let durable_path = Path::new(working_directory);
     CanonicalWorkingDirectory::from_canonicalized_path(durable_path)?;
     validate_existing_directory(durable_path)?;
 
@@ -868,9 +884,15 @@ mod tests {
             .channel;
 
         assert_eq!(channel.name, "Project  alpha");
-        assert_eq!(channel.working_directory, expected_directory);
+        assert_eq!(channel.working_directory, Some(expected_directory));
         assert_eq!(channel.created_at, channel.updated_at);
-        assert!(std::path::Path::new(&channel.working_directory).is_absolute());
+        assert!(std::path::Path::new(
+            channel
+                .working_directory
+                .as_deref()
+                .expect("workspace channels retain a directory")
+        )
+        .is_absolute());
     }
 
     #[cfg(unix)]
@@ -896,7 +918,7 @@ mod tests {
             .expect("a directory symlink should be accepted")
             .channel;
 
-        assert_eq!(channel.working_directory, expected_directory);
+        assert_eq!(channel.working_directory, Some(expected_directory));
     }
 
     #[tokio::test]
@@ -913,7 +935,7 @@ mod tests {
                     &unavailable_app_state(),
                     CreateDirectMessageRequest {
                         agent_user_id: agent.id,
-                        working_directory: first_workspace.to_string_lossy().into_owned(),
+                        working_directory: Some(first_workspace.to_string_lossy().into_owned()),
                     },
                 )
                 .await
@@ -932,7 +954,7 @@ mod tests {
                 &available_app_state(),
                 CreateDirectMessageRequest {
                     agent_user_id: agent.id,
-                    working_directory: first_workspace.to_string_lossy().into_owned(),
+                    working_directory: Some(first_workspace.to_string_lossy().into_owned()),
                 },
             )
             .await
@@ -948,7 +970,7 @@ mod tests {
                 &available_app_state(),
                 CreateDirectMessageRequest {
                     agent_user_id: agent.id,
-                    working_directory: second_workspace.to_string_lossy().into_owned(),
+                    working_directory: Some(second_workspace.to_string_lossy().into_owned()),
                 },
             )
             .await
@@ -957,10 +979,12 @@ mod tests {
         assert_eq!(second.channel.channel.id, first.channel.channel.id);
         assert_eq!(
             second.channel.channel.working_directory,
-            fs::canonicalize(&first_workspace)
-                .expect("first workspace should remain readable")
-                .to_string_lossy()
-                .into_owned(),
+            Some(
+                fs::canonicalize(&first_workspace)
+                    .expect("first workspace should remain readable")
+                    .to_string_lossy()
+                    .into_owned()
+            ),
             "the first selected Codex working context remains durable"
         );
 
@@ -1023,6 +1047,29 @@ mod tests {
                 .expect_err("a direct message cannot gain another recipient"),
             AppError::conflict()
         );
+    }
+
+    #[tokio::test]
+    async fn direct_messages_can_start_without_a_project_context() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let service = ChannelService::new(&pool);
+        let agent = insert_named_test_agent_user(&pool, "General assistant").await;
+
+        let direct_message = service
+            .create_direct_message(
+                &available_app_state(),
+                CreateDirectMessageRequest {
+                    agent_user_id: agent.id,
+                    working_directory: None,
+                },
+            )
+            .await
+            .expect("a direct message should not require a project directory")
+            .direct_message;
+
+        assert_eq!(direct_message.channel.channel.working_directory, None);
+        assert_eq!(direct_message.agent_user.id, agent.id);
+        drop(temporary_directory);
     }
 
     #[tokio::test]

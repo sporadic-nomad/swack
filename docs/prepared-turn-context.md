@@ -39,14 +39,15 @@ records the finite `input_limit_exceeded` turn failure instead of exposing the
 transcript data.
 
 The durable channel and agent profile are also revalidated against their
-creation rules immediately before prompt rendering. The channel directory must
-still exist, be a directory, and exactly equal its filesystem-canonical path;
-a legacy or externally altered value that is oversized, untrimmed,
-noncanonical, non-absolute, unavailable, or otherwise invalid is refused with
-the same finite `input_limit_exceeded` failure rather than being interpolated
-into a prompt. The adapter repeats this filesystem-backed canonical-directory
-check immediately before process creation because the directory may change
-after context loading.
+creation rules immediately before prompt rendering. A selected channel
+directory must still exist, be a directory, and exactly equal its
+filesystem-canonical path; a legacy or externally altered value that is
+oversized, untrimmed, noncanonical, non-absolute, unavailable, or otherwise
+invalid is refused with the same finite `input_limit_exceeded` failure rather
+than being interpolated into a prompt. A direct message may intentionally have
+no selected directory. The adapter repeats the filesystem-backed
+canonical-directory check immediately before process creation because a
+selected directory may change after context loading.
 
 # Prompt boundary
 
