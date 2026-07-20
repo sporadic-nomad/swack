@@ -4,7 +4,7 @@ import type { AgentJobStatus, SanitizedFailure } from "$lib/tauri-client";
 export type JobDisplay = {
   id: string;
   agentSessionId: string;
-  triggerEventSeq: number;
+  deliveryThroughSeq: number;
   status: AgentJobStatus;
   failure: SanitizedFailure | null;
   attemptCount: number | null;

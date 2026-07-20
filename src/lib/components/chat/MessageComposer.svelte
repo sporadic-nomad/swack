@@ -27,7 +27,7 @@
     directMessageAgentUserId: string | null;
     canDispatch: boolean;
     codexAvailable: boolean;
-    onSend: (text: string, targetAgentUserIds: string[]) => Promise<boolean>;
+    onSend: (text: string, addressedAgentUserIds: string[]) => Promise<boolean>;
   };
 
   let {
@@ -138,7 +138,7 @@
     return segments;
   }
 
-  function targetAgentUserIdsForMessage(text: string): string[] {
+  function addressedAgentUserIdsForMessage(text: string): string[] {
     // The backend receives resolved IDs and deliberately never parses message
     // text itself. Preserve first appearance and omit duplicate mentions.
     return [...new Set(resolvedMentionsIn(text).map(({ agentUserId }) => agentUserId))];
@@ -179,10 +179,10 @@
     const text = submittedDraft.trim();
     if (!text || !canSend) return;
 
-    const targetAgentUserIds = isDirectMessage && directMessageAgentUserId
+    const addressedAgentUserIds = isDirectMessage && directMessageAgentUserId
       ? [directMessageAgentUserId]
-      : targetAgentUserIdsForMessage(text);
-    const shouldClearDraft = await onSend(text, targetAgentUserIds);
+      : addressedAgentUserIdsForMessage(text);
+    const shouldClearDraft = await onSend(text, addressedAgentUserIds);
     if (shouldClearDraft && draft === submittedDraft) {
       draft = "";
       draftCursor = 0;
@@ -285,12 +285,12 @@
       </div>
     {/if}
   </div>
-  <!-- Dispatch shortcut guidance changes with Codex availability. -->
+  <!-- Addressing guidance changes with Codex availability. -->
   <p class="compose-hint">
     {#if codexAvailable && isDirectMessage}
-      Messages in this direct conversation are sent to {activeChannelName} · <kbd>Enter</kbd> sends · <kbd>Shift + Enter</kbd> adds a new line
+      Messages in this direct conversation address {activeChannelName} · <kbd>Enter</kbd> sends · <kbd>Shift + Enter</kbd> adds a new line
     {:else if codexAvailable}
-      Type <kbd>@</kbd> to choose an invited agent · <kbd>Enter</kbd> sends · <kbd>Shift + Enter</kbd> adds a new line
+      All invited agents receive activity. Type <kbd>@</kbd> to address an agent and require its visible reply · <kbd>Enter</kbd> sends · <kbd>Shift + Enter</kbd> adds a new line
     {:else}
       Read-only while Codex is unavailable. Recheck Codex to enable dispatch.
     {/if}

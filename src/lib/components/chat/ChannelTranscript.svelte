@@ -63,6 +63,38 @@
     return activeMembers.find(({ agent_session_id }) => agent_session_id === sessionId)?.agent_user.display_name ?? "Agent";
   }
 
+  type TextSegment = { text: string; isAddressed: boolean };
+
+  // Highlight only IDs that arrived in canonical durable metadata. The visible
+  // text is used solely to locate that already-authorized display name; typing
+  // a lookalike `@name` can never create an addressed state in the UI.
+  function messageSegments(event: ChannelEvent): TextSegment[] {
+    if (event.type !== "message" || event.addressed_agent_user_ids.length === 0) {
+      return [{ text: event.type === "message" ? event.text : "", isAddressed: false }];
+    }
+    const names = event.addressed_agent_user_ids
+      .map((agentUserId) => memberForAgent(agentUserId)?.agent_user.display_name)
+      .filter((name): name is string => Boolean(name))
+      .sort((left, right) => right.length - left.length);
+    if (names.length === 0) return [{ text: event.text, isAddressed: false }];
+
+    const expression = new RegExp(`@(?:${names.map(escapeRegex).join("|")})(?![\\p{L}\\p{N}_])`, "gu");
+    const segments: TextSegment[] = [];
+    let offset = 0;
+    for (const match of event.text.matchAll(expression)) {
+      const index = match.index ?? 0;
+      if (index > offset) segments.push({ text: event.text.slice(offset, index), isAddressed: false });
+      segments.push({ text: match[0], isAddressed: true });
+      offset = index + match[0].length;
+    }
+    if (offset < event.text.length) segments.push({ text: event.text.slice(offset), isAddressed: false });
+    return segments.length > 0 ? segments : [{ text: event.text, isAddressed: false }];
+  }
+
+  function escapeRegex(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
   function workingLabel(sessionIds: string[]): string {
     const names = sessionIds
       .map((sessionId) => activeMembers.find(({ agent_session_id }) => agent_session_id === sessionId)?.agent_user.display_name)
@@ -131,7 +163,7 @@
           <span class="avatar message-avatar" style={`--avatar: ${colorFor(event.author_agent_user_id ?? event.author_type)}`}>{initials(displayAuthor(event))}</span>
           <div class="message-content">
             <div class="message-meta"><strong>{displayAuthor(event)}</strong><time>{formatTime(event.created_at)}</time></div>
-            <p>{event.text}</p>
+            <p>{#each messageSegments(event) as segment, index (`${index}-${segment.text}`)}<span class:mention-token={segment.isAddressed}>{segment.text}</span>{/each}</p>
           </div>
         </article>
       {/each}

@@ -9,7 +9,6 @@
     utf8ByteLength,
     type AgentSession,
     type AgentJob,
-    type AgentJobStatus,
     type AgentUser,
     type ChannelEvent,
     type ChannelMemberSummary,
@@ -150,7 +149,7 @@
   let visibleJobs = $derived(
     Object.values({ ...jobsFromTranscript(transcript), ...knownJobs })
       .filter((job) => activeMembers.some(({ agent_session_id }) => agent_session_id === job.agentSessionId))
-      .sort((left, right) => right.triggerEventSeq - left.triggerEventSeq)
+      .sort((left, right) => right.deliveryThroughSeq - left.deliveryThroughSeq)
   );
   // A queued job gives immediate feedback after send; starting and running jobs
   // keep it visible until the agent reaches a terminal durable outcome.
@@ -166,7 +165,7 @@
     return {
       id: job.id,
       agentSessionId: job.agent_session_id,
-      triggerEventSeq: job.trigger_event_seq,
+      deliveryThroughSeq: job.delivery_through_seq,
       status: job.status,
       failure: job.failure,
       attemptCount: job.attempt_count
@@ -175,29 +174,46 @@
 
   // Lifecycle events are a compact fallback when a live job notification was missed.
   function jobDisplayFromEvent(event: ChannelEvent): JobDisplay | null {
-    if (event.type === "message") return null;
-
-    const base = {
-      id: event.agent_job_id,
-      agentSessionId: event.agent_session_id,
-      triggerEventSeq: "trigger_event_seq" in event ? event.trigger_event_seq : event.seq,
-      status: "running" as AgentJobStatus,
-      failure: null,
-      attemptCount: null
-    };
     switch (event.type) {
+      case "turn_started":
+      case "session_rebuilt":
+        return {
+          id: event.agent_job_id,
+          agentSessionId: event.agent_session_id,
+          deliveryThroughSeq: event.delivery_through_seq,
+          status: "running",
+          failure: null,
+          attemptCount: null
+        };
       case "turn_finished":
-        return { ...base, status: "completed" };
+        return {
+          id: event.agent_job_id,
+          agentSessionId: event.agent_session_id,
+          deliveryThroughSeq: event.delivery_through_seq,
+          status: "completed",
+          failure: null,
+          attemptCount: null
+        };
       case "turn_failed":
-        return { ...base, status: "failed", failure: event.failure };
+        return {
+          id: event.agent_job_id,
+          agentSessionId: event.agent_session_id,
+          deliveryThroughSeq: event.delivery_through_seq,
+          status: "failed",
+          failure: event.failure,
+          attemptCount: null
+        };
       case "turn_interrupted":
         return {
-          ...base,
+          id: event.agent_job_id,
+          agentSessionId: event.agent_session_id,
+          deliveryThroughSeq: event.delivery_through_seq,
           status: "interrupted",
-          failure: { code: "interrupted", message: "The turn was interrupted." }
+          failure: { code: "interrupted", message: "The turn was interrupted." },
+          attemptCount: null
         };
       default:
-        return base;
+        return null;
     }
   }
 
@@ -440,7 +456,7 @@
     }
   }
 
-  async function createAgentUser(details: { displayName: string; model: string; instructions: string }): Promise<boolean> {
+  async function createAgentUser(details: { displayName: string; model: string; roleSummary: string; instructions: string }): Promise<boolean> {
     // Profile persistence is safe while Codex is unavailable. Channel and
     // invitation writes retain their availability gates because they create
     // runnable workspace state.
@@ -452,6 +468,7 @@
       const response = await tauriClient.createAgentUser({
         display_name: details.displayName,
         model: details.model,
+        role_summary: details.roleSummary,
         instructions: details.instructions
       });
       // A workspace response started before this write must not overwrite the
@@ -643,7 +660,7 @@
     }
   }
 
-  async function sendMessage(text: string, targetAgentUserIds: string[]): Promise<boolean> {
+  async function sendMessage(text: string, addressedAgentUserIds: string[]): Promise<boolean> {
     // Capture the selected channel before awaiting. A response for a channel the
     // user has left must not clear the composer now shown for another channel.
     const requestChannelId = selectedChannelId;
@@ -654,7 +671,7 @@
       const response = await tauriClient.postChannelMessage({
         channel_id: requestChannelId,
         text,
-        target_agent_user_ids: targetAgentUserIds
+        addressed_agent_user_ids: addressedAgentUserIds
       });
       if (selectedChannelId !== requestChannelId) return false;
 

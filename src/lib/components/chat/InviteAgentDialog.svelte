@@ -116,7 +116,7 @@
             >
               <span class="invite-agent-copy">
                 <strong>{agentUser.display_name}</strong>
-                <small>{agentUser.model}</small>
+                <small>{agentUser.role_summary}</small>
               </span>
               <span class="invite-agent-action">Invite</span>
             </button>

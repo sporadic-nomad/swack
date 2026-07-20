@@ -11,6 +11,7 @@ export type Provider = "codex";
 export type EventAuthorType = "local_user" | "agent_user" | "system";
 export type AgentSessionStatus = "idle" | "queued" | "starting" | "running" | "failed" | "needs_rebuild";
 export type AgentJobStatus = "queued" | "starting" | "running" | "completed" | "interrupted" | "failed";
+export type DeliveryReason = "messages" | "membership_changed" | "joined";
 export type ToolOutcome = "completed" | "failed";
 export type AgentFailureCode =
   | "provider_unavailable"
@@ -35,6 +36,7 @@ export type AgentUser = {
   display_name: string;
   provider: Provider;
   model: string;
+  role_summary: string;
   instructions: string;
   created_at: Timestamp;
 };
@@ -44,6 +46,7 @@ export type AgentUserSummary = {
   display_name: string;
   provider: Provider;
   model: string;
+  role_summary: string;
 };
 
 export type Channel = {
@@ -86,7 +89,17 @@ export type SanitizedFailure = {
 export type MessageEventPayload = {
   type: "message";
   text: string;
-  target_agent_user_ids: Uuid[];
+  addressed_agent_user_ids: Uuid[];
+};
+
+export type MemberJoinedEventPayload = {
+  type: "member_joined";
+  agent_user_id: Uuid;
+};
+
+export type MemberLeftEventPayload = {
+  type: "member_left";
+  agent_user_id: Uuid;
 };
 
 export type ToolStartedEventPayload = {
@@ -110,21 +123,21 @@ export type TurnStartedEventPayload = {
   type: "turn_started";
   agent_session_id: Uuid;
   agent_job_id: Uuid;
-  trigger_event_seq: number;
+  delivery_through_seq: number;
 };
 
 export type TurnFinishedEventPayload = {
   type: "turn_finished";
   agent_session_id: Uuid;
   agent_job_id: Uuid;
-  trigger_event_seq: number;
+  delivery_through_seq: number;
 };
 
 export type TurnFailedEventPayload = {
   type: "turn_failed";
   agent_session_id: Uuid;
   agent_job_id: Uuid;
-  trigger_event_seq: number;
+  delivery_through_seq: number;
   failure: SanitizedFailure;
 };
 
@@ -132,19 +145,21 @@ export type TurnInterruptedEventPayload = {
   type: "turn_interrupted";
   agent_session_id: Uuid;
   agent_job_id: Uuid;
-  trigger_event_seq: number;
+  delivery_through_seq: number;
 };
 
 export type SessionRebuiltEventPayload = {
   type: "session_rebuilt";
   agent_session_id: Uuid;
   agent_job_id: Uuid;
-  trigger_event_seq: number;
+  delivery_through_seq: number;
 };
 
 /** This mirrors Rust's flattened, internally tagged `ChannelEventPayload`. */
 export type ChannelEventPayload =
   | MessageEventPayload
+  | MemberJoinedEventPayload
+  | MemberLeftEventPayload
   | ToolStartedEventPayload
   | ToolFinishedEventPayload
   | TurnStartedEventPayload
@@ -167,7 +182,8 @@ export type AgentSession = {
   channel_id: Uuid;
   agent_user_id: Uuid;
   status: AgentSessionStatus;
-  last_delivered_seq: number;
+  last_delivered_message_seq: number;
+  last_processed_activity_seq: number;
   last_completed_turn_seq: number | null;
   created_at: Timestamp;
   updated_at: Timestamp;
@@ -176,7 +192,10 @@ export type AgentSession = {
 export type AgentJob = {
   id: Uuid;
   agent_session_id: Uuid;
-  trigger_event_seq: number;
+  delivery_through_seq: number;
+  delivery_reasons: DeliveryReason[];
+  bootstrap_history_through_seq: number | null;
+  eligible_at: Timestamp;
   status: AgentJobStatus;
   attempt_count: number;
   failure: SanitizedFailure | null;
@@ -204,6 +223,7 @@ export type ChannelEventPage = {
 export type CreateAgentUserRequest = {
   display_name: string;
   model: string;
+  role_summary: string;
   instructions: string;
 };
 export type CreateAgentUserResponse = { agent_user: AgentUser };
@@ -223,7 +243,7 @@ export type InviteAgentToChannelRequest = { channel_id: Uuid; agent_user_id: Uui
 export type InviteAgentToChannelResponse = { member: ChannelMember; session: AgentSession };
 export type ListChannelEventsRequest = { channel_id: Uuid; page: EventPageRequest };
 export type ListChannelEventsResponse = { page: ChannelEventPage; members: ChannelMemberSummary[] };
-export type PostChannelMessageRequest = { channel_id: Uuid; text: string; target_agent_user_ids: Uuid[] };
+export type PostChannelMessageRequest = { channel_id: Uuid; text: string; addressed_agent_user_ids: Uuid[] };
 export type PostChannelMessageResponse = { event: ChannelEvent; jobs: AgentJob[] };
 export type GetAgentSessionRequest = { channel_id: Uuid; agent_user_id: Uuid };
 export type GetAgentSessionResponse = { session: AgentSession };
@@ -269,7 +289,7 @@ export type FrontendEvent =
 export const MAX_AGENT_OUTPUT_DELTA_BYTES = 32_000;
 const MAX_DURABLE_MESSAGE_TEXT_BYTES = 32_000;
 const MAX_COMPACT_TOOL_TEXT_BYTES = 160;
-const MAX_MESSAGE_TARGETS = 32;
+const MAX_MESSAGE_ADDRESSEES = 32;
 const utf8Encoder = typeof TextEncoder === "undefined" ? null : new TextEncoder();
 
 /**
@@ -351,7 +371,15 @@ function isOneOf<T extends string>(value: unknown, values: readonly T[]): value 
 }
 
 function isUuidList(value: unknown): value is Uuid[] {
-  return Array.isArray(value) && value.length <= MAX_MESSAGE_TARGETS && value.every(isString);
+  return Array.isArray(value) && value.length <= MAX_MESSAGE_ADDRESSEES && value.every(isString);
+}
+
+function isDeliveryReasons(value: unknown): value is DeliveryReason[] {
+  return Array.isArray(value)
+    && value.length > 0
+    && value.length <= 3
+    && new Set(value).size === value.length
+    && value.every((reason) => isOneOf(reason, ["messages", "membership_changed", "joined"] as const));
 }
 
 function isBoundedUtf8String(value: unknown, maximumBytes: number): value is string {
@@ -436,10 +464,13 @@ function isChannelEvent(value: unknown): value is ChannelEvent {
     || !isString(value.created_at)
     || !isString(value.type)) return false;
 
-  const hasTurnFields = () => isString(value.agent_session_id) && isString(value.agent_job_id) && isFiniteNumber(value.trigger_event_seq);
+  const hasTurnFields = () => isString(value.agent_session_id) && isString(value.agent_job_id) && isFiniteNumber(value.delivery_through_seq);
   switch (value.type) {
     case "message":
-      return isBoundedUtf8String(value.text, MAX_DURABLE_MESSAGE_TEXT_BYTES) && isUuidList(value.target_agent_user_ids);
+      return isBoundedUtf8String(value.text, MAX_DURABLE_MESSAGE_TEXT_BYTES) && isUuidList(value.addressed_agent_user_ids);
+    case "member_joined":
+    case "member_left":
+      return isString(value.agent_user_id);
     case "tool_started":
       return isString(value.agent_session_id) && isString(value.agent_job_id)
         && isBoundedUtf8String(value.tool_name, MAX_COMPACT_TOOL_TEXT_BYTES)
@@ -465,7 +496,10 @@ function isAgentJob(value: unknown): value is AgentJob {
   return isRecord(value)
     && isString(value.id)
     && isString(value.agent_session_id)
-    && isFiniteNumber(value.trigger_event_seq)
+    && isFiniteNumber(value.delivery_through_seq)
+    && isDeliveryReasons(value.delivery_reasons)
+    && (value.bootstrap_history_through_seq === null || isFiniteNumber(value.bootstrap_history_through_seq))
+    && isString(value.eligible_at)
     && isOneOf(value.status, ["queued", "starting", "running", "completed", "interrupted", "failed"] as const)
     && isFiniteNumber(value.attempt_count)
     && (value.failure === null || isSanitizedFailure(value.failure))
@@ -480,7 +514,8 @@ function isAgentSession(value: unknown): value is AgentSession {
     && isString(value.channel_id)
     && isString(value.agent_user_id)
     && isOneOf(value.status, ["idle", "queued", "starting", "running", "failed", "needs_rebuild"] as const)
-    && isFiniteNumber(value.last_delivered_seq)
+    && isFiniteNumber(value.last_delivered_message_seq)
+    && isFiniteNumber(value.last_processed_activity_seq)
     && (value.last_completed_turn_seq === null || isFiniteNumber(value.last_completed_turn_seq))
     && isString(value.created_at)
     && isString(value.updated_at);

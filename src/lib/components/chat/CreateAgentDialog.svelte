@@ -4,6 +4,7 @@
   type AgentDetails = {
     displayName: string;
     model: string;
+    roleSummary: string;
     instructions: string;
   };
 
@@ -34,6 +35,7 @@
   let dialog = $state<HTMLDialogElement | null>(null);
   let displayName = $state("");
   let model = $state<string>(defaultAgentModel);
+  let roleSummary = $state("");
   let instructions = $state("");
   let isSubmitting = $state(false);
   let isSaving = $derived(isCreatingAgent || isSubmitting);
@@ -41,6 +43,7 @@
   function resetForm() {
     displayName = "";
     model = defaultAgentModel;
+    roleSummary = "";
     instructions = "";
   }
 
@@ -65,7 +68,7 @@
     if (isSaving) return;
     isSubmitting = true;
     try {
-      const created = await onCreateAgent({ displayName, model, instructions });
+      const created = await onCreateAgent({ displayName, model, roleSummary, instructions });
       if (created) {
         resetForm();
         onClose();
@@ -124,6 +127,19 @@
         <option value={agentModel}>{agentModel}</option>
       {/each}
     </select>
+
+    <label for="create-agent-role-summary">Public role summary</label>
+    <input
+      id="create-agent-role-summary"
+      bind:value={roleSummary}
+      oninput={onClearCreateAgentError}
+      disabled={isSaving}
+      maxlength="160"
+      required
+      autocomplete="off"
+      aria-describedby="create-agent-role-summary-help"
+    />
+    <small id="create-agent-role-summary-help">A short, public description shown to collaborators. Persona instructions remain private.</small>
 
     <label for="create-agent-instructions">Persona instructions</label>
     <textarea

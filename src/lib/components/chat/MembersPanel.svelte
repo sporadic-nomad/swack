@@ -58,7 +58,7 @@
     {#each activeMembers as member (member.agent_user.id)}
       <div class="person">
         <span class="avatar person-avatar" style={`--avatar: ${colorFor(member.agent_user.id)}`}>{initials(member.agent_user.display_name)}</span>
-        <span class="person-copy"><strong>{member.agent_user.display_name}</strong><small>{statusCopy(member)}</small></span>
+        <span class="person-copy"><strong>{member.agent_user.display_name}</strong><small>{member.agent_user.role_summary}</small><small>{statusCopy(member)}</small></span>
         <span class:online={statusCopy(member) === "running" || statusCopy(member) === "idle"} class:away={statusCopy(member) === "queued" || statusCopy(member) === "starting"} class="presence"></span>
       </div>
     {:else}
