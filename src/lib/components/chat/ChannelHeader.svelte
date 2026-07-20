@@ -46,6 +46,7 @@
   <div class="header-actions">
     {#if selectedChannel && !isDirectMessage}
       <button
+        type="button"
         class="invite-control"
         onclick={onOpenInvite}
         aria-label="Invite agent"
@@ -54,8 +55,8 @@
         title="Invite agent"
       >
         <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M15 19a6 6 0 0 0-12 0"/>
-          <circle cx="9" cy="8" r="4"/>
+          <circle cx="8" cy="7" r="4"/>
+          <path d="M2 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2"/>
           <path d="M19 8v6"/>
           <path d="M16 11h6"/>
         </svg>
@@ -73,22 +74,22 @@
         title={`Codex ${availability.version} ready`}
       >
         <svg viewBox="0 0 24 24" aria-hidden="true">
-          <circle cx="12" cy="12" r="9"/>
-          <path d="M20 6 9 17l-5-5"/>
+          <circle cx="12" cy="12" r="8.5"/>
+          <path d="m8.25 12.25 2.35 2.35 5.25-5.9"/>
         </svg>
       </span>
     {/if}
-    <button class="member-stack" onclick={onToggleMembers} aria-label="Toggle member list">
+    <button type="button" class="member-stack" onclick={onToggleMembers} aria-label="Toggle member list">
       {#each activeMembers.slice(0, 3) as member, index (member.agent_user.id)}
         <span class={`mini-avatar a${index + 1}`} style={`background: ${colorFor(member.agent_user.id)}`}>{initials(member.agent_user.display_name)}</span>
       {/each}
       <span>{activeMembers.length}</span>
     </button>
     <div class="header-rule"></div>
-    <button class="icon-button" aria-label="Channel details" disabled>
+    <button type="button" class="icon-button" aria-label="Channel details" title="Channel details" disabled>
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10v6"/><path d="M12 7h.01"/></svg>
     </button>
-    <button class="icon-button" aria-label="More options" disabled>
+    <button type="button" class="icon-button" aria-label="More options" title="More options" disabled>
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="19" cy="12" r="1" fill="currentColor"/></svg>
     </button>
   </div>
