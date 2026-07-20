@@ -480,7 +480,7 @@ async fn persisted_timestamp_fields_accept_direct_sqlx_datetime_utc_binds() {
             i64::try_from(index + 1).expect("small test sequence should fit i64"),
             "local_user",
             None,
-            r#"{"type":"message","text":"timestamp","target_agent_user_ids":[]}"#,
+            r#"{"type":"message","text":"timestamp","addressed_agent_user_ids":[]}"#,
             timestamp.clone(),
         )
         .await
@@ -742,7 +742,7 @@ async fn channel_events_enforce_transcript_ordering_authorship_and_json_storage(
         1,
         "local_user",
         None,
-        r#"{"type":"message","text":"Hello","target_agent_user_ids":[]}"#,
+        r#"{"type":"message","text":"Hello","addressed_agent_user_ids":[]}"#,
     )
     .await
     .expect("the first local-user event should insert");
@@ -753,7 +753,7 @@ async fn channel_events_enforce_transcript_ordering_authorship_and_json_storage(
         2,
         "agent_user",
         Some(AGENT_USER_ID),
-        r#"{"type":"message","text":"Hi","target_agent_user_ids":[]}"#,
+        r#"{"type":"message","text":"Hi","addressed_agent_user_ids":[]}"#,
     )
     .await
     .expect("an invited agent can author an event in its channel");
@@ -777,7 +777,7 @@ async fn channel_events_enforce_transcript_ordering_authorship_and_json_storage(
             1,
             "local_user",
             None,
-            r#"{"type":"message","text":"duplicate","target_agent_user_ids":[]}"#,
+            r#"{"type":"message","text":"duplicate","addressed_agent_user_ids":[]}"#,
         )
         .await
         .is_err(),
@@ -805,7 +805,7 @@ async fn channel_events_enforce_transcript_ordering_authorship_and_json_storage(
             3,
             "local_user",
             Some(AGENT_USER_ID),
-            r#"{"type":"message","text":"bad author","target_agent_user_ids":[]}"#,
+            r#"{"type":"message","text":"bad author","addressed_agent_user_ids":[]}"#,
         )
         .await
         .is_err(),
@@ -819,7 +819,7 @@ async fn channel_events_enforce_transcript_ordering_authorship_and_json_storage(
             3,
             "agent_user",
             None,
-            r#"{"type":"message","text":"bad author","target_agent_user_ids":[]}"#,
+            r#"{"type":"message","text":"bad author","addressed_agent_user_ids":[]}"#,
         )
         .await
         .is_err(),
@@ -833,7 +833,7 @@ async fn channel_events_enforce_transcript_ordering_authorship_and_json_storage(
             3,
             "agent_user",
             Some(SECOND_AGENT_USER_ID),
-            r#"{"type":"message","text":"bad member","target_agent_user_ids":[]}"#,
+            r#"{"type":"message","text":"bad member","addressed_agent_user_ids":[]}"#,
         )
         .await
         .is_err(),
@@ -847,7 +847,7 @@ async fn channel_events_enforce_transcript_ordering_authorship_and_json_storage(
             3,
             "local_user",
             None,
-            r#"{"type":"message","text":"bad id","target_agent_user_ids":[]}"#,
+            r#"{"type":"message","text":"bad id","addressed_agent_user_ids":[]}"#,
         )
         .await
         .is_err(),
@@ -861,7 +861,7 @@ async fn channel_events_enforce_transcript_ordering_authorship_and_json_storage(
             0,
             "local_user",
             None,
-            r#"{"type":"message","text":"zero sequence","target_agent_user_ids":[]}"#,
+            r#"{"type":"message","text":"zero sequence","addressed_agent_user_ids":[]}"#,
         )
         .await
         .is_err(),

@@ -582,7 +582,7 @@ mod tests {
         let oversized_payload =
             serde_json::to_string(&ChannelEventPayload::Message(MessageEventPayload {
                 text: "x".repeat(MAX_PREPARED_TURN_MESSAGE_BYTES + 1),
-                target_agent_user_ids: Vec::new(),
+                addressed_agent_user_ids: Vec::new(),
             }))
             .expect("legacy payload should serialize");
         sqlx::query("UPDATE channel_events SET body_json = ? WHERE id = ?")
@@ -939,7 +939,7 @@ mod tests {
                 author_agent_user_id,
                 payload: ChannelEventPayload::Message(MessageEventPayload {
                     text: text.to_owned(),
-                    target_agent_user_ids: Vec::new(),
+                    addressed_agent_user_ids: Vec::new(),
                 }),
                 created_at: timestamp(second),
             },

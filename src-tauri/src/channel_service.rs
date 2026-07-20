@@ -435,13 +435,13 @@ impl<'a> ChannelService<'a> {
         repositories::validate_direct_message_targets(
             &mut transaction,
             input.channel_id,
-            &input.payload.target_agent_user_ids,
+            &input.payload.addressed_agent_user_ids,
         )
         .await?;
         let target_session_ids = repositories::validate_channel_targets_and_get_session_ids(
             &mut transaction,
             input.channel_id,
-            &input.payload.target_agent_user_ids,
+            &input.payload.addressed_agent_user_ids,
         )
         .await?;
         let event = repositories::append_channel_event(
@@ -531,7 +531,7 @@ impl<'a> ChannelService<'a> {
         let target_session_ids = repositories::validate_channel_targets_and_get_session_ids(
             &mut transaction,
             input.channel_id,
-            &input.payload.target_agent_user_ids,
+            &input.payload.addressed_agent_user_ids,
         )
         .await?;
 
@@ -580,7 +580,7 @@ impl PostChannelMessageInput {
     fn from_request(request: PostChannelMessageRequest) -> AppResult<Self> {
         let payload = MessageEventPayload {
             text: request.text.trim().to_owned(),
-            target_agent_user_ids: request.target_agent_user_ids,
+            addressed_agent_user_ids: request.target_agent_user_ids,
         };
 
         // V1 rejects duplicate explicit targets instead of silently changing a
@@ -1192,7 +1192,7 @@ mod tests {
             None,
             ChannelEventPayload::Message(MessageEventPayload {
                 text: "Completed work can be removed.".to_owned(),
-                target_agent_user_ids: Vec::new(),
+                addressed_agent_user_ids: Vec::new(),
             }),
         )
         .await;
@@ -1463,7 +1463,7 @@ mod tests {
             posted.event.payload,
             ChannelEventPayload::Message(MessageEventPayload {
                 text: "Please review this change.".to_owned(),
-                target_agent_user_ids: vec![agent.id],
+                addressed_agent_user_ids: vec![agent.id],
             })
         );
 
@@ -1583,7 +1583,7 @@ mod tests {
             None,
             ChannelEventPayload::Message(MessageEventPayload {
                 text: "Durable context".to_owned(),
-                target_agent_user_ids: Vec::new(),
+                addressed_agent_user_ids: Vec::new(),
             }),
         )
         .await;
@@ -1653,7 +1653,7 @@ mod tests {
             None,
             ChannelEventPayload::Message(MessageEventPayload {
                 text: "Please investigate this.".to_owned(),
-                target_agent_user_ids: Vec::new(),
+                addressed_agent_user_ids: Vec::new(),
             }),
         )
         .await;
@@ -1676,7 +1676,7 @@ mod tests {
             Some(agent_user.id),
             ChannelEventPayload::Message(MessageEventPayload {
                 text: "I found the issue.".to_owned(),
-                target_agent_user_ids: Vec::new(),
+                addressed_agent_user_ids: Vec::new(),
             }),
         )
         .await;
@@ -1929,7 +1929,7 @@ mod tests {
             response.event.payload,
             ChannelEventPayload::Message(MessageEventPayload {
                 text: "Please investigate the failing check.".to_owned(),
-                target_agent_user_ids: vec![second_agent.id, first_agent.id],
+                addressed_agent_user_ids: vec![second_agent.id, first_agent.id],
             })
         );
         assert_eq!(response.jobs.len(), 2);
@@ -1976,7 +1976,7 @@ mod tests {
             serde_json::json!({
                 "type": "message",
                 "text": "Please investigate the failing check.",
-                "target_agent_user_ids": [second_agent.id, first_agent.id]
+                "addressed_agent_user_ids": [second_agent.id, first_agent.id]
             }),
             "the audit payload contains only the closed message schema and typed target IDs"
         );
@@ -2080,8 +2080,8 @@ mod tests {
                     },
                 )
                 .await
-                .expect_err("duplicate targets are deliberately rejected"),
-            AppError::validation_with_message("Agent targets must be unique.")
+                .expect_err("duplicate addressed IDs are deliberately rejected"),
+            AppError::validation_with_message("Addressed agents must be unique.")
         );
         assert!(service
             .list_channel_events(ListChannelEventsRequest {
@@ -2172,7 +2172,7 @@ mod tests {
             response.event.payload,
             ChannelEventPayload::Message(MessageEventPayload {
                 text: "An ordinary human-only note.".to_owned(),
-                target_agent_user_ids: Vec::new(),
+                addressed_agent_user_ids: Vec::new(),
             })
         );
         assert_eq!(
@@ -2397,7 +2397,7 @@ mod tests {
             None,
             ChannelEventPayload::Message(MessageEventPayload {
                 text: "Persisted transcript event".to_owned(),
-                target_agent_user_ids: Vec::new(),
+                addressed_agent_user_ids: Vec::new(),
             }),
         )
         .await;

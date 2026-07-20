@@ -49,6 +49,12 @@ An immutable, ordered record of activity in a room, such as a user message,
 agent progress update, or agent response. Room events are the durable source
 from which agent context and UI history are rebuilt.
 
+Message events carry frontend-resolved `addressed_agent_user_ids` alongside
+their visible text; those IDs describe reply obligations and are never inferred
+from text. `member_joined` and `member_left` are typed system-authored activity
+events. They remain available to delivery reconciliation while staying out of
+the visible message transcript.
+
 ## Agent
 
 A configured coding-agent participant that can receive room context and

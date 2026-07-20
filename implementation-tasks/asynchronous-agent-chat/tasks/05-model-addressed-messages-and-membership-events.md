@@ -1,6 +1,6 @@
 # T05 — Model addressed messages and membership events
 
-**Status:** not started  
+**Status:** complete
 **Depends on:** T01
 
 ## Goal
@@ -21,3 +21,11 @@ Replace target-only message metadata with typed activity records.
 
 - Domain serialization round-trips all three activity shapes.
 - Invalid payloads and stale `target_agent_user_ids` shapes are rejected.
+
+## Completion note
+
+2026-07-20 — Replaced persisted message target metadata with
+`addressed_agent_user_ids`, added typed system-authored `member_joined` and
+`member_left` payloads, and added strict payload-wire validation. Membership
+events are delivery activity but not transcript messages. Focused Rust domain
+tests pass.

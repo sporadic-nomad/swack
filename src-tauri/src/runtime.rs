@@ -1940,8 +1940,8 @@ mod tests {
         );
         assert!(matches!(
             &completed_events.events[3].payload,
-            ChannelEventPayload::Message(MessageEventPayload { text, target_agent_user_ids })
-                if text == "Final answer" && target_agent_user_ids.is_empty()
+            ChannelEventPayload::Message(MessageEventPayload { text, addressed_agent_user_ids })
+                if text == "Final answer" && addressed_agent_user_ids.is_empty()
         ));
         assert_eq!(
             emitter
@@ -3263,7 +3263,7 @@ mod tests {
                     author_agent_user_id: None,
                     payload: ChannelEventPayload::Message(MessageEventPayload {
                         text: text.to_owned(),
-                        target_agent_user_ids: Vec::new(),
+                        addressed_agent_user_ids: Vec::new(),
                     }),
                     created_at: Timestamp::now().unwrap(),
                 },
@@ -3367,7 +3367,7 @@ mod tests {
                     author_agent_user_id: None,
                     payload: ChannelEventPayload::Message(MessageEventPayload {
                         text: format!("message {sequence}"),
-                        target_agent_user_ids: Vec::new(),
+                        addressed_agent_user_ids: Vec::new(),
                     }),
                     created_at: Timestamp::now().unwrap(),
                 },

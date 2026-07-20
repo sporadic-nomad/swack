@@ -277,7 +277,7 @@ mod tests {
             author_agent_user_id: None,
             payload: ChannelEventPayload::Message(MessageEventPayload {
                 text: "Please investigate this failure.".to_owned(),
-                target_agent_user_ids: vec![],
+                addressed_agent_user_ids: vec![],
             }),
             created_at: timestamp.clone(),
         };
@@ -318,7 +318,7 @@ mod tests {
                     "author_agent_user_id": null,
                     "type": "message",
                     "text": "Please investigate this failure.",
-                    "target_agent_user_ids": [],
+                    "addressed_agent_user_ids": [],
                     "created_at": "2026-07-19T00:00:00Z"
                 }
             })

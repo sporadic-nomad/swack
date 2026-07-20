@@ -1783,7 +1783,7 @@ pub async fn complete_running_agent_turn(
             author_agent_user_id: Some(session.agent_user_id),
             payload: ChannelEventPayload::Message(MessageEventPayload {
                 text: final_text,
-                target_agent_user_ids: Vec::new(),
+                addressed_agent_user_ids: Vec::new(),
             }),
             created_at: completed_at.clone(),
         },
@@ -3338,9 +3338,9 @@ mod tests {
             ChannelEvent {
                 author_type: EventAuthorType::AgentUser,
                 author_agent_user_id: Some(author_id),
-                payload: ChannelEventPayload::Message(MessageEventPayload { text, target_agent_user_ids }),
+                payload: ChannelEventPayload::Message(MessageEventPayload { text, addressed_agent_user_ids }),
                 ..
-            } if *author_id == agent.id && text == "Implemented it." && target_agent_user_ids.is_empty()
+            } if *author_id == agent.id && text == "Implemented it." && addressed_agent_user_ids.is_empty()
         ));
     }
 
@@ -3552,7 +3552,7 @@ mod tests {
             author_agent_user_id: None,
             payload: ChannelEventPayload::Message(MessageEventPayload {
                 text: text.to_owned(),
-                target_agent_user_ids: Vec::new(),
+                addressed_agent_user_ids: Vec::new(),
             }),
             created_at: timestamp(timestamp_second),
         }

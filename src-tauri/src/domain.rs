@@ -85,7 +85,7 @@ pub const MAX_EVENT_PAGE_SIZE: u32 = 100;
 
 /// Largest UTF-8 payload accepted for one durable chat message or live text delta.
 pub const MAX_MESSAGE_TEXT_LENGTH: usize = 32_000;
-const MAX_MESSAGE_TARGETS: usize = 32;
+const MAX_MESSAGE_ADDRESSEES: usize = 32;
 const MAX_COMPACT_TOOL_TEXT_LENGTH: usize = 160;
 
 macro_rules! uuid_identifier {
@@ -176,6 +176,8 @@ pub enum EventAuthorType {
 #[serde(rename_all = "snake_case")]
 pub enum ChannelEventType {
     Message,
+    MemberJoined,
+    MemberLeft,
     ToolStarted,
     ToolFinished,
     TurnStarted,
@@ -381,9 +383,28 @@ pub struct DirectMessageSummary {
 
 /// A canonical local-user or agent-user chat message payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MessageEventPayload {
     pub text: String,
-    pub target_agent_user_ids: Vec<AgentUserId>,
+    /// Durable IDs resolved by the frontend before it posts a local-user message.
+    ///
+    /// These IDs describe reply obligation only; they never select the
+    /// recipients of a delivery. The backend does not derive them from text.
+    pub addressed_agent_user_ids: Vec<AgentUserId>,
+}
+
+/// A system-authored record that an agent user joined the channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberJoinedEventPayload {
+    pub agent_user_id: AgentUserId,
+}
+
+/// A system-authored record that an agent user left the channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberLeftEventPayload {
+    pub agent_user_id: AgentUserId,
 }
 
 /// A compact, sanitized notification that Codex started a tool.
@@ -454,6 +475,8 @@ pub struct SessionRebuiltEventPayload {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChannelEventPayload {
     Message(MessageEventPayload),
+    MemberJoined(MemberJoinedEventPayload),
+    MemberLeft(MemberLeftEventPayload),
     ToolStarted(ToolStartedEventPayload),
     ToolFinished(ToolFinishedEventPayload),
     TurnStarted(TurnStartedEventPayload),
@@ -468,6 +491,8 @@ impl ChannelEventPayload {
     pub const fn event_type(&self) -> ChannelEventType {
         match self {
             Self::Message(_) => ChannelEventType::Message,
+            Self::MemberJoined(_) => ChannelEventType::MemberJoined,
+            Self::MemberLeft(_) => ChannelEventType::MemberLeft,
             Self::ToolStarted(_) => ChannelEventType::ToolStarted,
             Self::ToolFinished(_) => ChannelEventType::ToolFinished,
             Self::TurnStarted(_) => ChannelEventType::TurnStarted,
@@ -483,10 +508,22 @@ impl ChannelEventPayload {
         matches!(self, Self::Message(_))
     }
 
+    /// Returns whether this payload is canonical activity that can wake a delivery.
+    ///
+    /// Membership activity is deliberately not transcript content, but it is
+    /// retained so delivery reconciliation can refresh participant state.
+    pub const fn is_delivery_activity(&self) -> bool {
+        matches!(
+            self,
+            Self::Message(_) | Self::MemberJoined(_) | Self::MemberLeft(_)
+        )
+    }
+
     /// Validates the compact, typed JSON shape before it is written to SQLite.
     pub fn validate(&self) -> AppResult<()> {
         match self {
             Self::Message(payload) => validate_message_payload(payload),
+            Self::MemberJoined(_) | Self::MemberLeft(_) => Ok(()),
             Self::ToolStarted(payload) => {
                 validate_compact_tool_text(&payload.tool_name)?;
                 validate_compact_tool_text(&payload.label)
@@ -541,19 +578,25 @@ impl ChannelEvent {
                 match (self.author_type, self.author_agent_user_id) {
                     (EventAuthorType::LocalUser, None) => Ok(()),
                     (EventAuthorType::AgentUser, Some(_))
-                        if payload.target_agent_user_ids.is_empty() =>
+                        if payload.addressed_agent_user_ids.is_empty() =>
                     {
                         Ok(())
                     }
                     (EventAuthorType::AgentUser, Some(_)) => {
                         Err(AppError::validation_with_message(
-                            "Only local-user messages can target agents.",
+                            "Only local-user messages can address agents.",
                         ))
                     }
                     _ => Err(AppError::validation_with_message(
                         "The event author is invalid for its payload.",
                     )),
                 }
+            }
+            ChannelEventPayload::MemberJoined(_) | ChannelEventPayload::MemberLeft(_)
+                if self.author_type == EventAuthorType::System
+                    && self.author_agent_user_id.is_none() =>
+            {
+                Ok(())
             }
             _ if self.author_type == EventAuthorType::System
                 && self.author_agent_user_id.is_none() =>
@@ -1093,21 +1136,21 @@ fn validate_message_payload(payload: &MessageEventPayload) -> AppResult<()> {
         ));
     }
 
-    if payload.target_agent_user_ids.len() > MAX_MESSAGE_TARGETS {
+    if payload.addressed_agent_user_ids.len() > MAX_MESSAGE_ADDRESSEES {
         return Err(AppError::validation_with_message(
-            "Too many agent targets were requested.",
+            "Too many addressed agents were requested.",
         ));
     }
 
-    let unique_target_count = payload
-        .target_agent_user_ids
+    let unique_addressed_agent_count = payload
+        .addressed_agent_user_ids
         .iter()
         .copied()
         .collect::<HashSet<_>>()
         .len();
-    if unique_target_count != payload.target_agent_user_ids.len() {
+    if unique_addressed_agent_count != payload.addressed_agent_user_ids.len() {
         return Err(AppError::validation_with_message(
-            "Agent targets must be unique.",
+            "Addressed agents must be unique.",
         ));
     }
 
@@ -1200,6 +1243,8 @@ mod tests {
 
         let event_types = [
             (ChannelEventType::Message, "message"),
+            (ChannelEventType::MemberJoined, "member_joined"),
+            (ChannelEventType::MemberLeft, "member_left"),
             (ChannelEventType::ToolStarted, "tool_started"),
             (ChannelEventType::ToolFinished, "tool_finished"),
             (ChannelEventType::TurnStarted, "turn_started"),
@@ -1315,10 +1360,10 @@ mod tests {
 
     #[test]
     fn event_payloads_are_typed_and_validate_their_safe_shapes() {
-        let duplicate_target = AgentUserId::new();
+        let duplicate_addressee = AgentUserId::new();
         let payload = ChannelEventPayload::Message(MessageEventPayload {
             text: "Please review this change".to_owned(),
-            target_agent_user_ids: vec![duplicate_target, duplicate_target],
+            addressed_agent_user_ids: vec![duplicate_addressee, duplicate_addressee],
         });
 
         assert_eq!(payload.event_type(), ChannelEventType::Message);
@@ -1354,6 +1399,100 @@ mod tests {
     }
 
     #[test]
+    fn channel_activity_shapes_round_trip_and_keep_membership_out_of_transcript_content() {
+        let channel_id = ChannelId::new();
+        let member_id = AgentUserId::new();
+        let timestamp = Timestamp::now().unwrap();
+        let events = [
+            ChannelEvent {
+                id: ChannelEventId::new(),
+                channel_id,
+                seq: 1,
+                author_type: EventAuthorType::LocalUser,
+                author_agent_user_id: None,
+                payload: ChannelEventPayload::Message(MessageEventPayload {
+                    text: "Please review this change".to_owned(),
+                    addressed_agent_user_ids: vec![member_id],
+                }),
+                created_at: timestamp.clone(),
+            },
+            ChannelEvent {
+                id: ChannelEventId::new(),
+                channel_id,
+                seq: 2,
+                author_type: EventAuthorType::System,
+                author_agent_user_id: None,
+                payload: ChannelEventPayload::MemberJoined(MemberJoinedEventPayload {
+                    agent_user_id: member_id,
+                }),
+                created_at: timestamp.clone(),
+            },
+            ChannelEvent {
+                id: ChannelEventId::new(),
+                channel_id,
+                seq: 3,
+                author_type: EventAuthorType::System,
+                author_agent_user_id: None,
+                payload: ChannelEventPayload::MemberLeft(MemberLeftEventPayload {
+                    agent_user_id: member_id,
+                }),
+                created_at: timestamp,
+            },
+        ];
+
+        for event in &events {
+            event.validate().unwrap();
+            let serialized = serde_json::to_value(event).unwrap();
+            assert_eq!(
+                serde_json::from_value::<ChannelEvent>(serialized).unwrap(),
+                event.clone()
+            );
+            assert!(event.payload.is_delivery_activity());
+        }
+
+        assert!(events[0].payload.is_chat_message());
+        assert!(!events[1].payload.is_chat_message());
+        assert!(!events[2].payload.is_chat_message());
+    }
+
+    #[test]
+    fn stale_message_target_metadata_and_invalid_membership_shapes_are_rejected() {
+        let member_id = AgentUserId::new();
+        assert!(
+            serde_json::from_value::<ChannelEventPayload>(serde_json::json!({
+                "type": "message",
+                "text": "Please review this change",
+                "target_agent_user_ids": [member_id],
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ChannelEventPayload>(serde_json::json!({
+                "type": "member_joined",
+                "agent_user_id": member_id,
+                "unexpected": true,
+            }))
+            .is_err()
+        );
+
+        let invalid_author = ChannelEvent {
+            id: ChannelEventId::new(),
+            channel_id: ChannelId::new(),
+            seq: 1,
+            author_type: EventAuthorType::LocalUser,
+            author_agent_user_id: None,
+            payload: ChannelEventPayload::MemberJoined(MemberJoinedEventPayload {
+                agent_user_id: member_id,
+            }),
+            created_at: Timestamp::now().unwrap(),
+        };
+        assert_eq!(
+            invalid_author.validate().unwrap_err(),
+            AppError::validation_with_message("The event author is invalid for its payload.")
+        );
+    }
+
+    #[test]
     fn canonical_events_serialize_the_payload_kind_without_untyped_body_json() {
         let channel_event = ChannelEvent {
             id: ChannelEventId::new(),
@@ -1363,7 +1502,7 @@ mod tests {
             author_agent_user_id: None,
             payload: ChannelEventPayload::Message(MessageEventPayload {
                 text: "Please review this change".to_owned(),
-                target_agent_user_ids: vec![AgentUserId::new()],
+                addressed_agent_user_ids: vec![AgentUserId::new()],
             }),
             created_at: Timestamp::now().unwrap(),
         };
@@ -1380,7 +1519,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_authored_messages_cannot_target_agents() {
+    fn agent_authored_messages_cannot_address_agents() {
         let channel_event = ChannelEvent {
             id: ChannelEventId::new(),
             channel_id: ChannelId::new(),
@@ -1389,14 +1528,14 @@ mod tests {
             author_agent_user_id: Some(AgentUserId::new()),
             payload: ChannelEventPayload::Message(MessageEventPayload {
                 text: "Please review this change".to_owned(),
-                target_agent_user_ids: vec![AgentUserId::new()],
+                addressed_agent_user_ids: vec![AgentUserId::new()],
             }),
             created_at: Timestamp::now().unwrap(),
         };
 
         assert_eq!(
             channel_event.validate().unwrap_err(),
-            AppError::validation_with_message("Only local-user messages can target agents.")
+            AppError::validation_with_message("Only local-user messages can address agents.")
         );
     }
 
