@@ -24,8 +24,8 @@ use crate::{
         FrontendEventEmitter,
     },
     repositories::{
-        self, CanonicalWorkingDirectory, DirectMessageCreation, NewAgentInvitation, NewChannel,
-        NewChannelEvent, NewDirectMessage,
+        self, CanonicalWorkingDirectory, DirectMessageDeliveryCreation, NewAgentInvitation,
+        NewChannel, NewChannelEvent, NewDirectMessage,
     },
     runtime::WorkerNotifier,
 };
@@ -271,8 +271,8 @@ impl<'a> ChannelService<'a> {
 
     /// Creates or reopens the one private channel that belongs to an agent user.
     ///
-    /// The first creation records a durable invitation and idle session, but it
-    /// does not start a Codex process until the user posts a message.
+    /// The first creation atomically records its membership, joined delivery,
+    /// and queued bootstrap session; it does not start Codex synchronously.
     pub async fn create_direct_message(
         &self,
         app_state: &AppState,
@@ -283,7 +283,7 @@ impl<'a> ChannelService<'a> {
         let input = NewDirectMessageInput::from_request(request)?;
         let agent_user = repositories::get_agent_user(self.pool, input.agent_user_id).await?;
         let timestamp = Timestamp::now()?;
-        let result = repositories::create_direct_message(
+        let result = repositories::create_direct_message_with_joined_delivery(
             self.pool,
             &NewDirectMessage {
                 channel: NewChannel {
@@ -297,28 +297,21 @@ impl<'a> ChannelService<'a> {
                 },
                 agent_user_id: input.agent_user_id,
                 agent_session_id: AgentSessionId::new(),
-                joined_at: timestamp,
+                joined_at: timestamp.clone(),
             },
+            timestamp,
         )
         .await?;
 
         let mut changes = PostCommitChanges::default();
-        if let DirectMessageCreation::Created {
+        if let DirectMessageDeliveryCreation::Created {
             channel,
             invitation,
         } = &result
         {
-            let activity = repositories::append_member_joined_activity(
-                self.pool,
-                channel.id,
-                invitation.member.agent_user_id,
-                invitation.session.id,
-                Timestamp::now()?,
-            )
-            .await?;
-            changes.record_channel_event(activity.event);
+            changes.record_channel_event(invitation.activity.event.clone());
             changes.record_session_update(invitation.session.clone());
-            for job in activity.jobs {
+            for job in &invitation.activity.jobs {
                 changes.record_job_update(channel.id, job.clone());
                 changes.record_queued_session(job.agent_session_id);
             }
@@ -389,7 +382,7 @@ impl<'a> ChannelService<'a> {
         })
     }
 
-    /// Atomically invites an agent user and creates its idle durable session.
+    /// Atomically invites an agent user and creates its joined bootstrap delivery.
     ///
     /// The repository verifies both durable IDs through foreign keys and turns
     /// an existing invitation into the stable conflict error. This only writes
@@ -407,36 +400,25 @@ impl<'a> ChannelService<'a> {
             agent_session_id: AgentSessionId::new(),
             joined_at: Timestamp::now()?,
         };
-        let created_invitation =
-            repositories::invite_agent_to_channel(self.pool, &invitation).await?;
-
-        let activity = repositories::append_member_joined_activity(
+        let created_invitation = repositories::invite_agent_to_channel_with_joined_delivery(
             self.pool,
-            created_invitation.member.channel_id,
-            created_invitation.member.agent_user_id,
-            created_invitation.session.id,
+            &invitation,
             Timestamp::now()?,
         )
         .await?;
-        let session = repositories::get_agent_session(
-            self.pool,
-            created_invitation.member.channel_id,
-            created_invitation.member.agent_user_id,
-        )
-        .await?;
         let mut changes = PostCommitChanges::default();
-        changes.record_channel_event(activity.event);
-        changes.record_session_update(session.clone());
-        for job in activity.jobs {
+        changes.record_channel_event(created_invitation.activity.event.clone());
+        changes.record_session_update(created_invitation.session.clone());
+        for job in &created_invitation.activity.jobs {
             changes.record_job_update(created_invitation.member.channel_id, job.clone());
             changes.record_queued_session(job.agent_session_id);
         }
-        // `invite_agent_to_channel` has committed before it returns its DTO.
+        // The joined invitation transaction has committed before it returns.
         changes.publish(self.frontend_event_emitter, self.worker_notifier);
 
         Ok(InviteAgentToChannelResponse {
             member: created_invitation.member,
-            session,
+            session: created_invitation.session,
         })
     }
 
@@ -1947,7 +1929,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_channel_message_commits_one_coalesced_delivery_per_active_member() {
+    async fn post_channel_message_fans_out_unmentioned_and_addressed_activity_to_every_active_member(
+    ) {
         let (temporary_directory, pool) = open_test_database().await;
         let workspace = create_workspace(&temporary_directory, "workspace");
         let service = ChannelService::new(&pool);
@@ -1987,12 +1970,12 @@ mod tests {
                 &available_app_state(),
                 PostChannelMessageRequest {
                     channel_id: channel.id,
-                    text: "  Please investigate the failing check.  ".to_owned(),
-                    addressed_agent_user_ids: vec![second_agent.id, first_agent.id],
+                    text: "  Please observe the failing check.  ".to_owned(),
+                    addressed_agent_user_ids: Vec::new(),
                 },
             )
             .await
-            .expect("valid explicit targets should commit atomically");
+            .expect("an unmentioned post should commit atomically");
 
         assert!(response.event.seq > 0);
         assert_eq!(response.event.author_type, EventAuthorType::LocalUser);
@@ -2000,8 +1983,8 @@ mod tests {
         assert_eq!(
             response.event.payload,
             ChannelEventPayload::Message(MessageEventPayload {
-                text: "Please investigate the failing check.".to_owned(),
-                addressed_agent_user_ids: vec![second_agent.id, first_agent.id],
+                text: "Please observe the failing check.".to_owned(),
+                addressed_agent_user_ids: Vec::new(),
             })
         );
         assert_eq!(response.jobs.len(), 2);
@@ -2038,9 +2021,42 @@ mod tests {
             vec![response.jobs[1].clone()]
         );
 
+        let addressed_response = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "  Implementer agent, please investigate.  ".to_owned(),
+                    addressed_agent_user_ids: vec![second_agent.id],
+                },
+            )
+            .await
+            .expect("a resolved mention should commit atomically");
+
+        assert!(addressed_response.event.seq > response.event.seq);
+        assert_eq!(
+            addressed_response.event.payload,
+            ChannelEventPayload::Message(MessageEventPayload {
+                text: "Implementer agent, please investigate.".to_owned(),
+                addressed_agent_user_ids: vec![second_agent.id],
+            })
+        );
+        assert_eq!(
+            addressed_response
+                .jobs
+                .iter()
+                .map(|job| job.agent_session_id)
+                .collect::<Vec<_>>(),
+            vec![first_invitation.session.id, second_invitation.session.id],
+            "a resolved mention changes reply obligation without narrowing delivery recipients"
+        );
+        for job in &addressed_response.jobs {
+            assert_eq!(job.delivery_through_seq, addressed_response.event.seq);
+        }
+
         let persisted_payload: serde_json::Value = serde_json::from_str(
             &query_scalar::<_, String>("SELECT body_json FROM channel_events WHERE id = ?")
-                .bind(response.event.id.to_string())
+                .bind(addressed_response.event.id.to_string())
                 .fetch_one(&pool)
                 .await
                 .expect("stored typed audit payload should be readable"),
@@ -2050,10 +2066,10 @@ mod tests {
             persisted_payload,
             serde_json::json!({
                 "type": "message",
-                "text": "Please investigate the failing check.",
-                "addressed_agent_user_ids": [second_agent.id, first_agent.id]
+                "text": "Implementer agent, please investigate.",
+                "addressed_agent_user_ids": [second_agent.id]
             }),
-            "the audit payload contains only the closed message schema and typed target IDs"
+            "the audit payload contains only the closed message schema and typed address IDs"
         );
     }
 

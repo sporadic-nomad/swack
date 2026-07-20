@@ -1,6 +1,6 @@
 # T17 — Post messages through the delivery transaction
 
-**Status:** not started  
+**Status:** complete
 **Depends on:** T09, T10, T14
 
 ## Goal
@@ -21,3 +21,12 @@ Make every local channel post fan out to current active agent sessions.
   active invited agent.
 - A resolved mention affects reply obligation but never makes dispatch
   exclusive.
+
+## Completion note
+
+2026-07-21 — Local posts validate their resolved address IDs and direct-message
+implicit address inside the same immediate transaction that persists the
+message, resets the local-message ceiling, snapshots all active sessions, and
+coalesces a `messages` delivery for each recipient. Service coverage verifies
+that both an unmentioned post and a single resolved mention fan out to every
+active invited agent.
