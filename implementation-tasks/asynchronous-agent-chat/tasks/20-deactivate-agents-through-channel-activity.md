@@ -1,6 +1,6 @@
 # T20 — Deactivate agents through channel activity
 
-**Status:** not started  
+**Status:** complete  
 **Depends on:** T05, T10, T15
 
 ## Goal

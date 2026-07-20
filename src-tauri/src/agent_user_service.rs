@@ -1,5 +1,7 @@
 //! Immutable agent-user workflows that validate requests before durable writes.
 
+use std::collections::HashSet;
+
 use sqlx::SqlitePool;
 
 use crate::{
@@ -8,7 +10,12 @@ use crate::{
         CreateAgentUserResponse, DeleteAgentUserRequest, DeleteAgentUserResponse,
         ListAgentUsersRequest, ListAgentUsersResponse, Provider, Timestamp,
     },
+    events::{
+        AgentJobUpdatedEvent, AgentSessionUpdatedEvent, ChannelEventCreatedEvent,
+        FrontendEventEmitter,
+    },
     repositories,
+    runtime::WorkerNotifier,
 };
 
 /// Bound immutable fields before they reach SQLite or a rendered provider prompt.
@@ -20,18 +27,71 @@ pub(crate) const MAX_AGENT_USER_INSTRUCTIONS_LENGTH: usize = 32_000;
 
 const SUPPORTED_AGENT_USER_MODELS: [&str; 3] = ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"];
 
+struct NoopFrontendEventEmitter;
+
+impl FrontendEventEmitter for NoopFrontendEventEmitter {
+    fn emit_channel_event_created(
+        &self,
+        _payload: ChannelEventCreatedEvent,
+    ) -> crate::events::FrontendEventEmission {
+        crate::events::FrontendEventEmission::Dropped
+    }
+
+    fn emit_agent_job_updated(
+        &self,
+        _payload: AgentJobUpdatedEvent,
+    ) -> crate::events::FrontendEventEmission {
+        crate::events::FrontendEventEmission::Dropped
+    }
+
+    fn emit_agent_session_updated(
+        &self,
+        _payload: AgentSessionUpdatedEvent,
+    ) -> crate::events::FrontendEventEmission {
+        crate::events::FrontendEventEmission::Dropped
+    }
+}
+
+struct NoopWorkerNotifier;
+
+impl WorkerNotifier for NoopWorkerNotifier {
+    fn notify_session_has_queued_job(&self, _agent_session_id: crate::domain::AgentSessionId) {}
+}
+
+static NOOP_FRONTEND_EVENT_EMITTER: NoopFrontendEventEmitter = NoopFrontendEventEmitter;
+static NOOP_WORKER_NOTIFIER: NoopWorkerNotifier = NoopWorkerNotifier;
+
 /// Application service for reusable, immutable V1 Codex agent users.
 ///
 /// The service owns the fixed model policy, request validation, and
 /// server-assigned values. SQL remains in [`repositories`].
 pub struct AgentUserService<'a> {
     pool: &'a SqlitePool,
+    frontend_event_emitter: &'a dyn FrontendEventEmitter,
+    worker_notifier: &'a dyn WorkerNotifier,
 }
 
 impl<'a> AgentUserService<'a> {
     /// Creates the service from the managed durable database pool.
     pub const fn new(pool: &'a SqlitePool) -> Self {
-        Self { pool }
+        Self::with_post_commit_dependencies(
+            pool,
+            &NOOP_FRONTEND_EVENT_EMITTER,
+            &NOOP_WORKER_NOTIFIER,
+        )
+    }
+
+    /// Creates the service with the app-owned post-commit notification targets.
+    pub const fn with_post_commit_dependencies(
+        pool: &'a SqlitePool,
+        frontend_event_emitter: &'a dyn FrontendEventEmitter,
+        worker_notifier: &'a dyn WorkerNotifier,
+    ) -> Self {
+        Self {
+            pool,
+            frontend_event_emitter,
+            worker_notifier,
+        }
     }
 
     /// Validates and persists a new immutable Codex agent user.
@@ -68,7 +128,32 @@ impl<'a> AgentUserService<'a> {
         &self,
         request: DeleteAgentUserRequest,
     ) -> AppResult<DeleteAgentUserResponse> {
-        repositories::deactivate_agent_user(self.pool, request.agent_user_id).await?;
+        let deactivated =
+            repositories::deactivate_agent_user(self.pool, request.agent_user_id).await?;
+        let mut queued_session_ids = HashSet::new();
+        for event in deactivated.events {
+            let _ = self
+                .frontend_event_emitter
+                .emit_channel_event_created(ChannelEventCreatedEvent { event });
+        }
+        for delivery in deactivated.deliveries {
+            let _ = self
+                .frontend_event_emitter
+                .emit_agent_job_updated(AgentJobUpdatedEvent {
+                    channel_id: delivery.session.channel_id,
+                    job: delivery.job,
+                });
+            let _ =
+                self.frontend_event_emitter
+                    .emit_agent_session_updated(AgentSessionUpdatedEvent {
+                        session: delivery.session.clone(),
+                    });
+            queued_session_ids.insert(delivery.session.id);
+        }
+        for session_id in queued_session_ids {
+            self.worker_notifier
+                .notify_session_has_queued_job(session_id);
+        }
 
         Ok(DeleteAgentUserResponse {
             agent_user_id: request.agent_user_id,
