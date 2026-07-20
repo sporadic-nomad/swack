@@ -230,21 +230,33 @@ fn normalize_required_text(
 /// normalized representation here makes legacy or manually altered durable
 /// rows fail safely instead of reaching prompt rendering.
 pub(crate) fn validate_durable_agent_user(agent_user: &AgentUser) -> AppResult<()> {
-    validate_normalized_required_text(
-        &agent_user.display_name,
-        MAX_AGENT_USER_DISPLAY_NAME_LENGTH,
-        "The agent user display name is invalid.",
-    )?;
+    validate_durable_public_agent_summary(&agent_user.display_name, &agent_user.role_summary)?;
     validate_model_identifier(&agent_user.model)?;
-    validate_normalized_required_text(
-        &agent_user.role_summary,
-        MAX_AGENT_USER_ROLE_SUMMARY_LENGTH,
-        "The agent user role summary is invalid.",
-    )?;
     validate_normalized_required_text(
         &agent_user.instructions,
         MAX_AGENT_USER_INSTRUCTIONS_LENGTH,
         "The agent user instructions are invalid.",
+    )
+}
+
+/// Revalidates the public profile fields quoted in participant directories.
+///
+/// Participant rows are normally created from a fully validated immutable
+/// profile. Rechecking just the public fields keeps legacy or manually edited
+/// rows from adding unbounded dynamic text to a prepared provider prompt.
+pub(crate) fn validate_durable_public_agent_summary(
+    display_name: &str,
+    role_summary: &str,
+) -> AppResult<()> {
+    validate_normalized_required_text(
+        display_name,
+        MAX_AGENT_USER_DISPLAY_NAME_LENGTH,
+        "The agent user display name is invalid.",
+    )?;
+    validate_normalized_required_text(
+        role_summary,
+        MAX_AGENT_USER_ROLE_SUMMARY_LENGTH,
+        "The agent user role summary is invalid.",
     )
 }
 
@@ -287,12 +299,111 @@ fn validate_normalized_required_text(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{path::PathBuf, sync::Mutex};
 
+    use sqlx::SqlitePool;
     use tempfile::TempDir;
 
     use super::*;
-    use crate::domain::AppErrorCode;
+    use crate::{
+        app_state::AppState,
+        channel_service::ChannelService,
+        domain::{
+            AgentJobStatus, AgentSession, AgentSessionStatus, AppErrorCode, ChannelEventPayload,
+            CodexAvailability, CreateChannelRequest, CreateDirectMessageRequest,
+            GetAgentSessionRequest, InviteAgentToChannelRequest,
+        },
+        events::{
+            AgentJobUpdatedEvent, AgentSessionUpdatedEvent, ChannelEventCreatedEvent,
+            FrontendEventEmission,
+        },
+        runtime::WorkerNotifier,
+    };
+
+    #[derive(Default)]
+    struct RecordingFrontendEventEmitter {
+        channel_events: Mutex<Vec<ChannelEventCreatedEvent>>,
+        jobs: Mutex<Vec<AgentJobUpdatedEvent>>,
+        sessions: Mutex<Vec<AgentSessionUpdatedEvent>>,
+    }
+
+    impl RecordingFrontendEventEmitter {
+        fn channel_events(&self) -> Vec<ChannelEventCreatedEvent> {
+            self.channel_events
+                .lock()
+                .expect("test channel-event recorder lock should not be poisoned")
+                .clone()
+        }
+
+        fn jobs(&self) -> Vec<AgentJobUpdatedEvent> {
+            self.jobs
+                .lock()
+                .expect("test job recorder lock should not be poisoned")
+                .clone()
+        }
+
+        fn sessions(&self) -> Vec<AgentSessionUpdatedEvent> {
+            self.sessions
+                .lock()
+                .expect("test session recorder lock should not be poisoned")
+                .clone()
+        }
+    }
+
+    impl FrontendEventEmitter for RecordingFrontendEventEmitter {
+        fn emit_channel_event_created(
+            &self,
+            payload: ChannelEventCreatedEvent,
+        ) -> FrontendEventEmission {
+            self.channel_events
+                .lock()
+                .expect("test channel-event recorder lock should not be poisoned")
+                .push(payload);
+            FrontendEventEmission::Emitted
+        }
+
+        fn emit_agent_job_updated(&self, payload: AgentJobUpdatedEvent) -> FrontendEventEmission {
+            self.jobs
+                .lock()
+                .expect("test job recorder lock should not be poisoned")
+                .push(payload);
+            FrontendEventEmission::Emitted
+        }
+
+        fn emit_agent_session_updated(
+            &self,
+            payload: AgentSessionUpdatedEvent,
+        ) -> FrontendEventEmission {
+            self.sessions
+                .lock()
+                .expect("test session recorder lock should not be poisoned")
+                .push(payload);
+            FrontendEventEmission::Emitted
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingWorkerNotifier {
+        woken_session_ids: Mutex<Vec<crate::domain::AgentSessionId>>,
+    }
+
+    impl RecordingWorkerNotifier {
+        fn woken_session_ids(&self) -> Vec<crate::domain::AgentSessionId> {
+            self.woken_session_ids
+                .lock()
+                .expect("test worker recorder lock should not be poisoned")
+                .clone()
+        }
+    }
+
+    impl WorkerNotifier for RecordingWorkerNotifier {
+        fn notify_session_has_queued_job(&self, agent_session_id: crate::domain::AgentSessionId) {
+            self.woken_session_ids
+                .lock()
+                .expect("test worker recorder lock should not be poisoned")
+                .push(agent_session_id);
+        }
+    }
 
     #[tokio::test]
     async fn invalid_agent_user_values_return_validation_without_writing() {
@@ -539,6 +650,205 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deactivation_publishes_committed_leave_activity_and_wakes_only_remaining_members() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = temporary_directory.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("test workspace should be created");
+        let profile_service = AgentUserService::new(&pool);
+        let leaving_agent = profile_service
+            .create_agent_user(valid_request(
+                "Leaving agent",
+                "gpt-5.6-terra",
+                "Handle the assigned work.",
+            ))
+            .await
+            .expect("leaving profile should create")
+            .agent_user;
+        let remaining_agent = profile_service
+            .create_agent_user(valid_request(
+                "Remaining agent",
+                "gpt-5.6-terra",
+                "Coordinate with the channel.",
+            ))
+            .await
+            .expect("remaining profile should create")
+            .agent_user;
+        let channel_service = ChannelService::new(&pool);
+        let app_state = available_app_state();
+        let channel = channel_service
+            .create_channel(
+                &app_state,
+                CreateChannelRequest {
+                    name: "Project".to_owned(),
+                    working_directory: Some(workspace.to_string_lossy().into_owned()),
+                },
+            )
+            .await
+            .expect("workspace channel should create")
+            .channel;
+        let remaining_invitation = channel_service
+            .invite_agent_to_channel(
+                &app_state,
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: remaining_agent.id,
+                },
+            )
+            .await
+            .expect("remaining agent should join the workspace channel");
+        let leaving_invitation = channel_service
+            .invite_agent_to_channel(
+                &app_state,
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: leaving_agent.id,
+                },
+            )
+            .await
+            .expect("leaving agent should join the workspace channel");
+        let direct_message = channel_service
+            .create_direct_message(
+                &app_state,
+                CreateDirectMessageRequest {
+                    agent_user_id: leaving_agent.id,
+                    working_directory: Some(workspace.to_string_lossy().into_owned()),
+                },
+            )
+            .await
+            .expect("leaving agent direct message should create")
+            .direct_message;
+        let direct_session = channel_service
+            .get_agent_session(GetAgentSessionRequest {
+                channel_id: direct_message.channel.channel.id,
+                agent_user_id: leaving_agent.id,
+            })
+            .await
+            .expect("direct-message session should be readable")
+            .session;
+
+        // The service correctly rejects active work. Complete the two joined
+        // bootstrap deliveries so this test can exercise the successful
+        // deactivation path without bypassing the service's active-turn guard.
+        complete_queued_delivery_for_test(&pool, &leaving_invitation.session).await;
+        complete_queued_delivery_for_test(&pool, &direct_session).await;
+
+        let frontend_events = RecordingFrontendEventEmitter::default();
+        let worker_notifier = RecordingWorkerNotifier::default();
+        let service = AgentUserService::with_post_commit_dependencies(
+            &pool,
+            &frontend_events,
+            &worker_notifier,
+        );
+        assert_eq!(
+            service
+                .delete_agent_user(DeleteAgentUserRequest {
+                    agent_user_id: leaving_agent.id,
+                })
+                .await
+                .expect("inactive agent should deactivate")
+                .agent_user_id,
+            leaving_agent.id
+        );
+
+        let workspace_leave_event = repositories::list_channel_event_page(
+            &pool,
+            channel.id,
+            &crate::domain::EventPageRequest::default(),
+        )
+        .await
+        .expect("workspace transcript should be readable after deactivation")
+        .events
+        .into_iter()
+        .find(|event| {
+            matches!(
+                event.payload,
+                ChannelEventPayload::MemberLeft(ref payload) if payload.agent_user_id == leaving_agent.id
+            )
+        })
+        .expect("workspace deactivation should append member-left activity");
+        let direct_message_leave_event = repositories::list_channel_event_page(
+            &pool,
+            direct_message.channel.channel.id,
+            &crate::domain::EventPageRequest::default(),
+        )
+        .await
+        .expect("direct-message transcript should be readable after deactivation")
+        .events
+        .into_iter()
+        .find(|event| {
+            matches!(
+                event.payload,
+                ChannelEventPayload::MemberLeft(ref payload) if payload.agent_user_id == leaving_agent.id
+            )
+        })
+        .expect("direct-message deactivation should append member-left activity");
+        let remaining_job =
+            repositories::list_queued_agent_jobs(&pool, remaining_invitation.session.id)
+                .await
+                .expect("remaining agent delivery should be readable")
+                .into_iter()
+                .next()
+                .expect("only the remaining workspace member should receive roster work");
+
+        assert_eq!(
+            remaining_job.delivery_through_seq,
+            workspace_leave_event.seq
+        );
+        assert!(remaining_job
+            .delivery_reasons
+            .contains(crate::domain::DeliveryReason::MembershipChanged));
+        assert!(
+            repositories::list_channel_member_summaries(&pool, channel.id)
+                .await
+                .expect("workspace member directory should be readable")
+                .iter()
+                .all(|member| member.agent_user.id != leaving_agent.id),
+            "the deactivated profile must not remain in active workspace membership reads"
+        );
+        assert!(
+            repositories::list_channel_member_summaries(&pool, direct_message.channel.channel.id)
+                .await
+                .expect("direct-message member directory should be readable")
+                .is_empty(),
+            "the direct-message leave has no remaining recipient"
+        );
+
+        let emitted_leave_events = frontend_events.channel_events();
+        assert_eq!(emitted_leave_events.len(), 2);
+        assert!(emitted_leave_events
+            .iter()
+            .any(|payload| payload.event == workspace_leave_event));
+        assert!(emitted_leave_events
+            .iter()
+            .any(|payload| payload.event == direct_message_leave_event));
+        assert_eq!(
+            frontend_events.jobs(),
+            vec![AgentJobUpdatedEvent {
+                channel_id: channel.id,
+                job: remaining_job.clone(),
+            }],
+            "only the remaining workspace session has durable delivery work to publish"
+        );
+        assert_eq!(
+            frontend_events.sessions(),
+            vec![AgentSessionUpdatedEvent {
+                session: repositories::get_agent_session_by_id(
+                    &pool,
+                    remaining_invitation.session.id,
+                )
+                .await
+                .expect("the emitted recipient session should be durable"),
+            }],
+            "the emitted recipient session must be the committed roster recipient"
+        );
+        assert_eq!(
+            worker_notifier.woken_session_ids(),
+            vec![remaining_invitation.session.id],
+            "only the durable remaining-recipient delivery can wake a worker"
+        );
+    }
+
+    #[tokio::test]
     async fn created_agent_users_survive_reopening_and_list_in_stable_order() {
         let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
         let database_path = temporary_directory.path().join("agent-users.sqlite3");
@@ -640,5 +950,56 @@ mod tests {
             .expect("temporary database should bootstrap");
 
         (temporary_directory, pool)
+    }
+
+    fn available_app_state() -> AppState {
+        AppState::with_availability_for_testing(CodexAvailability::Available {
+            version: "codex-cli 1.0.0".to_owned(),
+        })
+    }
+
+    async fn complete_queued_delivery_for_test(pool: &SqlitePool, session: &AgentSession) {
+        let job = repositories::list_queued_agent_jobs(pool, session.id)
+            .await
+            .expect("joined delivery should be readable")
+            .into_iter()
+            .next()
+            .expect("joined delivery should be queued");
+        let completed_at = Timestamp::now().expect("completion timestamp should persist");
+        let mut transaction = pool
+            .begin()
+            .await
+            .expect("completion transaction should begin");
+        assert!(repositories::transition_agent_job(
+            &mut transaction,
+            job.id,
+            &repositories::AgentJobTransition {
+                expected_status: AgentJobStatus::Queued,
+                next_status: AgentJobStatus::Completed,
+                attempt_count: job.attempt_count,
+                failure: None,
+                started_at: Some(completed_at.clone()),
+                finished_at: Some(completed_at.clone()),
+            },
+        )
+        .await
+        .expect("joined job should complete"));
+        assert!(repositories::transition_agent_session(
+            &mut transaction,
+            session.id,
+            &repositories::AgentSessionTransition {
+                expected_status: AgentSessionStatus::Queued,
+                next_status: AgentSessionStatus::Idle,
+                provider_session_id: session.provider_session_id.clone(),
+                last_completed_turn_seq: session.last_completed_turn_seq,
+                updated_at: completed_at,
+            },
+        )
+        .await
+        .expect("joined session should become idle"));
+        transaction
+            .commit()
+            .await
+            .expect("joined completion should commit");
     }
 }

@@ -2076,6 +2076,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_message_creation_publishes_its_committed_joined_delivery_once() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let agent = insert_named_test_agent_user(&pool, "Direct agent").await;
+        let frontend_events = RecordingFrontendEventEmitter::default();
+        let worker_notifier = RecordingWorkerNotifier::default();
+        let service = ChannelService::with_post_commit_dependencies(
+            &pool,
+            &frontend_events,
+            &worker_notifier,
+        );
+
+        let direct_message = service
+            .create_direct_message(
+                &available_app_state(),
+                CreateDirectMessageRequest {
+                    agent_user_id: agent.id,
+                    working_directory: Some(workspace.to_string_lossy().into_owned()),
+                },
+            )
+            .await
+            .expect("a direct message should commit its bootstrap activity")
+            .direct_message;
+        let channel_id = direct_message.channel.channel.id;
+        let session = service
+            .get_agent_session(GetAgentSessionRequest {
+                channel_id,
+                agent_user_id: agent.id,
+            })
+            .await
+            .expect("the committed direct-message session should be readable")
+            .session;
+        let joined_event = repositories::list_channel_event_page(
+            &pool,
+            channel_id,
+            &EventPageRequest::default(),
+        )
+        .await
+        .expect("the committed direct-message membership event should be readable")
+        .events
+        .into_iter()
+        .find(|event| {
+            matches!(
+                event.payload,
+                ChannelEventPayload::MemberJoined(ref payload) if payload.agent_user_id == agent.id
+            )
+        })
+        .expect("direct-message creation should append the agent join activity");
+        let job = repositories::list_queued_agent_jobs(&pool, session.id)
+            .await
+            .expect("the committed direct-message bootstrap job should be readable")
+            .into_iter()
+            .next()
+            .expect("the direct-message session should receive its joined delivery");
+
+        assert_eq!(job.delivery_through_seq, joined_event.seq);
+        assert_eq!(
+            job.delivery_reasons,
+            crate::domain::DeliveryReasons::single(crate::domain::DeliveryReason::Joined)
+        );
+        assert_eq!(
+            frontend_events.recorded_events(),
+            vec![
+                RecordedFrontendEvent::ChannelEvent(ChannelEventCreatedEvent {
+                    event: joined_event,
+                }),
+                RecordedFrontendEvent::Job(AgentJobUpdatedEvent { channel_id, job }),
+                RecordedFrontendEvent::Session(AgentSessionUpdatedEvent {
+                    session: session.clone(),
+                }),
+            ],
+            "direct-message publication uses only rows that committed with the joined delivery"
+        );
+        assert_eq!(worker_notifier.woken_session_ids(), vec![session.id]);
+
+        let reopened = service
+            .create_direct_message(
+                &available_app_state(),
+                CreateDirectMessageRequest {
+                    agent_user_id: agent.id,
+                    working_directory: None,
+                },
+            )
+            .await
+            .expect("reopening a direct message should remain idempotent")
+            .direct_message;
+        assert_eq!(reopened.channel.channel.id, channel_id);
+        assert_eq!(
+            frontend_events.recorded_events().len(),
+            3,
+            "reopening an existing direct message must not publish a second joined delivery"
+        );
+        assert_eq!(worker_notifier.woken_session_ids(), vec![session.id]);
+    }
+
+    #[tokio::test]
     async fn post_channel_message_fans_out_unmentioned_and_addressed_activity_to_every_active_member(
     ) {
         let (temporary_directory, pool) = open_test_database().await;
@@ -2217,6 +2313,63 @@ mod tests {
                 "addressed_agent_user_ids": [second_agent.id]
             }),
             "the audit payload contains only the closed message schema and typed address IDs"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_post_resets_the_autonomous_message_ceiling_with_its_delivery_snapshot() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let service = ChannelService::new(&pool);
+        let channel = service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+        let agent = insert_test_agent_user(&pool).await;
+        service
+            .invite_agent_to_channel(
+                &available_app_state(),
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: agent.id,
+                },
+            )
+            .await
+            .expect("agent should be invited");
+
+        sqlx::query("UPDATE channels SET consecutive_agent_message_count = 10 WHERE id = ?")
+            .bind(channel.id.to_string())
+            .execute(&pool)
+            .await
+            .expect("test setup should reach the autonomous-message ceiling");
+
+        let response = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "Please start the next task.".to_owned(),
+                    addressed_agent_user_ids: vec![agent.id],
+                },
+            )
+            .await
+            .expect("a local post should reset the ceiling and fan out work");
+
+        assert_eq!(response.jobs.len(), 1);
+        assert_eq!(
+            query_scalar::<_, i64>(
+                "SELECT consecutive_agent_message_count FROM channels WHERE id = ?",
+            )
+            .bind(channel.id.to_string())
+            .fetch_one(&pool)
+            .await
+            .expect("the channel ceiling should remain readable"),
+            0,
+            "the local post resets the ceiling atomically before its delivery runs"
         );
     }
 
