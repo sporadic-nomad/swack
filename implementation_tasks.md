@@ -4,7 +4,7 @@
 
 - [x] T-001 - Add failing acceptance and characterization tests
 - [x] T-002 - Build the focused create-agent dialog and sidebar affordance
-- [ ] T-003 - Coordinate offline creation and stale-read reconciliation in the route
+- [x] T-003 - Coordinate offline creation and stale-read reconciliation in the route
 - [x] T-004 - Enforce the durable model catalogue and normalize existing profiles
 - [ ] T-005 - Document the delivered agent-persona contract and verify the feature
 

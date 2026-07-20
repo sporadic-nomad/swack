@@ -21,6 +21,7 @@
   import ChannelHeader from "$lib/components/chat/ChannelHeader.svelte";
   import ChannelTranscript from "$lib/components/chat/ChannelTranscript.svelte";
   import ChatSidebar from "$lib/components/chat/ChatSidebar.svelte";
+  import CreateAgentDialog from "$lib/components/chat/CreateAgentDialog.svelte";
   import MembersPanel from "$lib/components/chat/MembersPanel.svelte";
   import MessageComposer from "$lib/components/chat/MessageComposer.svelte";
   import WorkspaceSetupDialog from "$lib/components/chat/WorkspaceSetupDialog.svelte";
@@ -52,6 +53,7 @@
 
   // Route-local presentation and request state. None of this is durable.
   let showMembers = $state(true);
+  let showCreateAgentDialog = $state(false);
   let showWorkspaceSetup = $state(false);
   let isLoadingWorkspace = $state(true);
   let isLoadingTranscript = $state(false);
@@ -308,7 +310,10 @@
   }
 
   async function createAgentUser(details: { displayName: string; model: string; instructions: string }): Promise<boolean> {
-    if (!codexAvailable || isCreatingAgent) return false;
+    // Profile persistence is safe while Codex is unavailable. Channel and
+    // invitation writes retain their availability gates because they create
+    // runnable workspace state.
+    if (isCreatingAgent) return false;
 
     isCreatingAgent = true;
     createAgentError = null;
@@ -318,7 +323,11 @@
         model: details.model,
         instructions: details.instructions
       });
+      // A workspace response started before this write must not overwrite the
+      // returned canonical user. The successor read owns loading completion.
+      workspaceLoadGeneration += 1;
       agentUsers = [...agentUsers, response.agent_user];
+      void loadWorkspace({ resetAgentOutput: false });
       // The dialog uses this result to decide whether local form fields may clear.
       return true;
     } catch (error) {
@@ -421,6 +430,11 @@
 
   function clearCreateAgentError() {
     createAgentError = null;
+  }
+
+  function closeCreateAgentDialog() {
+    showCreateAgentDialog = false;
+    clearCreateAgentError();
   }
 
   function clearCreateChannelError() {
@@ -527,6 +541,7 @@
     {codexAvailable}
     onSelectChannel={(channelId) => void selectChannel(channelId)}
     onReloadWorkspace={() => void loadWorkspace()}
+    onOpenCreateAgent={() => showCreateAgentDialog = true}
   />
 
   <!-- Main channel surface: header, durable transcript, and local composer. -->
@@ -583,23 +598,30 @@
   {/if}
 </main>
 
+<!-- Focused immutable-persona flow; all command and canonical state stay here. -->
+<CreateAgentDialog
+  open={showCreateAgentDialog}
+  {codexAvailable}
+  {createAgentError}
+  {isCreatingAgent}
+  onClose={closeCreateAgentDialog}
+  onCreateAgent={createAgentUser}
+  onClearCreateAgentError={clearCreateAgentError}
+/>
+
 <!-- Route-controlled native dialog for agent, channel, and invitation setup. -->
 <WorkspaceSetupDialog
   open={showWorkspaceSetup}
   {codexAvailable}
   {selectedChannel}
   {availableInvitees}
-  {createAgentError}
   {createChannelError}
   {inviteError}
-  {isCreatingAgent}
   {isCreatingChannel}
   {isInvitingAgent}
   onClose={() => showWorkspaceSetup = false}
-  onCreateAgent={createAgentUser}
   onCreateChannel={createChannel}
   onInviteAgent={inviteAgentToSelectedChannel}
-  onClearCreateAgentError={clearCreateAgentError}
   onClearCreateChannelError={clearCreateChannelError}
   onClearInviteError={clearInviteError}
 />
