@@ -1,6 +1,6 @@
 # T22 — Keep commands as typed delegation
 
-**Status:** not started  
+**Status:** complete
 **Depends on:** T07, T17, T18, T19, T20, T21
 
 ## Goal
@@ -20,3 +20,12 @@ Keep Tauri command handlers thin while routing new delivery work correctly.
 - Commands contain no direct SQL or delivery lifecycle decisions.
 - Every new delivery-producing command can publish committed changes and wake
   the relevant runtime workers.
+
+## Completion note
+
+2026-07-21 — The typed `post_channel_message`, `invite_agent_to_channel`,
+`create_direct_message`, and `delete_agent_user` handlers pass only their
+managed Tauri dependencies and typed requests to the appropriate service.
+Those services own the transaction, validation, post-commit records, and
+deduplicated runtime wakeups; command handlers contain no SQL or delivery
+lifecycle decisions.
