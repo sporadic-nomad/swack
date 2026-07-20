@@ -749,6 +749,19 @@ pub struct ListAgentUsersResponse {
     pub agent_users: Vec<AgentUser>,
 }
 
+/// Request to remove one agent configuration from active workspace use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteAgentUserRequest {
+    pub agent_user_id: AgentUserId,
+}
+
+/// Response confirming the agent configuration removed from active use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteAgentUserResponse {
+    pub agent_user_id: AgentUserId,
+}
+
 /// Request to create a durable channel with an optional Codex working directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -960,6 +973,14 @@ impl AppError {
         Self {
             code: AppErrorCode::Conflict,
             message: "The channel has an active agent turn.",
+        }
+    }
+
+    /// Returns the safe conflict used when an agent still has active work.
+    pub const fn agent_has_active_turn() -> Self {
+        Self {
+            code: AppErrorCode::Conflict,
+            message: "The agent has an active turn.",
         }
     }
 

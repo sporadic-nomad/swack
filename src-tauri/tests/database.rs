@@ -15,8 +15,19 @@ async fn fresh_temporary_database_runs_embedded_migrations_idempotently() {
 
     assert_eq!(
         applied_migration_versions(&test_database.pool).await,
-        vec![1, 2, 3, 4, 5, 6],
+        vec![1, 2, 3, 4, 5, 6, 7],
         "a fresh database should receive every embedded migration"
+    );
+    let agent_user_columns: Vec<String> =
+        query_scalar("SELECT name FROM pragma_table_info('agent_users') ORDER BY cid")
+            .fetch_all(&test_database.pool)
+            .await
+            .expect("agent user columns should be readable");
+    assert!(
+        agent_user_columns
+            .iter()
+            .any(|column| column == "is_deleted"),
+        "the agent-user deactivation marker should be available after migration"
     );
 
     swack_lib::database::run_migrations(&test_database.pool)
@@ -24,7 +35,7 @@ async fn fresh_temporary_database_runs_embedded_migrations_idempotently() {
         .expect("running embedded migrations a second time should succeed");
     assert_eq!(
         applied_migration_versions(&test_database.pool).await,
-        vec![1, 2, 3, 4, 5, 6],
+        vec![1, 2, 3, 4, 5, 6, 7],
         "rerunning migrations should not record migrations twice"
     );
 
@@ -34,7 +45,7 @@ async fn fresh_temporary_database_runs_embedded_migrations_idempotently() {
         .expect("opening an already migrated temporary database should succeed");
     assert_eq!(
         applied_migration_versions(&reopened_pool).await,
-        vec![1, 2, 3, 4, 5, 6],
+        vec![1, 2, 3, 4, 5, 6, 7],
         "reopening a migrated database should not reapply migrations"
     );
     reopened_pool.close().await;

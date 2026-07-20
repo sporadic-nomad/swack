@@ -24,6 +24,7 @@
   import ChatSidebar from "$lib/components/chat/ChatSidebar.svelte";
   import CreateAgentDialog from "$lib/components/chat/CreateAgentDialog.svelte";
   import CreateChannelDialog from "$lib/components/chat/CreateChannelDialog.svelte";
+  import DeleteAgentDialog from "$lib/components/chat/DeleteAgentDialog.svelte";
   import DeleteChannelDialog from "$lib/components/chat/DeleteChannelDialog.svelte";
   import DirectMessageDialog from "$lib/components/chat/DirectMessageDialog.svelte";
   import MembersPanel from "$lib/components/chat/MembersPanel.svelte";
@@ -58,6 +59,7 @@
   let availability = $state<CodexAvailability | null>(null);
   let appError = $state<AppError | null>(null);
   let createAgentError = $state<AppError | null>(null);
+  let deleteAgentError = $state<AppError | null>(null);
   let createDirectMessageError = $state<AppError | null>(null);
   let createChannelError = $state<AppError | null>(null);
   let deleteChannelError = $state<AppError | null>(null);
@@ -69,6 +71,8 @@
   // Route-local presentation and request state. None of this is durable.
   let showMembers = $state(true);
   let showCreateAgentDialog = $state(false);
+  let showDeleteAgentDialog = $state(false);
+  let deleteDialogAgentUserId = $state<string | null>(null);
   let showCreateChannelDialog = $state(false);
   let showDeleteChannelDialog = $state(false);
   let deleteDialogChannelId = $state<string | null>(null);
@@ -82,6 +86,7 @@
   let postingChannelIds = $state<string[]>([]);
   let isRechecking = $state(false);
   let isCreatingAgent = $state(false);
+  let isDeletingAgent = $state(false);
   let isCreatingDirectMessage = $state(false);
   let isCreatingChannel = $state(false);
   let isDeletingChannel = $state(false);
@@ -111,6 +116,12 @@
     showDirectMessageDialog
       ? agentUsers.find(({ id }) => id === pendingDirectMessageAgentUserId) ?? null
       : null
+  );
+  // The dialog remains bound to the agent selected from the context menu rather
+  // than following sidebar changes while a confirmation is visible.
+  let deleteDialogAgentUser = $derived(deleteDialogAgentUserId
+    ? agentUsers.find(({ id }) => id === deleteDialogAgentUserId) ?? null
+    : null
   );
   let codexAvailable = $derived(availability?.state === "available");
   let isPosting = $derived(Boolean(selectedChannelId && postingChannelIds.includes(selectedChannelId)));
@@ -456,6 +467,50 @@
     }
   }
 
+  async function deleteAgentUser(agentUserId: string): Promise<boolean> {
+    if (!agentUserId || isDeletingAgent || !agentUsers.some(({ id }) => id === agentUserId)) return false;
+
+    isDeletingAgent = true;
+    deleteAgentError = null;
+    try {
+      await tauriClient.deleteAgentUser({ agent_user_id: agentUserId });
+
+      // Discard reads that began before deletion, then remove navigation state
+      // immediately so an old direct-message selection cannot remain visible.
+      workspaceLoadGeneration += 1;
+      transcriptLoadGeneration += 1;
+      const deletedDirectMessage = directMessages.find(({ agent_user }) => agent_user.id === agentUserId);
+      agentUsers = agentUsers.filter(({ id }) => id !== agentUserId);
+      directMessages = directMessages.filter(({ agent_user }) => agent_user.id !== agentUserId);
+      if (pendingDirectMessageAgentUserId === agentUserId) closeDirectMessageDialog();
+
+      if (deletedDirectMessage && selectedChannelId === deletedDirectMessage.channel.channel.id) {
+        selectedChannelId = null;
+        transcript = [];
+        transcriptMembers = [];
+        sessions = {};
+        clearAllAgentOutput();
+        knownJobs = {};
+        retryErrors = {};
+        retryingJobIds = [];
+        isLoadingTranscript = false;
+        isLoadingEarlierTranscript = false;
+        hasLoadedChannelDetails = false;
+        olderTranscriptCursor = null;
+        hasOlderTranscriptEvents = false;
+        persistSelectedChannel(null);
+      }
+
+      await loadWorkspace({ resetAgentOutput: false });
+      return true;
+    } catch (error) {
+      deleteAgentError = toSafeAppError(error);
+      return false;
+    } finally {
+      isDeletingAgent = false;
+    }
+  }
+
   function openDirectMessage(agentUserId: string) {
     const existingDirectMessage = directMessages.find(
       ({ agent_user }) => agent_user.id === agentUserId
@@ -652,6 +707,19 @@
     clearCreateAgentError();
   }
 
+  function openDeleteAgentDialog(agentUserId: string) {
+    if (!agentUsers.some(({ id }) => id === agentUserId)) return;
+    deleteDialogAgentUserId = agentUserId;
+    deleteAgentError = null;
+    showDeleteAgentDialog = true;
+  }
+
+  function closeDeleteAgentDialog() {
+    showDeleteAgentDialog = false;
+    deleteDialogAgentUserId = null;
+    deleteAgentError = null;
+  }
+
   function openCreateChannelDialog() {
     clearCreateChannelError();
     showCreateChannelDialog = true;
@@ -809,6 +877,7 @@
     onOpenCreateChannel={openCreateChannelDialog}
     onOpenCreateAgent={() => showCreateAgentDialog = true}
     onOpenDirectMessage={openDirectMessage}
+    onOpenDeleteAgent={openDeleteAgentDialog}
   />
 
   <!-- Main channel surface: header, durable transcript, and local composer. -->
@@ -881,6 +950,16 @@
   onClose={closeCreateAgentDialog}
   onCreateAgent={createAgentUser}
   onClearCreateAgentError={clearCreateAgentError}
+/>
+
+<!-- Agent deletion is opened only from the sidebar's agent context menu. -->
+<DeleteAgentDialog
+  open={showDeleteAgentDialog}
+  agentUser={deleteDialogAgentUser}
+  error={deleteAgentError}
+  {isDeletingAgent}
+  onClose={closeDeleteAgentDialog}
+  onDeleteAgent={deleteAgentUser}
 />
 
 <!-- A durable channel gets its own focused working-context form. -->

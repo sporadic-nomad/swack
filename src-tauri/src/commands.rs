@@ -11,13 +11,14 @@ use crate::{
     domain::{
         AppError, CreateAgentUserRequest, CreateAgentUserResponse, CreateChannelRequest,
         CreateChannelResponse, CreateDirectMessageRequest, CreateDirectMessageResponse,
-        DeleteChannelRequest, DeleteChannelResponse, GetAgentSessionRequest,
-        GetAgentSessionResponse, GetCodexAvailabilityRequest, GetCodexAvailabilityResponse,
-        InviteAgentToChannelRequest, InviteAgentToChannelResponse, ListAgentUsersRequest,
-        ListAgentUsersResponse, ListChannelEventsRequest, ListChannelEventsResponse,
-        ListChannelsRequest, ListChannelsResponse, PostChannelMessageRequest,
-        PostChannelMessageResponse, RecheckCodexAvailabilityRequest,
-        RecheckCodexAvailabilityResponse, RetryAgentJobRequest, RetryAgentJobResponse,
+        DeleteAgentUserRequest, DeleteAgentUserResponse, DeleteChannelRequest,
+        DeleteChannelResponse, GetAgentSessionRequest, GetAgentSessionResponse,
+        GetCodexAvailabilityRequest, GetCodexAvailabilityResponse, InviteAgentToChannelRequest,
+        InviteAgentToChannelResponse, ListAgentUsersRequest, ListAgentUsersResponse,
+        ListChannelEventsRequest, ListChannelEventsResponse, ListChannelsRequest,
+        ListChannelsResponse, PostChannelMessageRequest, PostChannelMessageResponse,
+        RecheckCodexAvailabilityRequest, RecheckCodexAvailabilityResponse, RetryAgentJobRequest,
+        RetryAgentJobResponse,
     },
     runtime::RuntimeManager,
 };
@@ -66,6 +67,17 @@ pub async fn list_agent_users(
 ) -> CommandResult<ListAgentUsersResponse> {
     AgentUserService::new(database.inner())
         .list_agent_users(request)
+        .await
+}
+
+/// Removes one inactive agent configuration from active workspace use.
+#[tauri::command]
+pub async fn delete_agent_user(
+    request: DeleteAgentUserRequest,
+    database: State<'_, SqlitePool>,
+) -> CommandResult<DeleteAgentUserResponse> {
+    AgentUserService::new(database.inner())
+        .delete_agent_user(request)
         .await
 }
 

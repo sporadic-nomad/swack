@@ -18,6 +18,7 @@
     onOpenCreateChannel: () => void;
     onOpenCreateAgent: () => void;
     onOpenDirectMessage: (agentUserId: string) => void;
+    onOpenDeleteAgent: (agentUserId: string) => void;
   };
 
   let {
@@ -35,12 +36,61 @@
     onReloadWorkspace,
     onOpenCreateChannel,
     onOpenCreateAgent,
-    onOpenDirectMessage
+    onOpenDirectMessage,
+    onOpenDeleteAgent
   }: Props = $props();
 
   // Navigation only: durable selection and reload behavior stay in the route.
   let sidebarElement = $state<HTMLElement | undefined>(undefined);
   let isResizing = $state(false);
+  let agentContextMenu = $state<{ agentUserId: string; x: number; y: number } | null>(null);
+  let agentContextMenuElement = $state<HTMLElement | undefined>(undefined);
+  let agentContextMenuItem = $state<HTMLButtonElement | undefined>(undefined);
+  let agentContextMenuTrigger = $state<HTMLButtonElement | undefined>(undefined);
+
+  $effect(() => {
+    if (agentContextMenu) agentContextMenuItem?.focus();
+  });
+
+  function openAgentContextMenu(event: MouseEvent, agentUserId: string) {
+    event.preventDefault();
+    agentContextMenuTrigger = event.currentTarget as HTMLButtonElement;
+    agentContextMenu = { agentUserId, x: event.clientX, y: event.clientY };
+  }
+
+  function preventAgentTextSelection(event: MouseEvent) {
+    if (event.button === 2) event.preventDefault();
+  }
+
+  function openAgentContextMenuFromKeyboard(event: KeyboardEvent, agentUserId: string) {
+    if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+    event.preventDefault();
+    const target = event.currentTarget as HTMLElement;
+    const bounds = target.getBoundingClientRect();
+    agentContextMenuTrigger = target as HTMLButtonElement;
+    agentContextMenu = { agentUserId, x: bounds.right, y: bounds.bottom };
+  }
+
+  function closeAgentContextMenu(returnFocus = false) {
+    agentContextMenu = null;
+    if (returnFocus) agentContextMenuTrigger?.focus();
+  }
+
+  function dismissAgentContextMenuFromPointer(event: PointerEvent) {
+    if (!agentContextMenu || agentContextMenuElement?.contains(event.target as Node)) return;
+    closeAgentContextMenu();
+  }
+
+  function dismissAgentContextMenuFromFocus(event: FocusEvent) {
+    if (!agentContextMenu || agentContextMenuElement?.contains(event.relatedTarget as Node | null)) return;
+    closeAgentContextMenu();
+  }
+
+  function dismissAgentContextMenuFromKeyboard(event: KeyboardEvent) {
+    if (event.key !== "Escape" || !agentContextMenu) return;
+    event.preventDefault();
+    closeAgentContextMenu(true);
+  }
 
   function clampSidebarWidth(width: number): number {
     return Math.min(sidebarMaxWidth, Math.max(sidebarMinWidth, width));
@@ -93,6 +143,11 @@
     if (resizeHandle) onResizeSidebar(clampSidebarWidth(Number(resizeHandle.value)));
   }
 </script>
+
+<svelte:window
+  onpointerdown={dismissAgentContextMenuFromPointer}
+  onkeydown={dismissAgentContextMenuFromKeyboard}
+/>
 
 <aside class="sidebar" aria-label="Workspace navigation" bind:this={sidebarElement}>
   <!-- Workspace identity and durable workspace reload control. -->
@@ -181,8 +236,15 @@
           class:active={selectedChannelId === directMessage?.channel.channel.id}
           class="dm"
           type="button"
-          onclick={() => onOpenDirectMessage(agentUser.id)}
+          onclick={() => {
+            closeAgentContextMenu();
+            onOpenDirectMessage(agentUser.id);
+          }}
+          onmousedown={preventAgentTextSelection}
+          oncontextmenu={(event) => openAgentContextMenu(event, agentUser.id)}
+          onkeydown={(event) => openAgentContextMenuFromKeyboard(event, agentUser.id)}
           aria-label={`Message ${agentUser.display_name}`}
+          aria-haspopup="menu"
         >
           <span class="avatar tiny" style={`--avatar: ${colorFor(agentUser.id)}`}>{initials(agentUser.display_name)}</span>{agentUser.display_name}
           <span class:online={Boolean(directMessage)} class="presence"></span>
@@ -190,6 +252,26 @@
       {:else}
         <p class="sidebar-empty">Create an agent to start a direct message.</p>
       {/each}
+      {#if agentContextMenu}
+        <div
+          class="agent-context-menu"
+          role="menu"
+          aria-label="Agent actions"
+          style={`left: ${agentContextMenu.x}px; top: ${agentContextMenu.y}px`}
+          bind:this={agentContextMenuElement}
+          onfocusout={dismissAgentContextMenuFromFocus}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            bind:this={agentContextMenuItem}
+            onclick={() => {
+              onOpenDeleteAgent(agentContextMenu!.agentUserId);
+              closeAgentContextMenu();
+            }}
+          >Delete agent</button>
+        </div>
+      {/if}
     </section>
   </div>
 

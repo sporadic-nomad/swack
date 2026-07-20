@@ -5,8 +5,8 @@ use sqlx::SqlitePool;
 use crate::{
     domain::{
         AgentUser, AgentUserId, AppError, AppResult, CreateAgentUserRequest,
-        CreateAgentUserResponse, ListAgentUsersRequest, ListAgentUsersResponse, Provider,
-        Timestamp,
+        CreateAgentUserResponse, DeleteAgentUserRequest, DeleteAgentUserResponse,
+        ListAgentUsersRequest, ListAgentUsersResponse, Provider, Timestamp,
     },
     repositories,
 };
@@ -55,6 +55,21 @@ impl<'a> AgentUserService<'a> {
     ) -> AppResult<ListAgentUsersResponse> {
         Ok(ListAgentUsersResponse {
             agent_users: repositories::list_agent_users(self.pool).await?,
+        })
+    }
+
+    /// Removes an agent configuration from active use after its work has stopped.
+    ///
+    /// The agent row remains for immutable transcript and session references, but
+    /// it no longer appears in navigation or accepts new invitations and turns.
+    pub async fn delete_agent_user(
+        &self,
+        request: DeleteAgentUserRequest,
+    ) -> AppResult<DeleteAgentUserResponse> {
+        repositories::deactivate_agent_user(self.pool, request.agent_user_id).await?;
+
+        Ok(DeleteAgentUserResponse {
+            agent_user_id: request.agent_user_id,
         })
     }
 }
@@ -351,6 +366,44 @@ mod tests {
                 .expect("created personas remain readable")
                 .agent_users,
             vec![created]
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_an_inactive_agent_hides_it_from_active_reads() {
+        let (_temporary_directory, pool) = open_test_database().await;
+        let service = AgentUserService::new(&pool);
+        let created = service
+            .create_agent_user(valid_request(
+                "Review agent",
+                "gpt-5.6-terra",
+                "Review the requested changes.",
+            ))
+            .await
+            .expect("agent profile should persist")
+            .agent_user;
+
+        assert_eq!(
+            service
+                .delete_agent_user(DeleteAgentUserRequest {
+                    agent_user_id: created.id,
+                })
+                .await
+                .expect("inactive agent should delete")
+                .agent_user_id,
+            created.id
+        );
+        assert!(service
+            .list_agent_users(ListAgentUsersRequest {})
+            .await
+            .expect("active agent list should remain readable")
+            .agent_users
+            .is_empty());
+        assert_eq!(
+            repositories::get_agent_user(&pool, created.id)
+                .await
+                .expect_err("deleted agents cannot be selected for active use"),
+            AppError::not_found()
         );
     }
 
