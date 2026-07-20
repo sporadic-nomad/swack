@@ -8,15 +8,20 @@ use sqlx::{query, query_scalar, SqliteConnection, SqlitePool};
 use support::database::open_test_database;
 
 #[tokio::test]
-async fn fresh_temporary_database_runs_embedded_migrations_idempotently() {
+async fn fresh_temporary_database_bootstraps_the_current_schema_once() {
     let test_database = open_test_database()
         .await
         .expect("temporary database should open");
 
     assert_eq!(
-        applied_migration_versions(&test_database.pool).await,
-        vec![1, 2, 3, 4, 5, 6, 7],
-        "a fresh database should receive every embedded migration"
+        query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agent_jobs'",
+        )
+        .fetch_one(&test_database.pool)
+        .await
+        .expect("the current schema should be queryable"),
+        1,
+        "a fresh database should receive the delivery schema"
     );
     let agent_user_columns: Vec<String> =
         query_scalar("SELECT name FROM pragma_table_info('agent_users') ORDER BY cid")
@@ -27,32 +32,28 @@ async fn fresh_temporary_database_runs_embedded_migrations_idempotently() {
         agent_user_columns
             .iter()
             .any(|column| column == "is_deleted"),
-        "the agent-user deactivation marker should be available after migration"
-    );
-
-    swack_lib::database::run_migrations(&test_database.pool)
-        .await
-        .expect("running embedded migrations a second time should succeed");
-    assert_eq!(
-        applied_migration_versions(&test_database.pool).await,
-        vec![1, 2, 3, 4, 5, 6, 7],
-        "rerunning migrations should not record migrations twice"
+        "the agent-user deactivation marker should be available after bootstrap"
     );
 
     test_database.pool.close().await;
     let reopened_pool = swack_lib::database::open_test_database(&test_database.database_path)
         .await
-        .expect("opening an already migrated temporary database should succeed");
+        .expect("opening an existing temporary database should succeed");
     assert_eq!(
-        applied_migration_versions(&reopened_pool).await,
-        vec![1, 2, 3, 4, 5, 6, 7],
-        "reopening a migrated database should not reapply migrations"
+        query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agent_jobs'",
+        )
+        .fetch_one(&reopened_pool)
+        .await
+        .expect("the existing schema should remain queryable"),
+        1,
+        "reopening must not replace or re-bootstrap the schema"
     );
     reopened_pool.close().await;
 }
 
 #[tokio::test]
-async fn identity_and_channel_schema_enforces_v1_constraints() {
+async fn identity_and_channel_schema_enforces_identity_and_channel_constraints() {
     let test_database = open_test_database()
         .await
         .expect("temporary database should open");
@@ -75,7 +76,7 @@ async fn identity_and_channel_schema_enforces_v1_constraints() {
         insert_agent_user(pool, SECOND_AGENT_USER_ID, "claude_code")
             .await
             .is_err(),
-        "only the V1 Codex provider wire value is allowed"
+        "only the Codex provider wire value is allowed"
     );
     assert!(
         query(
@@ -814,7 +815,7 @@ async fn agent_sessions_require_an_invited_agent_pair_and_valid_v1_values() {
             .bind(AGENT_SESSION_ONE_ID)
             .execute(pool)
             .await
-            .expect("every documented V1 session status should be accepted");
+            .expect("every documented session status should be accepted");
     }
     assert!(
         query("UPDATE agent_sessions SET status = 'stopped' WHERE id = ?")
@@ -1024,7 +1025,7 @@ async fn agent_jobs_enforce_v1_values_and_one_execution_slot_per_session() {
         .bind(AGENT_JOB_ONE_ID)
         .execute(pool)
         .await
-        .expect("the migration deliberately leaves payload-shape validation to Rust");
+        .expect("the schema deliberately leaves payload-shape validation to Rust");
     assert!(
         query("UPDATE agent_jobs SET finished_at = '2026-07-19T00:00:00Z' WHERE id = ?")
             .bind(AGENT_JOB_ONE_ID)
@@ -1096,13 +1097,6 @@ async fn assert_connection_pragmas(connection: &mut SqliteConnection) -> Result<
     assert_eq!(busy_timeout, 5_000);
 
     Ok(())
-}
-
-async fn applied_migration_versions(pool: &SqlitePool) -> Vec<i64> {
-    query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-        .fetch_all(pool)
-        .await
-        .expect("applied migration versions should be readable")
 }
 
 const AGENT_USER_ID: &str = "11111111-1111-4111-8111-111111111111";

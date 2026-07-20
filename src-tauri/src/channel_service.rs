@@ -1057,7 +1057,7 @@ mod tests {
         let generated_root = temporary_directory.path().join("channel-contexts");
         let pool = crate::database::open_test_database(&database_path)
             .await
-            .expect("migrated temporary database should open");
+            .expect("temporary database should bootstrap");
         let channel =
             ChannelService::with_generated_channel_working_directory_root(&pool, &generated_root)
                 .create_channel(
@@ -2200,7 +2200,7 @@ mod tests {
         let workspace = create_workspace(&temporary_directory, "workspace");
         let setup_pool = crate::database::open_test_database(&database_path)
             .await
-            .expect("migrated temporary database should open");
+            .expect("temporary database should bootstrap");
         let setup_service = ChannelService::new(&setup_pool);
         let channel = setup_service
             .create_channel(
@@ -2369,7 +2369,7 @@ mod tests {
         let workspace = create_workspace(&temporary_directory, "workspace");
         let pool = crate::database::open_test_database(&database_path)
             .await
-            .expect("migrated temporary database should open");
+            .expect("temporary database should bootstrap");
         let service = ChannelService::new(&pool);
         let channel = service
             .create_channel(
@@ -2456,7 +2456,7 @@ mod tests {
         let workspace = create_workspace(&temporary_directory, "workspace");
         let pool = crate::database::open_test_database(&database_path)
             .await
-            .expect("migrated temporary database should open");
+            .expect("temporary database should bootstrap");
         let service = ChannelService::new(&pool);
         let channel = service
             .create_channel(
@@ -3312,7 +3312,7 @@ mod tests {
         let database_path = temporary_directory.path().join("channels.sqlite3");
         let pool = crate::database::open_test_database(&database_path)
             .await
-            .expect("migrated temporary database should open");
+            .expect("temporary database should bootstrap");
 
         (temporary_directory, pool)
     }

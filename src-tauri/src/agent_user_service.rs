@@ -413,7 +413,7 @@ mod tests {
         let database_path = temporary_directory.path().join("agent-users.sqlite3");
         let pool = crate::database::open_test_database(&database_path)
             .await
-            .expect("migrated temporary database should open");
+            .expect("temporary database should bootstrap");
         let service = AgentUserService::new(&pool);
 
         let first = service
@@ -447,7 +447,7 @@ mod tests {
         pool.close().await;
         let reopened_pool = crate::database::open_test_database(&database_path)
             .await
-            .expect("migrated database should reopen");
+            .expect("current database should reopen");
         let reopened_service = AgentUserService::new(&reopened_pool);
 
         let first_list = reopened_service
@@ -491,7 +491,7 @@ mod tests {
         let database_path: PathBuf = temporary_directory.path().join("agent-users.sqlite3");
         let pool = crate::database::open_test_database(&database_path)
             .await
-            .expect("migrated temporary database should open");
+            .expect("temporary database should bootstrap");
 
         (temporary_directory, pool)
     }

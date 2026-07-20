@@ -119,9 +119,9 @@ provider process without requeuing or incrementing the job.
 
 # Related documents
 
-- [Embedded SQLite migrations](./database-migrations.md) - The schema and
-  storage validation used by repository queries.
+- [First-run SQLite schema bootstrap](./database-bootstrap.md) - The schema
+  and storage validation used by repository queries.
 - [Backend test database helper](./backend-test-database.md) - Isolated,
-  migrated SQLite instances for repository tests.
+  current-schema SQLite instances for repository tests.
 - [Provider session resume and transcript rebuild](./provider-session-rebuild.md) -
   Provider-only context recovery under the running-job guard.

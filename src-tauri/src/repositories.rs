@@ -2220,9 +2220,9 @@ pub async fn advance_agent_session_delivery_cursor(
 
 /// Finds prior-process jobs that were executing at shutdown, without mutating any queue.
 ///
-/// The V2 delivery high-water mark is temporarily aliased to the legacy
-/// `AgentJob::trigger_event_seq` DTO field. Delivery-specific repository types
-/// replace that compatibility mapping with the delivery-engine work.
+/// The current delivery high-water mark is temporarily exposed through the
+/// existing `AgentJob::trigger_event_seq` DTO field. Delivery-specific
+/// repository types will replace that temporary mapping.
 pub async fn list_jobs_requiring_startup_recovery(pool: &SqlitePool) -> AppResult<Vec<AgentJob>> {
     let rows = sqlx::query(
         "SELECT id, agent_session_id, delivery_through_seq AS trigger_event_seq, status, attempt_count, failure_json, \
@@ -2238,12 +2238,12 @@ pub async fn list_jobs_requiring_startup_recovery(pool: &SqlitePool) -> AppResul
     rows.iter().map(decode_agent_job).collect()
 }
 
-/// Verifies that fresh V2 startup has no active delivery requiring recovery.
+/// Verifies that a newly created database has no active delivery requiring
+/// recovery.
 ///
-/// The one-way V1 reset deletes the only database that could contain V1 active
-/// jobs. V2's coalesced-delivery recovery semantics arrive with the delivery
-/// engine, so this startup guard deliberately queries only columns shared by
-/// the V2 schema and refuses to reinterpret a V2 delivery as a V1 turn.
+/// Coalesced-delivery recovery semantics arrive with the delivery engine. This
+/// initial guard deliberately queries only the fields currently available to
+/// startup recovery and does not reinterpret prior application data.
 pub async fn recover_interrupted_jobs_on_startup(
     pool: &SqlitePool,
 ) -> AppResult<Vec<StartupRecoveryRecord>> {
@@ -3401,7 +3401,7 @@ mod tests {
         let database_path = temporary_directory.path().join("repository-test.sqlite3");
         let pool = crate::database::open_test_database(&database_path)
             .await
-            .expect("migrated temporary database should open");
+            .expect("temporary database should bootstrap");
 
         (temporary_directory, pool)
     }

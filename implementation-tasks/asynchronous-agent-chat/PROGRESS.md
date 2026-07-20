@@ -19,9 +19,9 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
 | ID | Task | Status | Depends on |
 | --- | --- | --- | --- |
 | [T00](./tasks/00-resolve-agent-output-addressing.md) | Resolve agent-output addressing | complete | — |
-| [T01](./tasks/01-create-v2-baseline-migration.md) | Create the V2 baseline migration | complete | — |
-| [T02](./tasks/02-switch-database-startup-to-v2.md) | Switch database startup to V2 | complete | T01 |
-| [T03](./tasks/03-update-v2-database-test-support.md) | Update database test support | not started | T01, T02 |
+| [T01](./tasks/01-establish-current-schema.md) | Establish the fresh current schema | complete | — |
+| [T02](./tasks/02-bootstrap-missing-database.md) | Bootstrap only a missing database | complete | T01 |
+| [T03](./tasks/03-update-current-schema-test-support.md) | Update database test support | not started | T01, T02 |
 | [T04](./tasks/04-add-public-agent-role-summary.md) | Add public agent role summaries | not started | T01 |
 | [T05](./tasks/05-model-addressed-messages-and-membership-events.md) | Model addressed messages and membership events | not started | T01 |
 | [T06](./tasks/06-model-coalesced-delivery-types.md) | Model coalesced delivery types | not started | T01 |
@@ -52,7 +52,7 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
 | [T31](./tasks/31-update-composer-addressing-semantics.md) | Update composer addressing semantics | not started | T08 |
 | [T32](./tasks/32-render-roles-addressing-and-hidden-activity.md) | Render roles, addressing, and hidden activity | not started | T04, T05, T08 |
 | [T33](./tasks/33-reconcile-quiet-window-job-state-in-page.md) | Reconcile quiet-window job state in the page | not started | T08, T21, T26 |
-| [T34](./tasks/34-cover-v2-schema-invariants.md) | Cover V2 schema invariants | not started | T01–T03 |
+| [T34](./tasks/34-cover-current-schema-invariants.md) | Cover current-schema invariants | not started | T01–T03 |
 | [T35](./tasks/35-cover-agent-domain-and-recipient-invariants.md) | Cover agent, domain, and recipient invariants | not started | T04–T09, T14 |
 | [T36](./tasks/36-cover-delivery-repository-invariants.md) | Cover delivery repository invariants | not started | T10–T16 |
 | [T37](./tasks/37-cover-channel-service-invariants.md) | Cover channel-service invariants | not started | T17–T22 |
@@ -64,16 +64,17 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
 
 ## Implementation notes
 
-- 2026-07-20 — T02 reset policy was explicitly revised by the user: production
-  startup deletes the exact legacy `swack.sqlite3` database and its `-wal` and
-  `-shm` sidecars before creating or opening V2. This does not permit recursive
-  deletion or touching channel working directories.
+- 2026-07-20 — T01/T02 are archived under their original identifiers and now
+  record the implemented first-run behavior. The application uses an
+  normal `swack.sqlite3` and creates the complete current schema only
+  when that file is absent. Database deletion is manual while Swack is stopped;
+  startup does not alter an existing database or its sidecars.
 
 ## Milestones
 
 | Milestone | Exit condition | Status |
 | --- | --- | --- |
-| V2 persistence and contracts | T01–T08 complete | not started |
+| Persistence and contracts | T01–T08 complete | not started |
 | Durable delivery engine | T09–T16 complete | not started |
 | Services and runtime | T17–T26 complete | not started |
 | Prompt and UI | T27–T33 complete | not started |

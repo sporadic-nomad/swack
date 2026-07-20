@@ -1,6 +1,6 @@
--- Fresh V2 baseline for asynchronous agent chat. This schema intentionally
--- does not migrate V1 data: it replaces target-only jobs with coalesced
--- session deliveries and is embedded as a single SQLx migration.
+-- Complete current schema for a new asynchronous-agent-chat database.
+-- This source file is executed once, only after Swack creates a missing
+-- database file. Existing files are assumed current and are not altered.
 --
 -- UUID values use the lowercase canonical 8-4-4-4-12 representation. Timestamps
 -- use SQLx's UTC SQLite representation: seconds plus an optional nonzero
@@ -74,7 +74,7 @@ CREATE TABLE channels (
     ),
     name TEXT NOT NULL CHECK (typeof(name) = 'text' AND length(trim(name)) > 0),
     -- NULL is reserved for a direct message without a selected project. A
-    -- non-null value retains V1's syntax-only normalized-path contract.
+    -- non-null value must satisfy the syntax-only normalized-path contract.
     working_directory TEXT CHECK (
         working_directory IS NULL OR (
             (
