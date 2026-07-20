@@ -84,6 +84,8 @@ pub async fn load_prepared_delivery(
             pool,
             channel.id,
             through_sequence,
+            MAX_MESSAGE_TEXT_LENGTH,
+            MAX_PREPARED_TURN_MESSAGE_BYTES,
             MAX_PREPARED_TURN_MESSAGES,
         )
         .await?
@@ -92,11 +94,20 @@ pub async fn load_prepared_delivery(
         .collect::<AppResult<Vec<_>>>()?,
         None => Vec::new(),
     };
+    // A joined delivery quotes all pre-join messages as non-actionable history.
+    // They must not also be presented as new activity while the session cursor
+    // is still zero, otherwise a historical address could falsely require a
+    // reply. Once acknowledged, the activity cursor supersedes this boundary.
+    let activity_after_sequence = session
+        .last_processed_activity_seq
+        .max(job.bootstrap_history_through_seq.unwrap_or(0));
     let delivered_activity = repositories::list_prepared_delivery_activity_events(
         pool,
         channel.id,
-        session.last_processed_activity_seq,
+        activity_after_sequence,
         job.delivery_through_seq,
+        MAX_MESSAGE_TEXT_LENGTH,
+        MAX_PREPARED_TURN_MESSAGE_BYTES,
         MAX_PREPARED_TURN_MESSAGES,
     )
     .await?
@@ -152,7 +163,7 @@ pub async fn load_prepared_delivery(
             historical_messages.last().map(|message| message.sequence),
         )?,
         delivered_activity_range: PreparedDeliveryActivityRange::new(
-            session.last_processed_activity_seq,
+            activity_after_sequence,
             job.delivery_through_seq,
             first_activity_seq,
             last_activity_seq,
@@ -330,25 +341,6 @@ pub fn render_prepared_delivery_prompt(delivery: &PreparedDelivery) -> String {
         render_session_bootstrap(delivery),
         render_delivery_envelope(delivery)
     )
-}
-
-fn prepared_message_from_context(
-    message: repositories::PreparedDeliveryContextMessage,
-) -> AppResult<PreparedDeliveryMessage> {
-    let author = match (message.author_type, message.author_agent_user_id) {
-        (EventAuthorType::LocalUser, None) => PreparedDeliveryMessageAuthor::LocalUser,
-        (EventAuthorType::AgentUser, Some(agent_user_id)) => {
-            PreparedDeliveryMessageAuthor::AgentUser(agent_user_id)
-        }
-        _ => return Err(AppError::internal()),
-    };
-
-    Ok(PreparedDeliveryMessage {
-        sequence: message.sequence,
-        author,
-        text: message.text,
-        addressed_agent_user_ids: Vec::new(),
-    })
 }
 
 fn prepared_message_from_event(event: ChannelEvent) -> AppResult<PreparedDeliveryMessage> {
@@ -647,6 +639,251 @@ mod tests {
         assert!(!prompt.contains("tool_started"));
         assert!(prompt.contains(&format!("sequence=\"{}\"", own.seq)));
         assert!(prompt.contains(&format!("author=\"agent_user:{}\"", agent.id)));
+    }
+
+    #[tokio::test]
+    async fn loader_separates_join_history_from_bounded_current_activity() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
+        let pool =
+            crate::database::open_test_database(&temporary_directory.path().join("turns.sqlite3"))
+                .await
+                .expect("test database should open");
+        let (channel, agent, session) =
+            create_invited_session(&pool, temporary_directory.path()).await;
+        let history = append_message_with_addresses(
+            &pool,
+            channel.id,
+            EventAuthorType::LocalUser,
+            None,
+            "Earlier @Reviewer request",
+            vec![agent.id],
+            4,
+        )
+        .await;
+        let joined = append_membership_activity(
+            &pool,
+            channel.id,
+            ChannelEventPayload::MemberJoined(crate::domain::MemberJoinedEventPayload {
+                agent_user_id: agent.id,
+            }),
+            5,
+        )
+        .await;
+        let current = append_message(
+            &pool,
+            channel.id,
+            EventAuthorType::LocalUser,
+            None,
+            "New unaddressed update",
+            6,
+        )
+        .await;
+        let left = append_membership_activity(
+            &pool,
+            channel.id,
+            ChannelEventPayload::MemberLeft(crate::domain::MemberLeftEventPayload {
+                agent_user_id: agent.id,
+            }),
+            7,
+        )
+        .await;
+        let beyond_high_water = append_message(
+            &pool,
+            channel.id,
+            EventAuthorType::LocalUser,
+            None,
+            "Must stay out of this delivery",
+            8,
+        )
+        .await;
+        let job = create_running_delivery(
+            &pool,
+            session.id,
+            left.seq,
+            DeliveryReasons::new([
+                DeliveryReason::Joined,
+                DeliveryReason::Messages,
+                DeliveryReason::MembershipChanged,
+            ])
+            .expect("known delivery reasons should be valid"),
+            Some(history.seq),
+        )
+        .await;
+
+        let delivery = load_prepared_delivery(&pool, session.id, job.id)
+            .await
+            .expect("joined delivery should load");
+
+        assert_eq!(
+            delivery
+                .historical_messages
+                .iter()
+                .map(|message| message.sequence)
+                .collect::<Vec<_>>(),
+            vec![history.seq]
+        );
+        assert_eq!(
+            delivery.historical_messages[0].addressed_agent_user_ids,
+            vec![agent.id]
+        );
+        assert_eq!(
+            delivery.delivered_activity_range.after_sequence,
+            history.seq
+        );
+        assert_eq!(
+            delivery
+                .delivered_activity
+                .iter()
+                .map(PreparedDeliveryActivity::sequence)
+                .collect::<Vec<_>>(),
+            vec![joined.seq, current.seq, left.seq],
+            "only post-bootstrap activity through the claimed high-water is current work"
+        );
+        assert!(matches!(
+            delivery.delivered_activity[0],
+            PreparedDeliveryActivity::MemberJoined { .. }
+        ));
+        assert!(matches!(
+            delivery.delivered_activity[2],
+            PreparedDeliveryActivity::MemberLeft { .. }
+        ));
+        assert!(
+            !delivery.requires_visible_reply,
+            "an address contained only in bootstrap history is never new required work"
+        );
+        assert_eq!(delivery.participant_directory.version, 0);
+        assert_eq!(delivery.participant_directory.participants.len(), 1);
+        assert_eq!(
+            delivery.participant_directory.participants[0].role_summary,
+            agent.role_summary
+        );
+        assert!(
+            delivery
+                .delivered_activity
+                .iter()
+                .all(|activity| activity.sequence() < beyond_high_water.seq),
+            "post-claim activity cannot enter the prepared provider input"
+        );
+    }
+
+    #[tokio::test]
+    async fn loader_applies_message_budgets_independently_to_history_and_current_activity() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
+        let pool =
+            crate::database::open_test_database(&temporary_directory.path().join("turns.sqlite3"))
+                .await
+                .expect("test database should open");
+        let (channel, agent, session) =
+            create_invited_session(&pool, temporary_directory.path()).await;
+        let bounded_message = "x".repeat(MAX_MESSAGE_TEXT_LENGTH);
+        let mut history_through = 0;
+        for second in 4..12 {
+            history_through = append_message(
+                &pool,
+                channel.id,
+                EventAuthorType::LocalUser,
+                None,
+                &bounded_message,
+                second,
+            )
+            .await
+            .seq;
+        }
+        let joined = append_membership_activity(
+            &pool,
+            channel.id,
+            ChannelEventPayload::MemberJoined(crate::domain::MemberJoinedEventPayload {
+                agent_user_id: agent.id,
+            }),
+            12,
+        )
+        .await;
+        let mut delivery_through = joined.seq;
+        for second in 13..21 {
+            delivery_through = append_message(
+                &pool,
+                channel.id,
+                EventAuthorType::LocalUser,
+                None,
+                &bounded_message,
+                second,
+            )
+            .await
+            .seq;
+        }
+        let job = create_running_delivery(
+            &pool,
+            session.id,
+            delivery_through,
+            DeliveryReasons::new([DeliveryReason::Joined, DeliveryReason::Messages])
+                .expect("known delivery reasons should be valid"),
+            Some(history_through),
+        )
+        .await;
+
+        let delivery = load_prepared_delivery(&pool, session.id, job.id)
+            .await
+            .expect("each bounded section may use its own full byte budget");
+
+        assert_eq!(delivery.historical_messages.len(), 8);
+        assert_eq!(delivery.delivered_activity.len(), 9);
+        assert_eq!(
+            delivery
+                .delivered_activity
+                .iter()
+                .filter(|activity| matches!(activity, PreparedDeliveryActivity::Message(_)))
+                .count(),
+            8
+        );
+    }
+
+    #[tokio::test]
+    async fn loader_refuses_an_oversized_bootstrap_history_section() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
+        let pool =
+            crate::database::open_test_database(&temporary_directory.path().join("turns.sqlite3"))
+                .await
+                .expect("test database should open");
+        let (channel, agent, session) =
+            create_invited_session(&pool, temporary_directory.path()).await;
+        let bounded_message = "x".repeat(MAX_MESSAGE_TEXT_LENGTH);
+        let mut history_through = 0;
+        for second in 4..13 {
+            history_through = append_message(
+                &pool,
+                channel.id,
+                EventAuthorType::LocalUser,
+                None,
+                &bounded_message,
+                second,
+            )
+            .await
+            .seq;
+        }
+        let joined = append_membership_activity(
+            &pool,
+            channel.id,
+            ChannelEventPayload::MemberJoined(crate::domain::MemberJoinedEventPayload {
+                agent_user_id: agent.id,
+            }),
+            13,
+        )
+        .await;
+        let job = create_running_delivery(
+            &pool,
+            session.id,
+            joined.seq,
+            DeliveryReasons::single(DeliveryReason::Joined),
+            Some(history_through),
+        )
+        .await;
+
+        assert_eq!(
+            load_prepared_delivery(&pool, session.id, job.id)
+                .await
+                .expect_err("bootstrap history has its own bounded byte budget"),
+            AppError::prepared_turn_context_limit()
+        );
     }
 
     #[tokio::test]
@@ -1040,6 +1277,23 @@ mod tests {
         agent_session_id: AgentSessionId,
         delivery_through_seq: u64,
     ) -> crate::domain::AgentJob {
+        create_running_delivery(
+            pool,
+            agent_session_id,
+            delivery_through_seq,
+            DeliveryReasons::single(DeliveryReason::Messages),
+            None,
+        )
+        .await
+    }
+
+    async fn create_running_delivery(
+        pool: &SqlitePool,
+        agent_session_id: AgentSessionId,
+        delivery_through_seq: u64,
+        delivery_reasons: DeliveryReasons,
+        bootstrap_history_through_seq: Option<u64>,
+    ) -> crate::domain::AgentJob {
         let started_at = timestamp(9);
         let mut transaction = pool.begin().await.expect("transaction should begin");
         let job = insert_queued_agent_job(
@@ -1048,8 +1302,8 @@ mod tests {
                 id: AgentJobId::new(),
                 agent_session_id,
                 delivery_through_seq,
-                delivery_reasons: DeliveryReasons::single(DeliveryReason::Messages),
-                bootstrap_history_through_seq: None,
+                delivery_reasons,
+                bootstrap_history_through_seq,
                 eligible_at: started_at.clone(),
                 created_at: started_at.clone(),
             },
@@ -1179,6 +1433,27 @@ mod tests {
         text: &str,
         second: u32,
     ) -> crate::domain::ChannelEvent {
+        append_message_with_addresses(
+            pool,
+            channel_id,
+            author_type,
+            author_agent_user_id,
+            text,
+            Vec::new(),
+            second,
+        )
+        .await
+    }
+
+    async fn append_message_with_addresses(
+        pool: &SqlitePool,
+        channel_id: ChannelId,
+        author_type: EventAuthorType,
+        author_agent_user_id: Option<AgentUserId>,
+        text: &str,
+        addressed_agent_user_ids: Vec<AgentUserId>,
+        second: u32,
+    ) -> crate::domain::ChannelEvent {
         append_channel_event_atomically(
             pool,
             &NewChannelEvent {
@@ -1188,13 +1463,34 @@ mod tests {
                 author_agent_user_id,
                 payload: ChannelEventPayload::Message(MessageEventPayload {
                     text: text.to_owned(),
-                    addressed_agent_user_ids: Vec::new(),
+                    addressed_agent_user_ids,
                 }),
                 created_at: timestamp(second),
             },
         )
         .await
         .expect("message should append")
+    }
+
+    async fn append_membership_activity(
+        pool: &SqlitePool,
+        channel_id: ChannelId,
+        payload: ChannelEventPayload,
+        second: u32,
+    ) -> crate::domain::ChannelEvent {
+        append_channel_event_atomically(
+            pool,
+            &NewChannelEvent {
+                id: ChannelEventId::new(),
+                channel_id,
+                author_type: EventAuthorType::System,
+                author_agent_user_id: None,
+                payload,
+                created_at: timestamp(second),
+            },
+        )
+        .await
+        .expect("membership activity should append")
     }
 
     async fn append_tool_started(
