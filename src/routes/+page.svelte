@@ -27,7 +27,7 @@
   import DirectMessageDialog from "$lib/components/chat/DirectMessageDialog.svelte";
   import MembersPanel from "$lib/components/chat/MembersPanel.svelte";
   import MessageComposer from "$lib/components/chat/MessageComposer.svelte";
-  import WorkspaceSetupDialog from "$lib/components/chat/WorkspaceSetupDialog.svelte";
+  import InviteAgentDialog from "$lib/components/chat/InviteAgentDialog.svelte";
   import type { JobDisplay } from "$lib/components/chat/chat-types";
 
   // This route is the UI coordinator: it owns Tauri calls, canonical durable
@@ -62,7 +62,8 @@
   let showCreateChannelDialog = $state(false);
   let showDirectMessageDialog = $state(false);
   let pendingDirectMessageAgentUserId = $state<string | null>(null);
-  let showWorkspaceSetup = $state(false);
+  let showInviteAgentDialog = $state(false);
+  let inviteDialogChannelId = $state<string | null>(null);
   let isLoadingWorkspace = $state(true);
   let isLoadingTranscript = $state(false);
   let isLoadingEarlierTranscript = $state(false);
@@ -98,9 +99,18 @@
   let isPosting = $derived(Boolean(selectedChannelId && postingChannelIds.includes(selectedChannelId)));
   let canDispatch = $derived(Boolean(selectedChannel && codexAvailable && !isPosting));
   let visibleAgentOutput = $derived(Object.entries(agentOutput).filter(([, delta]) => delta.length > 0));
-  let availableInvitees = $derived(agentUsers.filter((agentUser) => !activeMembers.some(
-    ({ agent_user }) => agent_user.id === agentUser.id
-  )));
+  // Invitations stay bound to the channel that opened the dialog. This avoids
+  // accidentally applying a delayed action to whichever channel is selected later.
+  let inviteDialogChannel = $derived(inviteDialogChannelId
+    ? channels.find(({ channel }) => channel.id === inviteDialogChannelId) ?? null
+    : null
+  );
+  let availableInvitees = $derived(inviteDialogChannel
+    ? agentUsers.filter((agentUser) => !inviteDialogChannel.members.some(
+      ({ agent_user }) => agent_user.id === agentUser.id
+    ))
+    : []
+  );
   let visibleJobs = $derived(
     Object.values({ ...jobsFromTranscript(transcript), ...knownJobs })
       .filter((job) => activeMembers.some(({ agent_session_id }) => agent_session_id === job.agentSessionId))
@@ -254,6 +264,8 @@
 
     // Clear every channel-scoped cache before loading the next canonical snapshot.
     selectedChannelId = channelId;
+    showInviteAgentDialog = false;
+    inviteDialogChannelId = null;
     transcript = [];
     transcriptMembers = [];
     sessions = {};
@@ -310,6 +322,8 @@
         retryErrors = {};
         retryingJobIds = [];
         inviteError = null;
+        showInviteAgentDialog = false;
+        inviteDialogChannelId = null;
         hasLoadedChannelDetails = false;
         olderTranscriptCursor = null;
         hasOlderTranscriptEvents = false;
@@ -431,8 +445,7 @@
     }
   }
 
-  async function inviteAgentToSelectedChannel(agentUserId: string): Promise<boolean> {
-    const channelId = selectedChannel?.channel.id;
+  async function inviteAgentToChannel(channelId: string, agentUserId: string): Promise<boolean> {
     if (!channelId || !agentUserId || !codexAvailable || isInvitingAgent) return false;
 
     isInvitingAgent = true;
@@ -442,7 +455,9 @@
         channel_id: channelId,
         agent_user_id: agentUserId
       });
-      sessions = { ...sessions, [response.session.id]: response.session };
+      if (selectedChannelId === channelId) {
+        sessions = { ...sessions, [response.session.id]: response.session };
+      }
       await loadWorkspace({ resetAgentOutput: false });
       return true;
     } catch (error) {
@@ -529,6 +544,19 @@
 
   function clearInviteError() {
     inviteError = null;
+  }
+
+  function openInviteAgentDialog() {
+    if (!selectedChannel || isDirectMessage) return;
+    inviteDialogChannelId = selectedChannel.channel.id;
+    clearInviteError();
+    showInviteAgentDialog = true;
+  }
+
+  function closeInviteAgentDialog() {
+    showInviteAgentDialog = false;
+    inviteDialogChannelId = null;
+    clearInviteError();
   }
 
   function scheduleReconciliation() {
@@ -634,7 +662,7 @@
 
   <!-- Main channel surface: header, durable transcript, and local composer. -->
   <section class="conversation" aria-label={"Conversation " + activeChannelName}>
-    <!-- Channel identity, availability, setup, and member-panel controls. -->
+    <!-- Channel identity, availability, invitation, and member-panel controls. -->
     <ChannelHeader
       {selectedChannel}
       {activeChannelName}
@@ -642,7 +670,7 @@
       {activeMembers}
       {availability}
       {isRechecking}
-      onOpenSetup={() => showWorkspaceSetup = true}
+      onOpenInvite={openInviteAgentDialog}
       onRecheckAvailability={() => void recheckAvailability()}
       onToggleMembers={() => showMembers = !showMembers}
     />
@@ -724,15 +752,15 @@
   onClearError={clearCreateDirectMessageError}
 />
 
-<!-- Route-controlled native dialog for invitations to the selected channel. -->
-<WorkspaceSetupDialog
-  open={showWorkspaceSetup}
+<!-- Route-controlled native dialog for invitations to one workspace channel. -->
+<InviteAgentDialog
+  open={showInviteAgentDialog}
   {codexAvailable}
-  {selectedChannel}
+  channel={inviteDialogChannel}
   {availableInvitees}
   {inviteError}
   {isInvitingAgent}
-  onClose={() => showWorkspaceSetup = false}
-  onInviteAgent={inviteAgentToSelectedChannel}
+  onClose={closeInviteAgentDialog}
+  onInviteAgent={inviteAgentToChannel}
   onClearInviteError={clearInviteError}
 />
