@@ -1,12 +1,6 @@
 <script lang="ts">
   import type { AgentUser, AppError, ChannelSummary } from "$lib/tauri-client";
 
-  type AgentDetails = {
-    displayName: string;
-    model: string;
-    instructions: string;
-  };
-
   type ChannelDetails = {
     name: string;
     workingDirectory: string;
@@ -17,17 +11,13 @@
     codexAvailable: boolean;
     selectedChannel: ChannelSummary | null;
     availableInvitees: AgentUser[];
-    createAgentError: AppError | null;
     createChannelError: AppError | null;
     inviteError: AppError | null;
-    isCreatingAgent: boolean;
     isCreatingChannel: boolean;
     isInvitingAgent: boolean;
     onClose: () => void;
-    onCreateAgent: (details: AgentDetails) => Promise<boolean>;
     onCreateChannel: (details: ChannelDetails) => Promise<boolean>;
     onInviteAgent: (agentUserId: string) => Promise<boolean>;
-    onClearCreateAgentError: () => void;
     onClearCreateChannelError: () => void;
     onClearInviteError: () => void;
   };
@@ -37,17 +27,13 @@
     codexAvailable,
     selectedChannel,
     availableInvitees,
-    createAgentError,
     createChannelError,
     inviteError,
-    isCreatingAgent,
     isCreatingChannel,
     isInvitingAgent,
     onClose,
-    onCreateAgent,
     onCreateChannel,
     onInviteAgent,
-    onClearCreateAgentError,
     onClearCreateChannelError,
     onClearInviteError
   }: Props = $props();
@@ -55,9 +41,6 @@
   // The route owns whether the dialog is open; this component synchronizes that
   // declarative state with the imperative native <dialog> API.
   let dialog = $state<HTMLDialogElement | null>(null);
-  let agentDisplayName = $state("");
-  let agentModel = $state("");
-  let agentInstructions = $state("");
   let channelName = $state("");
   let channelWorkingDirectory = $state("");
   let inviteAgentUserId = $state("");
@@ -74,19 +57,6 @@
     selectedChannel?.channel.id;
     inviteAgentUserId = "";
   });
-
-  async function createAgent() {
-    const created = await onCreateAgent({
-      displayName: agentDisplayName,
-      model: agentModel,
-      instructions: agentInstructions
-    });
-    if (created) {
-      agentDisplayName = "";
-      agentModel = "";
-      agentInstructions = "";
-    }
-  }
 
   async function createChannel() {
     const created = await onCreateChannel({ name: channelName, workingDirectory: channelWorkingDirectory });
@@ -120,24 +90,8 @@
       <button class="close-setup" type="button" onclick={onClose} aria-label="Close workspace setup">×</button>
     </div>
   </div>
-  <!-- Independent forms: immutable agent, durable channel, then selected-channel invitation. -->
+  <!-- Channel and selected-channel invitation forms remain in this setup dialog. -->
   <div class="setup-grid">
-    <!-- Agent profiles are immutable in V1; edits require creating a new user. -->
-    <form class="setup-form" onsubmit={(event) => { event.preventDefault(); void createAgent(); }}>
-      <h3>Create immutable agent user</h3>
-      <p class="form-copy">Agent users cannot be edited or deleted in V1. Create a new agent to change its profile.</p>
-      <label for="agent-display-name">Display name</label>
-      <input id="agent-display-name" bind:value={agentDisplayName} oninput={onClearCreateAgentError} disabled={!codexAvailable || isCreatingAgent} autocomplete="off" required />
-      <label for="agent-model">Model</label>
-      <input id="agent-model" bind:value={agentModel} oninput={onClearCreateAgentError} disabled={!codexAvailable || isCreatingAgent} autocomplete="off" required />
-      <label for="agent-instructions">Instructions</label>
-      <textarea id="agent-instructions" class="form-textarea" bind:value={agentInstructions} oninput={onClearCreateAgentError} disabled={!codexAvailable || isCreatingAgent} required></textarea>
-      {#if createAgentError}<p class="form-error" role="alert">{createAgentError.message}</p>{/if}
-      <button class="form-submit" type="submit" disabled={!codexAvailable || isCreatingAgent}>
-        {isCreatingAgent ? "Creating agent…" : "Create agent"}
-      </button>
-    </form>
-
     <!-- A channel pairs its name with Codex's explicit working context. -->
     <form class="setup-form" onsubmit={(event) => { event.preventDefault(); void createChannel(); }}>
       <h3>Create channel</h3>

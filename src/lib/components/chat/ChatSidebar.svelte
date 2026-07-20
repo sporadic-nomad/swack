@@ -11,6 +11,7 @@
     codexAvailable: boolean;
     onSelectChannel: (channelId: string) => void;
     onReloadWorkspace: () => void;
+    onOpenCreateAgent: () => void;
   };
 
   let {
@@ -21,7 +22,8 @@
     isLoadingWorkspace,
     codexAvailable,
     onSelectChannel,
-    onReloadWorkspace
+    onReloadWorkspace,
+    onOpenCreateAgent
   }: Props = $props();
 
   // Navigation only: durable selection and reload behavior stay in the route.
@@ -85,6 +87,16 @@
         <button class="section-title" aria-expanded="true">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
           Agent users
+        </button>
+        <button
+          class="add-agent-control"
+          type="button"
+          aria-label="Create agent"
+          aria-haspopup="dialog"
+          aria-controls="create-agent"
+          onclick={onOpenCreateAgent}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14" /><path d="M5 12h14" /></svg>
         </button>
       </div>
       <div class="dm current">

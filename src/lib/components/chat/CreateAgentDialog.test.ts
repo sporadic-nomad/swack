@@ -1,6 +1,8 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
-import { describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import CreateAgentDialog from "./CreateAgentDialog.svelte";
+
+afterEach(cleanup);
 
 type DialogProps = {
   open: boolean;
