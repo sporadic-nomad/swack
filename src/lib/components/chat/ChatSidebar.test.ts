@@ -9,6 +9,7 @@ describe("ChatSidebar", () => {
     const onOpenCreateChannel = vi.fn();
     const onOpenCreateAgent = vi.fn();
     const onOpenDirectMessage = vi.fn();
+    const onOpenDeleteAgent = vi.fn();
     render(ChatSidebar, {
       props: {
         channels: [],
@@ -32,7 +33,8 @@ describe("ChatSidebar", () => {
         onReloadWorkspace: vi.fn(),
         onOpenCreateChannel,
         onOpenCreateAgent,
-        onOpenDirectMessage
+        onOpenDirectMessage,
+        onOpenDeleteAgent
       }
     });
 
@@ -56,6 +58,21 @@ describe("ChatSidebar", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "Message Luna" }));
     expect(onOpenDirectMessage).toHaveBeenCalledWith("agent-luna");
+
+    await fireEvent.contextMenu(screen.getByRole("button", { name: "Message Luna" }), { clientX: 120, clientY: 80 });
+    const deleteAgent = screen.getByRole("menuitem", { name: "Delete agent" });
+    expect(document.activeElement).toBe(deleteAgent);
+
+    await fireEvent.keyDown(deleteAgent, { key: "Escape" });
+    expect(screen.queryByRole("menuitem", { name: "Delete agent" })).toBeNull();
+
+    await fireEvent.contextMenu(screen.getByRole("button", { name: "Message Luna" }), { clientX: 120, clientY: 80 });
+    await fireEvent.pointerDown(document.body);
+    expect(screen.queryByRole("menuitem", { name: "Delete agent" })).toBeNull();
+
+    await fireEvent.contextMenu(screen.getByRole("button", { name: "Message Luna" }), { clientX: 120, clientY: 80 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Delete agent" }));
+    expect(onOpenDeleteAgent).toHaveBeenCalledWith("agent-luna");
   });
 
   it("resizes from its keyboard-accessible range control", async () => {
@@ -76,7 +93,8 @@ describe("ChatSidebar", () => {
         onReloadWorkspace: vi.fn(),
         onOpenCreateChannel: vi.fn(),
         onOpenCreateAgent: vi.fn(),
-        onOpenDirectMessage: vi.fn()
+        onOpenDirectMessage: vi.fn(),
+        onOpenDeleteAgent: vi.fn()
       }
     });
 

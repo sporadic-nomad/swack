@@ -9,6 +9,7 @@ const clientMocks = vi.hoisted(() => ({
   listChannelEvents: vi.fn(),
   getAgentSession: vi.fn(),
   createAgentUser: vi.fn(),
+  deleteAgentUser: vi.fn(),
   listenToFrontendEvents: vi.fn()
 }));
 
@@ -27,7 +28,8 @@ vi.mock("$lib/tauri-client", async (importOriginal) => {
       listAgentUsers: clientMocks.listAgentUsers,
       listChannelEvents: clientMocks.listChannelEvents,
       getAgentSession: clientMocks.getAgentSession,
-      createAgentUser: clientMocks.createAgentUser
+      createAgentUser: clientMocks.createAgentUser,
+      deleteAgentUser: clientMocks.deleteAgentUser
     }
   };
 });

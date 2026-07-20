@@ -338,11 +338,12 @@ pub async fn insert_agent_user(pool: &SqlitePool, agent_user: &AgentUser) -> App
     Ok(())
 }
 
-/// Lists global agent users in creation order, with UUID order as a stable tie-breaker.
+/// Lists active global agent users in creation order, with UUID order as a stable tie-breaker.
 pub async fn list_agent_users(pool: &SqlitePool) -> AppResult<Vec<AgentUser>> {
     let rows = sqlx::query(
         "SELECT id, display_name, provider, model, instructions, created_at \
          FROM agent_users \
+         WHERE is_deleted = 0 \
          ORDER BY created_at ASC, id ASC",
     )
     .fetch_all(pool)
@@ -352,7 +353,7 @@ pub async fn list_agent_users(pool: &SqlitePool) -> AppResult<Vec<AgentUser>> {
     rows.iter().map(decode_agent_user).collect()
 }
 
-/// Reads one immutable global agent-user configuration by its durable identity.
+/// Reads one active immutable global agent-user configuration by durable identity.
 ///
 /// Runtime-only context assembly uses this rather than a frontend list result,
 /// so the provider receives the stored display name, model, and instructions.
@@ -360,7 +361,7 @@ pub async fn get_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId) -> Ap
     let row = sqlx::query(
         "SELECT id, display_name, provider, model, instructions, created_at \
          FROM agent_users \
-         WHERE id = ?",
+         WHERE id = ? AND is_deleted = 0",
     )
     .bind(agent_user_id.to_string())
     .fetch_optional(pool)
@@ -369,6 +370,63 @@ pub async fn get_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId) -> Ap
     .ok_or_else(AppError::not_found)?;
 
     decode_agent_user(&row)
+}
+
+/// Removes an agent configuration from active use while retaining its history.
+///
+/// A deleted profile stays referenced by immutable messages and sessions, but it
+/// cannot be selected for new conversations or turn dispatch. The immediate
+/// transaction serializes this state change with posts, retries, and workers.
+pub async fn deactivate_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId) -> AppResult<()> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+    ensure_active_agent_user_in_transaction(&mut transaction, agent_user_id).await?;
+
+    let has_active_job: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 \
+         FROM agent_jobs \
+         INNER JOIN agent_sessions ON agent_sessions.id = agent_jobs.agent_session_id \
+         WHERE agent_sessions.agent_user_id = ? \
+           AND agent_jobs.status IN ('queued', 'starting', 'running') \
+         LIMIT 1",
+    )
+    .bind(agent_user_id.to_string())
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    if has_active_job.is_some() {
+        return Err(AppError::agent_has_active_turn());
+    }
+
+    let updated =
+        sqlx::query("UPDATE agent_users SET is_deleted = 1 WHERE id = ? AND is_deleted = 0")
+            .bind(agent_user_id.to_string())
+            .execute(&mut *transaction)
+            .await
+            .map_err(AppError::from)?;
+    if updated.rows_affected() != 1 {
+        return Err(AppError::not_found());
+    }
+
+    transaction.commit().await.map_err(AppError::from)?;
+    Ok(())
+}
+
+/// Verifies that a profile is still available for a mutable agent workflow.
+async fn ensure_active_agent_user_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    agent_user_id: AgentUserId,
+) -> AppResult<()> {
+    let active: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM agent_users WHERE id = ? AND is_deleted = 0 LIMIT 1")
+            .bind(agent_user_id.to_string())
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(AppError::from)?;
+
+    active.map(|_| ()).ok_or_else(AppError::not_found)
 }
 
 /// Inserts one channel whose optional directory was already canonicalized by the service layer.
@@ -581,6 +639,11 @@ async fn list_channels_in_transaction(
          FROM channels \
          LEFT JOIN channel_agent_members \
              ON channel_agent_members.channel_id = channels.id \
+             AND EXISTS ( \
+                 SELECT 1 FROM agent_users \
+                 WHERE agent_users.id = channel_agent_members.agent_user_id \
+                   AND agent_users.is_deleted = 0 \
+             ) \
          LEFT JOIN agent_users \
              ON agent_users.id = channel_agent_members.agent_user_id \
          LEFT JOIN agent_sessions \
@@ -658,6 +721,7 @@ async fn list_direct_messages_in_transaction(
          JOIN agent_sessions \
              ON agent_sessions.channel_id = direct_messages.channel_id \
              AND agent_sessions.agent_user_id = direct_messages.agent_user_id \
+         WHERE agent_users.is_deleted = 0 \
          ORDER BY channels.created_at ASC, channels.id ASC",
     )
     .fetch_all(&mut **transaction)
@@ -704,6 +768,8 @@ async fn invite_agent_to_channel_in_transaction(
     transaction: &mut Transaction<'_, Sqlite>,
     invitation: &NewAgentInvitation,
 ) -> AppResult<CreatedAgentInvitation> {
+    ensure_active_agent_user_in_transaction(transaction, invitation.agent_user_id).await?;
+
     let is_direct_message: Option<i64> =
         sqlx::query_scalar("SELECT 1 FROM direct_messages WHERE channel_id = ? LIMIT 1")
             .bind(invitation.channel_id.to_string())
@@ -779,6 +845,7 @@ pub async fn create_direct_message(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(AppError::from)?;
+    ensure_active_agent_user_in_transaction(&mut transaction, direct_message.agent_user_id).await?;
 
     if let Some(row) = sqlx::query("SELECT channel_id FROM direct_messages WHERE agent_user_id = ?")
         .bind(direct_message.agent_user_id.to_string())
@@ -931,10 +998,13 @@ pub async fn validate_channel_targets_and_get_session_ids(
 
     let mut session_ids_by_agent = HashMap::with_capacity(target_agent_user_ids.len());
     let mut query = sqlx::QueryBuilder::<Sqlite>::new(
-        "SELECT agent_user_id, id FROM agent_sessions WHERE channel_id = ",
+        "SELECT agent_sessions.agent_user_id, agent_sessions.id \
+         FROM agent_sessions \
+         INNER JOIN agent_users ON agent_users.id = agent_sessions.agent_user_id \
+         WHERE agent_sessions.channel_id = ",
     );
     query.push_bind(channel_id.to_string());
-    query.push(" AND agent_user_id IN (");
+    query.push(" AND agent_users.is_deleted = 0 AND agent_sessions.agent_user_id IN (");
     for (index, agent_user_id) in target_agent_user_ids.iter().enumerate() {
         if index > 0 {
             query.push(", ");
@@ -1052,6 +1122,7 @@ pub async fn list_channel_member_summaries(
          FROM channel_agent_members \
          INNER JOIN agent_users \
              ON agent_users.id = channel_agent_members.agent_user_id \
+             AND agent_users.is_deleted = 0 \
          INNER JOIN agent_sessions \
              ON agent_sessions.channel_id = channel_agent_members.channel_id \
              AND agent_sessions.agent_user_id = channel_agent_members.agent_user_id \
@@ -1194,6 +1265,7 @@ pub async fn retry_agent_job(
 
     let session =
         get_agent_session_by_id_in_transaction(&mut transaction, job.agent_session_id).await?;
+    ensure_active_agent_user_in_transaction(&mut transaction, session.agent_user_id).await?;
     let attempt_count = job
         .attempt_count
         .checked_add(1)

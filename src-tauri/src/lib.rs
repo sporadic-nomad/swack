@@ -154,6 +154,7 @@ pub fn run() {
             commands::recheck_codex_availability,
             commands::create_agent_user,
             commands::list_agent_users,
+            commands::delete_agent_user,
             commands::create_channel,
             commands::delete_channel,
             commands::create_direct_message,
