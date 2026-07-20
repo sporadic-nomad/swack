@@ -88,10 +88,12 @@ platform-neutral syntactic storage guard. It accepts normalized-looking POSIX
 absolute paths and the verbatim drive and UNC path forms that
 `std::fs::canonicalize` emits on Windows, while rejecting relative paths and
 obvious `.` and `..` segments. A null value is reserved for a direct message
-without a selected project context. SQL cannot establish that a non-null path
-exists, is a directory, has been canonicalized by the filesystem, or does not
-traverse a symlink. The channel-creation service must perform those filesystem
-checks before storing a channel.
+without a selected project context; workspace channels persist either a
+user-selected canonical path or Swack's generated app-owned directory. SQL
+cannot establish that a non-null path exists, is a directory, has been
+canonicalized by the filesystem, or does not traverse a symlink. The
+channel-creation service must perform those filesystem checks before storing a
+channel.
 
 # Related documents
 

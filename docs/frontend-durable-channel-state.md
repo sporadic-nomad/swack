@@ -120,11 +120,12 @@ safe failure instead leaves it open with its entered values for correction.
 
 The sidebar's accessible **Create channel** control sits beside the **Channels**
 heading and opens a focused `CreateChannelDialog`. Its availability-gated form
-collects a channel name and existing absolute working-directory path; the UI
-explicitly calls that directory Codex's **working context**, not a sandbox or
-security boundary. It shows safe route-owned validation errors, resets when
-reopened, and blocks close, Escape dismissal, and duplicate submission while a
-creation request is in flight.
+collects a channel name and an optional existing absolute working-directory
+path. When left blank, Swack creates an app-owned working folder for that
+channel; the UI explicitly calls a selected directory Codex's **working
+context**, not a sandbox or security boundary. It shows safe route-owned
+validation errors, resets when reopened, and blocks close, Escape dismissal,
+and duplicate submission while a creation request is in flight.
 
 An **Invite agent** control appears in each workspace-channel header (never a
 direct message). It opens a separate availability-gated dialog bound to that

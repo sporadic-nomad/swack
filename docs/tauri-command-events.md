@@ -64,12 +64,13 @@ delete command.
 
 The V1 channel command surface has exactly these operations:
 
-- `create_channel` accepts a nonblank `name` and an existing absolute
-  `working_directory`. Rust verifies it is a directory, canonicalizes the
-  selected path, assigns the channel UUID and timestamps, and persists the
-  canonical directory. V1 bounds names to 160 UTF-8 bytes and incoming path
-  text to 32 KiB before filesystem work. It requires Codex availability before
-  its write.
+- `create_channel` accepts a nonblank `name` and an optional existing absolute
+  `working_directory`. Rust verifies and canonicalizes a selected path. When
+  the directory is absent, Rust creates a unique folder for the assigned
+  channel UUID under Swack's durable application-data directory, then persists
+  its canonical path. V1 bounds and normalizes the name before any filesystem
+  work, and bounds incoming path text to 32 KiB before filesystem work. It
+  requires Codex availability before its write.
 - `delete_channel` accepts only a workspace `channel_id` and permanently
   removes that channel's events, jobs, sessions, and invitations in one
   transaction. It remains available while Codex is unavailable because it
@@ -100,7 +101,8 @@ gates because they create or operate runnable channel state.
 The frontend must describe a selected working directory as **Codex's working
 context, not a sandbox or security boundary**. Codex is launched with the
 desktop user's configured full access, so choosing a channel directory does not
-confine what the agent can read or change. Workspace channels require a
+confine what the agent can read or change. Workspace channels always receive a
+directory—either selected by the user or generated in Swack's application-data
 directory; direct messages may omit one. V1 intentionally has no channel
 rename, direct-message deletion, or agent-removal command.
 

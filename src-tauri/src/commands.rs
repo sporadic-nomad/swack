@@ -7,6 +7,7 @@ use crate::{
     agent_user_service::AgentUserService,
     app_state::AppState,
     channel_service::ChannelService,
+    database,
     domain::{
         AppError, CreateAgentUserRequest, CreateAgentUserResponse, CreateChannelRequest,
         CreateChannelResponse, CreateDirectMessageRequest, CreateDirectMessageResponse,
@@ -68,16 +69,28 @@ pub async fn list_agent_users(
         .await
 }
 
-/// Creates one durable channel with a validated canonical Codex working directory.
+/// Creates one durable channel with a selected or generated Codex working directory.
 #[tauri::command]
 pub async fn create_channel(
     request: CreateChannelRequest,
+    app: AppHandle,
     app_state: State<'_, AppState>,
     database: State<'_, SqlitePool>,
 ) -> CommandResult<CreateChannelResponse> {
-    ChannelService::new(database.inner())
-        .create_channel(app_state.inner(), request)
-        .await
+    if request.working_directory.is_some() {
+        return ChannelService::new(database.inner())
+            .create_channel(app_state.inner(), request)
+            .await;
+    }
+
+    let generated_working_directory_root =
+        database::generated_channel_working_directory_root(&app)?;
+    ChannelService::with_generated_channel_working_directory_root(
+        database.inner(),
+        &generated_working_directory_root,
+    )
+    .create_channel(app_state.inner(), request)
+    .await
 }
 
 /// Permanently deletes one inactive workspace channel and its durable contents.
@@ -285,6 +298,15 @@ mod tests {
         assert!(serde_json::from_value::<CreateChannelRequest>(json!({
             "name": "Project alpha",
             "working_directory": "/projects/alpha"
+        }))
+        .is_ok());
+        assert!(serde_json::from_value::<CreateChannelRequest>(json!({
+            "name": "Project alpha",
+            "working_directory": null
+        }))
+        .is_ok());
+        assert!(serde_json::from_value::<CreateChannelRequest>(json!({
+            "name": "Project alpha"
         }))
         .is_ok());
         assert!(serde_json::from_value::<CreateChannelRequest>(json!({

@@ -4,7 +4,7 @@
 
   type ChannelDetails = {
     name: string;
-    workingDirectory: string;
+    workingDirectory: string | null;
   };
 
   type Props = {
@@ -81,7 +81,11 @@
     if (!codexAvailable || isSaving) return;
     isSubmitting = true;
     try {
-      const created = await onCreateChannel({ name, workingDirectory });
+      const selectedDirectory = workingDirectory.trim();
+      const created = await onCreateChannel({
+        name,
+        workingDirectory: selectedDirectory || null
+      });
       if (created) {
         resetForm();
         onClose();
@@ -103,7 +107,7 @@
   <div class="setup-heading">
     <div>
       <h2 id="create-channel-title">Create channel</h2>
-      <p>Create a durable workspace channel with an explicit Codex working context.</p>
+      <p>Create a durable workspace channel with an optional Codex working context.</p>
     </div>
     <button
       class="close-setup"
@@ -129,7 +133,7 @@
       required
     />
 
-    <label for="create-channel-working-directory">Working directory</label>
+    <label for="create-channel-working-directory">Working directory (optional)</label>
     <div class="working-directory-control">
       <input
         id="create-channel-working-directory"
@@ -139,7 +143,6 @@
         placeholder="/absolute/path/to/project"
         autocomplete="off"
         aria-describedby="create-channel-working-directory-note"
-        required
       />
       <button
         class="directory-picker"
@@ -150,7 +153,7 @@
         {isPickingDirectory ? "Opening…" : "Choose folder"}
       </button>
     </div>
-    <p class="form-copy" id="create-channel-working-directory-note">Enter an existing absolute directory. It is Codex's working context, not a sandbox or security boundary.</p>
+    <p class="form-copy" id="create-channel-working-directory-note">Leave blank and Swack creates a working folder for this channel. A provided directory must exist and is Codex's working context, not a sandbox or security boundary.</p>
 
     {#if createChannelError}<p class="form-error" role="alert">{createChannelError.message}</p>{/if}
     <button class="form-submit" type="submit" disabled={!codexAvailable || isSaving}>
