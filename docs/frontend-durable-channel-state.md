@@ -82,6 +82,11 @@ the backend; the service does not parse message text. A message with no
 matching mention deliberately creates a human-only message according to the
 typed command contract.
 
+Once a display name resolves, it is rendered as a distinct composer token and
+is no longer treated as an active mention query after a separator or subsequent
+prose. This keeps invitation-only matching feedback focused on unfinished
+mentions while preserving the plain-text message sent to the backend.
+
 When Codex is unavailable, history and member browsing remain enabled. The
 composer is disabled, and the page exposes a recheck control that calls only
 `recheck_codex_availability`. Safe backend command errors are rendered without

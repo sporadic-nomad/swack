@@ -9,6 +9,17 @@
     query: string;
   };
 
+  type ResolvedMention = {
+    start: number;
+    end: number;
+    agentUserId: string;
+  };
+
+  type DraftSegment = {
+    text: string;
+    isMention: boolean;
+  };
+
   type Props = {
     activeChannelName: string;
     activeMembers: ChannelMemberSummary[];
@@ -35,6 +46,7 @@
   let draftCursor = $state(0);
   let mentionSelectionIndex = $state(0);
   let composerTextarea = $state<HTMLTextAreaElement | undefined>(undefined);
+  let composerScrollTop = $state(0);
 
   let canSend = $derived(canDispatch && (!isDirectMessage || Boolean(directMessageAgentUserId)));
   let activeMention = $derived(isDirectMessage ? null : findMentionTrigger(draft, draftCursor));
@@ -45,9 +57,32 @@
         .slice(0, 6)
       : []
   );
+  let resolvedMentions = $derived(isDirectMessage ? [] : resolvedMentionsIn(draft));
+  let highlightedDraftSegments = $derived(draftSegments(draft, resolvedMentions));
+  let hasResolvedMentions = $derived(resolvedMentions.length > 0);
 
   function isMentionBoundary(character: string): boolean {
     return !character || !/[\p{L}\p{N}_]/u.test(character);
+  }
+
+  function displayNameForMention(member: ChannelMemberSummary): string {
+    return member.agent_user.display_name.trim();
+  }
+
+  function membersByLongestName(): ChannelMemberSummary[] {
+    return [...activeMembers]
+      .filter((member) => displayNameForMention(member).length > 0)
+      .sort((left, right) => displayNameForMention(right).length - displayNameForMention(left).length);
+  }
+
+  function memberForMentionAt(text: string, mentionStart: number): ChannelMemberSummary | null {
+    const normalizedText = text.toLocaleLowerCase();
+    return membersByLongestName().find((member) => {
+      const mentionName = displayNameForMention(member).toLocaleLowerCase();
+      const mentionEnd = mentionStart + mentionName.length + 1;
+      return normalizedText.startsWith(mentionName, mentionStart + 1)
+        && isMentionBoundary(normalizedText[mentionEnd] ?? "");
+    }) ?? null;
   }
 
   function findMentionTrigger(text: string, cursor: number): MentionTrigger | null {
@@ -55,35 +90,58 @@
     const mentionStart = textBeforeCursor.lastIndexOf("@");
     if (mentionStart < 0 || !isMentionBoundary(textBeforeCursor[mentionStart - 1] ?? "")) return null;
 
+    // A completed mention remains in the draft after a separator or additional
+    // prose. It is no longer an active query, so the empty-state menu must not
+    // appear beneath an already-resolved channel member.
+    const completedMember = memberForMentionAt(text, mentionStart);
+    if (completedMember) {
+      const mentionEnd = mentionStart + displayNameForMention(completedMember).length + 1;
+      if (mentionEnd <= cursor) return null;
+    }
+
     const query = textBeforeCursor.slice(mentionStart + 1);
     if (query.includes("\n") || query.includes("@")) return null;
     return { start: mentionStart, end: cursor, query };
   }
 
-  function targetAgentUserIdsForMessage(text: string): string[] {
-    // Match complete names only, longest first, and preserve first appearance.
-    // The backend receives IDs and deliberately never parses message text itself.
-    const normalizedText = text.toLocaleLowerCase();
-    const membersByLongestName = [...activeMembers]
-      .filter(({ agent_user }) => agent_user.display_name.trim().length > 0)
-      .sort((left, right) => right.agent_user.display_name.length - left.agent_user.display_name.length);
-    const targetAgentUserIds: string[] = [];
-    let mentionStart = normalizedText.indexOf("@");
+  function resolvedMentionsIn(text: string): ResolvedMention[] {
+    const mentions: ResolvedMention[] = [];
+    let mentionStart = text.indexOf("@");
 
     while (mentionStart >= 0) {
-      if (isMentionBoundary(normalizedText[mentionStart - 1] ?? "")) {
-        const target = membersByLongestName.find(({ agent_user }) => {
-          const mentionName = agent_user.display_name.trim().toLocaleLowerCase();
-          const mentionEnd = mentionStart + mentionName.length + 1;
-          return normalizedText.startsWith(mentionName, mentionStart + 1)
-            && isMentionBoundary(normalizedText[mentionEnd] ?? "");
-        });
-        if (target && !targetAgentUserIds.includes(target.agent_user.id)) targetAgentUserIds.push(target.agent_user.id);
+      if (isMentionBoundary(text[mentionStart - 1] ?? "")) {
+        const member = memberForMentionAt(text, mentionStart);
+        if (member) {
+          const mentionEnd = mentionStart + displayNameForMention(member).length + 1;
+          mentions.push({ start: mentionStart, end: mentionEnd, agentUserId: member.agent_user.id });
+          mentionStart = text.indexOf("@", mentionEnd);
+          continue;
+        }
       }
-      mentionStart = normalizedText.indexOf("@", mentionStart + 1);
+      mentionStart = text.indexOf("@", mentionStart + 1);
     }
 
-    return targetAgentUserIds;
+    return mentions;
+  }
+
+  function draftSegments(text: string, mentions: ResolvedMention[]): DraftSegment[] {
+    if (mentions.length === 0) return [{ text, isMention: false }];
+
+    const segments: DraftSegment[] = [];
+    let previousEnd = 0;
+    for (const mention of mentions) {
+      if (mention.start > previousEnd) segments.push({ text: text.slice(previousEnd, mention.start), isMention: false });
+      segments.push({ text: text.slice(mention.start, mention.end), isMention: true });
+      previousEnd = mention.end;
+    }
+    if (previousEnd < text.length) segments.push({ text: text.slice(previousEnd), isMention: false });
+    return segments;
+  }
+
+  function targetAgentUserIdsForMessage(text: string): string[] {
+    // The backend receives resolved IDs and deliberately never parses message
+    // text itself. Preserve first appearance and omit duplicate mentions.
+    return [...new Set(resolvedMentionsIn(text).map(({ agentUserId }) => agentUserId))];
   }
 
   function updateDraftCursor(textarea: HTMLTextAreaElement) {
@@ -91,11 +149,15 @@
     mentionSelectionIndex = 0;
   }
 
+  function updateComposerScroll(textarea: HTMLTextAreaElement) {
+    composerScrollTop = textarea.scrollTop;
+  }
+
   async function selectMention(member: ChannelMemberSummary) {
     const mention = activeMention;
     if (!mention) return;
 
-    const mentionText = `@${member.agent_user.display_name}`;
+    const mentionText = `@${displayNameForMention(member)}`;
     const suffix = draft.slice(mention.end);
     const separator = suffix.startsWith(" ") || suffix.startsWith("\n") ? "" : " ";
     const nextCursor = mention.start + mentionText.length + separator.length;
@@ -107,6 +169,7 @@
     await tick();
     composerTextarea?.focus();
     composerTextarea?.setSelectionRange(nextCursor, nextCursor);
+    if (composerTextarea) updateComposerScroll(composerTextarea);
   }
 
   async function sendMessage() {
@@ -120,7 +183,13 @@
       ? [directMessageAgentUserId]
       : targetAgentUserIdsForMessage(text);
     const shouldClearDraft = await onSend(text, targetAgentUserIds);
-    if (shouldClearDraft && draft === submittedDraft) draft = "";
+    if (shouldClearDraft && draft === submittedDraft) {
+      draft = "";
+      draftCursor = 0;
+      composerScrollTop = 0;
+      await tick();
+      composerTextarea?.scrollTo({ top: 0 });
+    }
   }
 
   function handleKeydown(event: KeyboardEvent) {
@@ -154,20 +223,33 @@
   <!-- Editable draft and V1-limited formatting/send controls. -->
   <div class="composer-container">
     <div class="composer" class:disabled={!canSend}>
-      <textarea
-        bind:this={composerTextarea}
-        bind:value={draft}
-        onkeydown={handleKeydown}
-        oninput={(event) => updateDraftCursor(event.currentTarget)}
-        onselect={(event) => updateDraftCursor(event.currentTarget)}
-        disabled={!canSend}
-        placeholder={codexAvailable
-          ? isDirectMessage
-            ? `Message ${activeChannelName}`
-            : `Message #${activeChannelName} · use @ to mention an agent`
-          : "Codex is unavailable — history remains readable"}
-        aria-label={`Message ${isDirectMessage ? "directly to " : ""}${activeChannelName}`}
-      ></textarea>
+      <div class="composer-input-layer">
+        {#if hasResolvedMentions}
+          <!-- The textarea remains the accessible editor; this layer only paints resolved tokens. -->
+          <div class="composer-text-layer" aria-hidden="true" style:transform={`translateY(-${composerScrollTop}px)`}>
+            {#each highlightedDraftSegments as segment, index (`${index}-${segment.text}`)}
+              <span class:mention-token={segment.isMention}>{segment.text}</span>
+            {/each}
+          </div>
+        {/if}
+        <textarea
+          bind:this={composerTextarea}
+          bind:value={draft}
+          class="composer-input"
+          class:mention-overlay={hasResolvedMentions}
+          onkeydown={handleKeydown}
+          oninput={(event) => updateDraftCursor(event.currentTarget)}
+          onselect={(event) => updateDraftCursor(event.currentTarget)}
+          onscroll={(event) => updateComposerScroll(event.currentTarget)}
+          disabled={!canSend}
+          placeholder={codexAvailable
+            ? isDirectMessage
+              ? `Message ${activeChannelName}`
+              : `Message #${activeChannelName} · use @ to mention an agent`
+            : "Codex is unavailable — history remains readable"}
+          aria-label={`Message ${isDirectMessage ? "directly to " : ""}${activeChannelName}`}
+        ></textarea>
+      </div>
       <div class="composer-toolbar">
         <div class="format-tools">
           <button aria-label="Attachments are unavailable in this V1 prototype" title="Attachments are unavailable in this V1 prototype" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg></button>

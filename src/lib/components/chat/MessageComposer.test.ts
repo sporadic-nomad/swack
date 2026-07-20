@@ -1,0 +1,59 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ChannelMemberSummary } from "$lib/tauri-client";
+import MessageComposer from "./MessageComposer.svelte";
+
+const activeMembers: ChannelMemberSummary[] = [{
+  member: { channel_id: "channel-1", agent_user_id: "agent-two", joined_at: "2026-07-20T00:00:00Z" },
+  agent_user: { id: "agent-two", display_name: "Manual agent two", provider: "codex", model: "gpt-5.6-terra" },
+  agent_session_id: "session-two",
+  session_status: "idle" as const
+}];
+
+function props(overrides = {}) {
+  return {
+    activeChannelName: "general",
+    activeMembers,
+    isDirectMessage: false,
+    directMessageAgentUserId: null,
+    canDispatch: true,
+    codexAvailable: true,
+    onSend: vi.fn().mockResolvedValue(true),
+    ...overrides
+  };
+}
+
+async function enterDraft(text: string) {
+  const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message general" });
+  textarea.value = text;
+  textarea.setSelectionRange(text.length, text.length);
+  await fireEvent.input(textarea);
+  return textarea;
+}
+
+describe("MessageComposer", () => {
+  afterEach(cleanup);
+
+  it("finishes a selected mention without showing an empty suggestion menu", async () => {
+    render(MessageComposer, { props: props() });
+    const textarea = await enterDraft("@Manual");
+
+    expect(screen.getByRole("button", { name: /Manual agent two/i })).toBeTruthy();
+
+    await fireEvent.keyDown(textarea, { key: "Tab" });
+
+    expect(textarea.value).toBe("@Manual agent two ");
+    expect(screen.queryByText("No invited agent matches @Manual agent two .")).toBeNull();
+    expect(document.querySelector(".mention-token")?.textContent).toBe("@Manual agent two");
+  });
+
+  it("sends resolved channel-member IDs even when prose follows the mention", async () => {
+    const onSend = vi.fn().mockResolvedValue(false);
+    render(MessageComposer, { props: props({ onSend }) });
+    const textarea = await enterDraft("Please review this, @Manual agent two thanks.");
+
+    await fireEvent.keyDown(textarea, { key: "Enter" });
+
+    expect(onSend).toHaveBeenCalledWith("Please review this, @Manual agent two thanks.", ["agent-two"]);
+  });
+});
