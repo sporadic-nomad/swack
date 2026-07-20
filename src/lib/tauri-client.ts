@@ -211,6 +211,8 @@ export type ListAgentUsersRequest = Record<string, never>;
 export type ListAgentUsersResponse = { agent_users: AgentUser[] };
 export type CreateChannelRequest = { name: string; working_directory: string };
 export type CreateChannelResponse = { channel: Channel };
+export type DeleteChannelRequest = { channel_id: Uuid };
+export type DeleteChannelResponse = { channel_id: Uuid };
 export type CreateDirectMessageRequest = { agent_user_id: Uuid; working_directory?: string | null };
 export type CreateDirectMessageResponse = { direct_message: DirectMessageSummary };
 export type ListChannelsRequest = Record<string, never>;
@@ -280,7 +282,10 @@ const safeAppErrorMessages: Record<AppErrorCode, readonly string[]> = {
     "The event sequence cursor is invalid."
   ],
   not_found: ["The requested resource was not found."],
-  conflict: ["The requested change conflicts with existing data."],
+  conflict: [
+    "The requested change conflicts with existing data.",
+    "The channel has an active agent turn."
+  ],
   unavailable: ["Codex is currently unavailable."],
   internal: [
     "An unexpected application error occurred.",
@@ -372,6 +377,7 @@ export const tauriClient = {
   createAgentUser: (request: CreateAgentUserRequest) => invokeCommand<CreateAgentUserRequest, CreateAgentUserResponse>("create_agent_user", request),
   listAgentUsers: () => invokeCommand<ListAgentUsersRequest, ListAgentUsersResponse>("list_agent_users", {}),
   createChannel: (request: CreateChannelRequest) => invokeCommand<CreateChannelRequest, CreateChannelResponse>("create_channel", request),
+  deleteChannel: (request: DeleteChannelRequest) => invokeCommand<DeleteChannelRequest, DeleteChannelResponse>("delete_channel", request),
   createDirectMessage: (request: CreateDirectMessageRequest) => invokeCommand<CreateDirectMessageRequest, CreateDirectMessageResponse>("create_direct_message", request),
   listChannels: () => invokeCommand<ListChannelsRequest, ListChannelsResponse>("list_channels", {}),
   listChannelEvents: (request: ListChannelEventsRequest) => invokeCommand<ListChannelEventsRequest, ListChannelEventsResponse>("list_channel_events", request),

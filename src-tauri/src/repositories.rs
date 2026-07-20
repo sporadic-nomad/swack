@@ -432,6 +432,90 @@ pub async fn get_channel(pool: &SqlitePool, channel_id: ChannelId) -> AppResult<
     decode_channel(&row)
 }
 
+/// Permanently removes one inactive workspace channel and all of its contents.
+///
+/// Direct messages deliberately remain outside this operation because their
+/// one-agent mapping is a separate durable conversation contract. Active jobs
+/// are rejected before any deletion so a live runtime worker cannot later try
+/// to update records that no longer exist.
+pub async fn delete_workspace_channel(pool: &SqlitePool, channel_id: ChannelId) -> AppResult<()> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+
+    let workspace_channel: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM channels \
+         WHERE id = ? \
+         AND NOT EXISTS ( \
+             SELECT 1 FROM direct_messages WHERE direct_messages.channel_id = channels.id \
+         ) \
+         LIMIT 1",
+    )
+    .bind(channel_id.to_string())
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    if workspace_channel.is_none() {
+        return Err(AppError::not_found());
+    }
+
+    let has_active_job: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM agent_jobs \
+         JOIN agent_sessions ON agent_sessions.id = agent_jobs.agent_session_id \
+         WHERE agent_sessions.channel_id = ? \
+         AND agent_jobs.status IN ('queued', 'starting', 'running') \
+         LIMIT 1",
+    )
+    .bind(channel_id.to_string())
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    if has_active_job.is_some() {
+        return Err(AppError::channel_has_active_turn());
+    }
+
+    // The schema deliberately uses restrictive foreign keys for immutable
+    // history. Delete each dependent table explicitly, preserving the direct
+    // message mapping by excluding it above rather than ever removing it here.
+    sqlx::query(
+        "DELETE FROM agent_jobs \
+         WHERE agent_session_id IN ( \
+             SELECT id FROM agent_sessions WHERE channel_id = ? \
+         )",
+    )
+    .bind(channel_id.to_string())
+    .execute(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    sqlx::query("DELETE FROM channel_events WHERE channel_id = ?")
+        .bind(channel_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+    sqlx::query("DELETE FROM agent_sessions WHERE channel_id = ?")
+        .bind(channel_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+    sqlx::query("DELETE FROM channel_agent_members WHERE channel_id = ?")
+        .bind(channel_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+    let deletion = sqlx::query("DELETE FROM channels WHERE id = ?")
+        .bind(channel_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+    if deletion.rows_affected() != 1 {
+        return Err(AppError::not_found());
+    }
+
+    transaction.commit().await.map_err(AppError::from)?;
+    Ok(())
+}
+
 /// Returns whether a channel is durably mapped as a private direct message.
 pub async fn is_direct_message_channel(
     pool: &SqlitePool,

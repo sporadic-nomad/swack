@@ -10,11 +10,12 @@ use crate::{
     domain::{
         AppError, CreateAgentUserRequest, CreateAgentUserResponse, CreateChannelRequest,
         CreateChannelResponse, CreateDirectMessageRequest, CreateDirectMessageResponse,
-        GetAgentSessionRequest, GetAgentSessionResponse, GetCodexAvailabilityRequest,
-        GetCodexAvailabilityResponse, InviteAgentToChannelRequest, InviteAgentToChannelResponse,
-        ListAgentUsersRequest, ListAgentUsersResponse, ListChannelEventsRequest,
-        ListChannelEventsResponse, ListChannelsRequest, ListChannelsResponse,
-        PostChannelMessageRequest, PostChannelMessageResponse, RecheckCodexAvailabilityRequest,
+        DeleteChannelRequest, DeleteChannelResponse, GetAgentSessionRequest,
+        GetAgentSessionResponse, GetCodexAvailabilityRequest, GetCodexAvailabilityResponse,
+        InviteAgentToChannelRequest, InviteAgentToChannelResponse, ListAgentUsersRequest,
+        ListAgentUsersResponse, ListChannelEventsRequest, ListChannelEventsResponse,
+        ListChannelsRequest, ListChannelsResponse, PostChannelMessageRequest,
+        PostChannelMessageResponse, RecheckCodexAvailabilityRequest,
         RecheckCodexAvailabilityResponse, RetryAgentJobRequest, RetryAgentJobResponse,
     },
     runtime::RuntimeManager,
@@ -76,6 +77,17 @@ pub async fn create_channel(
 ) -> CommandResult<CreateChannelResponse> {
     ChannelService::new(database.inner())
         .create_channel(app_state.inner(), request)
+        .await
+}
+
+/// Permanently deletes one inactive workspace channel and its durable contents.
+#[tauri::command]
+pub async fn delete_channel(
+    request: DeleteChannelRequest,
+    database: State<'_, SqlitePool>,
+) -> CommandResult<DeleteChannelResponse> {
+    ChannelService::new(database.inner())
+        .delete_channel(request)
         .await
 }
 
@@ -180,9 +192,10 @@ mod tests {
 
     use crate::domain::{
         AppError, CreateAgentUserRequest, CreateChannelRequest, CreateDirectMessageRequest,
-        GetAgentSessionRequest, GetCodexAvailabilityRequest, InviteAgentToChannelRequest,
-        ListAgentUsersRequest, ListChannelEventsRequest, ListChannelsRequest,
-        PostChannelMessageRequest, RecheckCodexAvailabilityRequest, RetryAgentJobRequest,
+        DeleteChannelRequest, GetAgentSessionRequest, GetCodexAvailabilityRequest,
+        InviteAgentToChannelRequest, ListAgentUsersRequest, ListChannelEventsRequest,
+        ListChannelsRequest, PostChannelMessageRequest, RecheckCodexAvailabilityRequest,
+        RetryAgentJobRequest,
     };
 
     #[test]
@@ -305,6 +318,15 @@ mod tests {
             "name": "Project alpha",
             "working_directory": "/projects/alpha",
             "created_at": "2026-07-19T00:00:00Z"
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<DeleteChannelRequest>(json!({
+            "channel_id": "00000000-0000-4000-8000-000000000001"
+        }))
+        .is_ok());
+        assert!(serde_json::from_value::<DeleteChannelRequest>(json!({
+            "channel_id": "00000000-0000-4000-8000-000000000001",
+            "delete_messages": true
         }))
         .is_err());
 

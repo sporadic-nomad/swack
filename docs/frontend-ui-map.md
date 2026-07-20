@@ -32,6 +32,7 @@ from local rendering and interaction concerns.
 | `MembersPanel.svelte` | Session/job presentation and retry affordance rendering. | Member/session/job data and a retry callback. |
 | `CreateAgentDialog.svelte` | Local immutable-persona fields, the fixed model selector, offline advisory, and native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
 | `CreateChannelDialog.svelte` | Local channel name and Codex working-context fields, including a native folder picker, plus native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
+| `DeleteChannelDialog.svelte` | Focused irreversible-deletion confirmation for one workspace channel. | Bound channel summary, route-owned deletion/error state, and typed close/delete callbacks. |
 | `DirectMessageDialog.svelte` | Initial direct-message working-context input and native dialog synchronization. | Selected agent, availability, route-owned creation/error state, and typed close/create callbacks. |
 | `InviteAgentDialog.svelte` | Name-filtered invitations for the one workspace channel that opened it, plus native dialog synchronization. | Bound channel summary, availability, safe errors, available agents, and typed invite callbacks. |
 | `chat-ui.ts` / `chat-types.ts` | Stable avatar helpers and UI-specific job projection. | Shared by components; neither accesses Tauri. |
@@ -77,6 +78,12 @@ particular, `CreateAgentDialog` shows an advisory but remains enabled when
 Codex is unavailable because `create_agent_user` persists only an immutable
 profile; channel creation, direct-message creation, and invitations remain
 unavailable in that state.
+
+Workspace-channel deletion is an exception to availability-gated writes: it
+removes only local durable data, so it remains available offline. Bind its
+confirmation dialog to the selected workspace channel's ID, invalidate old
+detail reads after success, clear the local selected-channel state, and reload
+canonical workspace navigation. Never offer this action for a direct message.
 
 ## Change mentioning or dispatch
 

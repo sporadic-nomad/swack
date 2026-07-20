@@ -763,6 +763,19 @@ pub struct CreateChannelResponse {
     pub channel: Channel,
 }
 
+/// Request to permanently remove one workspace channel and its durable contents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteChannelRequest {
+    pub channel_id: ChannelId,
+}
+
+/// Response confirming the workspace channel that was permanently removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteChannelResponse {
+    pub channel_id: ChannelId,
+}
+
 /// Request to create or reopen one durable direct message with an agent user.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -938,6 +951,14 @@ impl AppError {
         Self {
             code: AppErrorCode::Conflict,
             message: "The requested change conflicts with existing data.",
+        }
+    }
+
+    /// Returns the safe conflict used when a channel still has active agent work.
+    pub const fn channel_has_active_turn() -> Self {
+        Self {
+            code: AppErrorCode::Conflict,
+            message: "The channel has an active agent turn.",
         }
     }
 

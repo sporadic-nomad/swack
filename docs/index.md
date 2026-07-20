@@ -44,6 +44,8 @@ decisions that should remain discoverable across implementation work.
 * [Durable frontend channel state](./frontend-durable-channel-state.md) -
   Typed Tauri client boundaries, availability-aware setup and dispatch, and
   canonical transcript/live-turn reconciliation.
+* [Workspace channel deletion](./workspace-channel-deletion.md) - Permanent
+  workspace-channel deletion, active-turn protection, and reconciliation.
 * [Frontend UI map](./frontend-ui-map.md) - Component ownership, data-flow
   rules, and the safe path for common Svelte UI changes.
 * [Desktop window configuration](./desktop-window-configuration.md) - Native
