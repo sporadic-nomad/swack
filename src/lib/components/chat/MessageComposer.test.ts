@@ -5,7 +5,7 @@ import MessageComposer from "./MessageComposer.svelte";
 
 const activeMembers: ChannelMemberSummary[] = [{
   member: { channel_id: "channel-1", agent_user_id: "agent-two", joined_at: "2026-07-20T00:00:00Z" },
-  agent_user: { id: "agent-two", display_name: "Manual agent two", provider: "codex", model: "gpt-5.6-terra" },
+  agent_user: { id: "agent-two", display_name: "Manual agent two", provider: "codex", model: "gpt-5.6-terra", role_summary: "General agent" },
   agent_session_id: "session-two",
   session_status: "idle" as const
 }];
@@ -47,13 +47,60 @@ describe("MessageComposer", () => {
     expect(document.querySelector(".mention-token")?.textContent).toBe("@Manual agent two");
   });
 
-  it("sends resolved channel-member IDs even when prose follows the mention", async () => {
+  it("sends only IDs retained from explicitly selected address suggestions", async () => {
     const onSend = vi.fn().mockResolvedValue(false);
     render(MessageComposer, { props: props({ onSend }) });
-    const textarea = await enterDraft("Please review this, @Manual agent two thanks.");
+    const textarea = await enterDraft("Please review this, @Manual");
+
+    await fireEvent.keyDown(textarea, { key: "Tab" });
+    textarea.value = "Please review this, @Manual agent two thanks.";
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    await fireEvent.input(textarea);
 
     await fireEvent.keyDown(textarea, { key: "Enter" });
 
     expect(onSend).toHaveBeenCalledWith("Please review this, @Manual agent two thanks.", ["agent-two"]);
+  });
+
+  it("sends an empty address list for ordinary workspace activity", async () => {
+    const onSend = vi.fn().mockResolvedValue(false);
+    render(MessageComposer, { props: props({ onSend }) });
+    const textarea = await enterDraft("Please review this without a required reply.");
+
+    await fireEvent.keyDown(textarea, { key: "Enter" });
+
+    expect(onSend).toHaveBeenCalledWith("Please review this without a required reply.", []);
+  });
+
+  it("does not infer an address from a manually typed ambiguous display name", async () => {
+    const onSend = vi.fn().mockResolvedValue(false);
+    const ambiguousMember: ChannelMemberSummary = {
+      ...activeMembers[0],
+      member: { ...activeMembers[0].member, agent_user_id: "agent-three" },
+      agent_user: { ...activeMembers[0].agent_user, id: "agent-three" },
+      agent_session_id: "session-three"
+    };
+    render(MessageComposer, { props: props({ onSend, activeMembers: [...activeMembers, ambiguousMember] }) });
+    await enterDraft("Please review this, @Manual agent two.");
+
+    await fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+
+    expect(onSend).toHaveBeenCalledWith("Please review this, @Manual agent two.", []);
+  });
+
+  it("keeps direct-message addressing implicit and hides mention interaction", async () => {
+    const onSend = vi.fn().mockResolvedValue(false);
+    render(MessageComposer, {
+      props: props({ isDirectMessage: true, directMessageAgentUserId: "agent-two", onSend })
+    });
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message directly to general" });
+    textarea.value = "@Manual agent two, please review this.";
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    await fireEvent.input(textarea);
+
+    expect(screen.queryByRole("listbox", { name: "Mention an invited agent" })).toBeNull();
+    await fireEvent.keyDown(textarea, { key: "Enter" });
+
+    expect(onSend).toHaveBeenCalledWith("@Manual agent two, please review this.", ["agent-two"]);
   });
 });
