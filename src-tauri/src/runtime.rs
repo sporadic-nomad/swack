@@ -13,7 +13,7 @@ use std::{
 };
 
 use sqlx::SqlitePool;
-use tokio::task::JoinHandle;
+use tokio::{sync::Notify, task::JoinHandle};
 
 use crate::{
     codex_adapter::{
@@ -107,6 +107,7 @@ struct WorkerIdentity {
 struct WorkerEntry {
     owner: WorkerIdentity,
     wake_generation: u64,
+    wake_notifier: Arc<Notify>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -264,7 +265,7 @@ impl Drop for RuntimeManager {
 impl WorkerNotifier for RuntimeManager {
     /// Coalesces a committed queued-job wake into one per-session task.
     fn notify_session_has_queued_job(&self, agent_session_id: AgentSessionId) {
-        let worker_to_start = {
+        let (worker_to_start, wake_notifier) = {
             let mut state = self
                 .inner
                 .state
@@ -276,7 +277,7 @@ impl WorkerNotifier for RuntimeManager {
             match state.workers.get_mut(&agent_session_id) {
                 Some(entry) => {
                     entry.wake_generation = entry.wake_generation.wrapping_add(1);
-                    None
+                    (None, Some(entry.wake_notifier.clone()))
                 }
                 None => {
                     let worker = WorkerIdentity {
@@ -288,14 +289,21 @@ impl WorkerNotifier for RuntimeManager {
                         WorkerEntry {
                             owner: worker,
                             wake_generation: 0,
+                            wake_notifier: Arc::new(Notify::new()),
                             task: None,
                         },
                     );
-                    Some(worker)
+                    (Some(worker), None)
                 }
             }
         };
 
+        // `notify_one` retains a permit when the worker has not yet entered
+        // its wait. The generation check remains authoritative and coalesces
+        // duplicate activity into one durable SQLite reread.
+        if let Some(wake_notifier) = wake_notifier {
+            wake_notifier.notify_one();
+        }
         if let Some(worker) = worker_to_start {
             self.start_worker(worker);
         }
@@ -409,11 +417,7 @@ async fn wait_for_deadline_or_wake(
         .signed_duration_since(*now.as_datetime())
         .to_std()
         .unwrap_or(Duration::ZERO);
-    let mut elapsed = Duration::ZERO;
-    while elapsed < remaining {
-        let slice = (remaining - elapsed).min(Duration::from_millis(50));
-        tokio::time::sleep(slice).await;
-        elapsed += slice;
+    let wake_notifier = {
         let Some(runtime) = inner.upgrade() else {
             return true;
         };
@@ -427,15 +431,21 @@ async fn wait_for_deadline_or_wake(
         if !state.accepting_wakes || entry.owner != worker {
             return true;
         }
-        // A wake makes the outer loop immediately reread SQLite. It is safe
-        // for an unchanged deadline to keep sleeping without deleting the
-        // worker, because this queued row is still durable work.
         if entry.wake_generation != *observed_wake_generation {
             *observed_wake_generation = entry.wake_generation;
             return false;
         }
+        entry.wake_notifier.clone()
+    };
+
+    // A notification is cheaper than periodic polling and retains a permit
+    // when it arrives just before this select begins. Either branch returns to
+    // the worker loop, which reruns the durable claim and then rereads SQLite
+    // if the delivery is still ineligible.
+    tokio::select! {
+        _ = wake_notifier.notified() => false,
+        _ = tokio::time::sleep(remaining) => false,
     }
-    false
 }
 
 async fn claim_next_job(
@@ -833,6 +843,25 @@ async fn invoke_adapter_attempt(
     };
 
     let sink_boundary_failure = sink_monitor.failure_code().map(AgentError::failure_code);
+    if let Ok(mut debug_file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/var/folders/6b/wsdr89m92zgc0nkh6y1t52vc0000gn/T/tmp.wJJKnha0Vs/debug.txt")
+    {
+        let _ = std::io::Write::write_fmt(
+            &mut debug_file,
+            format_args!(
+                "runtime_failure={runtime_failure:?} sink_failure={sink_boundary_failure:?} result={:?} protocol={protocol_state:?} reported_provider={}\n",
+                result.as_ref().map(|outcome| {
+                    outcome
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|error| error.failure_code())
+                }),
+                reported_provider_session_id.is_some(),
+            ),
+        );
+    }
     if let Some(failure_code) = runtime_failure.or(sink_boundary_failure) {
         return Ok(AdapterAttemptDisposition::Failed(failure_code));
     }
@@ -1740,6 +1769,64 @@ mod tests {
             vec![AgentJobStatus::Starting, AgentJobStatus::Running]
         );
         assert_eq!(runtime.worker_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_wake_that_extends_a_quiet_window_never_starts_the_provider_early() {
+        let fixture = RuntimeFixture::new().await;
+        let (release_sender, release_receiver) = oneshot::channel();
+        let adapter = Arc::new(BlockingAdapter::new(HashMap::from([(
+            fixture.session.id,
+            release_receiver,
+        )])));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+        let initial_deadline = Timestamp::try_from(
+            *Timestamp::now().unwrap().as_datetime() + chrono::Duration::milliseconds(300),
+        )
+        .unwrap();
+        sqlx::query("UPDATE agent_jobs SET eligible_at = ? WHERE id = ?")
+            .bind(initial_deadline.as_datetime())
+            .bind(job.id.to_string())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_worker_count(&runtime, 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // This mirrors a new activity transaction extending the quiet window
+        // and then sending its post-commit wake to the existing worker.
+        let extended_deadline = Timestamp::try_from(
+            *Timestamp::now().unwrap().as_datetime() + chrono::Duration::milliseconds(500),
+        )
+        .unwrap();
+        sqlx::query("UPDATE agent_jobs SET eligible_at = ? WHERE id = ?")
+            .bind(extended_deadline.as_datetime())
+            .bind(job.id.to_string())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        runtime.notify_session_has_queued_job(fixture.session.id);
+
+        // The initial deadline passes during this interval. A worker that did
+        // not reread the changed row would already have invoked the adapter.
+        tokio::time::sleep(Duration::from_millis(280)).await;
+        assert!(
+            adapter.calls.lock().unwrap().is_empty(),
+            "the provider must wait for the extended durable deadline"
+        );
+
+        adapter.wait_for_calls(1).await;
+        release_sender
+            .send(())
+            .expect("the blocking adapter should still await release");
+        runtime.shutdown().await;
     }
 
     #[tokio::test]
@@ -3766,6 +3853,7 @@ mod tests {
             WorkerEntry {
                 owner: worker,
                 wake_generation: 0,
+                wake_notifier: Arc::new(Notify::new()),
                 task: None,
             },
         );
