@@ -9,6 +9,7 @@ describe("ChatSidebar", () => {
     const onOpenCreateChannel = vi.fn();
     const onOpenCreateAgent = vi.fn();
     const onOpenDirectMessage = vi.fn();
+    const onShowWelcome = vi.fn();
     const onDeleteContextMenuDiagnostic = vi.fn();
     const onOpenDeleteAgent = vi.fn();
     const onOpenDeleteChannel = vi.fn();
@@ -39,6 +40,7 @@ describe("ChatSidebar", () => {
         sidebarWidth: 252,
         sidebarMinWidth: 200,
         sidebarMaxWidth: 480,
+        onShowWelcome,
         onSelectChannel: vi.fn(),
         onResizeSidebar: vi.fn(),
         onOpenCreateChannel,
@@ -69,6 +71,9 @@ describe("ChatSidebar", () => {
 
     await fireEvent.click(control);
     expect(onOpenCreateAgent).toHaveBeenCalledOnce();
+
+    await fireEvent.click(screen.getByRole("button", { name: "Show welcome screen" }));
+    expect(onShowWelcome).toHaveBeenCalledOnce();
 
     await fireEvent.click(screen.getByRole("button", { name: "Message Luna" }));
     expect(onOpenDirectMessage).toHaveBeenCalledWith("agent-luna");
@@ -141,6 +146,7 @@ describe("ChatSidebar", () => {
         sidebarWidth: 252,
         sidebarMinWidth: 200,
         sidebarMaxWidth: 480,
+        onShowWelcome: vi.fn(),
         onSelectChannel: vi.fn(),
         onResizeSidebar,
         onOpenCreateChannel: vi.fn(),

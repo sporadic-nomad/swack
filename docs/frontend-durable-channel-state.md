@@ -36,6 +36,11 @@ loads all of the following independently of Codex availability:
 The selected-channel preference identifies the backing channel of either a
 workspace channel or already-durable direct message. SQLite command responses
 remain the source of truth for the sidebar, members, sessions, and transcript.
+When neither the current nor remembered ID resolves to a durable conversation,
+the route keeps the selection empty and renders its separate welcome surface;
+an untouched first launch may select the first available conversation, but an
+explicit Home choice remains on the welcome surface across workspace refreshes.
+Returning Home clears the remembered selection.
 The page sorts the keyset transcript by its canonical `seq` before retaining it
 for reconciliation. The transcript view renders only canonical user and agent
 `message` events; runtime tool, turn, failure, interruption, and session-rebuild

@@ -75,6 +75,34 @@ describe("the workspace route", () => {
     clientMocks.getChannelUnreadCount.mockResolvedValue({ unread_count: 0 });
   });
 
+  it("shows the welcome screen instead of conversation controls when nothing is selected", async () => {
+    clientMocks.listAgentUsers.mockResolvedValue({ agent_users: [] });
+
+    render(Page);
+
+    expect(await screen.findByRole("heading", { name: "Welcome to Swack" })).toBeTruthy();
+    expect(screen.getByTestId("welcome-screen")).toBeTruthy();
+    expect(screen.queryByTestId("chat-child-stub")).toBeNull();
+    expect(screen.queryByTestId("transcript-events")).toBeNull();
+    expect(screen.queryByTestId("job-statuses")).toBeNull();
+  });
+
+  it("keeps the welcome screen selected after returning Home and refreshing", async () => {
+    clientMocks.listChannels.mockResolvedValue({ channels: [channel], direct_messages: [] });
+    clientMocks.listAgentUsers.mockResolvedValue({ agent_users: [agent] });
+    clientMocks.getAgentSession.mockResolvedValue({ session });
+
+    render(Page);
+    await waitFor(() => expect(clientMocks.listChannelEvents).toHaveBeenCalledTimes(1));
+
+    await fireEvent.click(screen.getByRole("button", { name: "Show welcome screen" }));
+    expect(await screen.findByRole("heading", { name: "Welcome to Swack" })).toBeTruthy();
+
+    window.dispatchEvent(new Event("online"));
+    await waitFor(() => expect(clientMocks.listChannels).toHaveBeenCalledTimes(2));
+    expect(clientMocks.listChannelEvents).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps a created agent visible when an older workspace read resolves later", async () => {
     const startupAgentUsers = deferred<{ agent_users: typeof createdAgent[] }>();
     const successorAgentUsers = deferred<{ agent_users: typeof createdAgent[] }>();

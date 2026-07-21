@@ -19,6 +19,7 @@
     sidebarWidth: number;
     sidebarMinWidth: number;
     sidebarMaxWidth: number;
+    onShowWelcome: () => void;
     onSelectChannel: (channelId: string) => void;
     onResizeSidebar: (width: number) => void;
     onOpenCreateChannel: () => void;
@@ -44,6 +45,7 @@
     sidebarWidth,
     sidebarMinWidth,
     sidebarMaxWidth,
+    onShowWelcome,
     onSelectChannel,
     onResizeSidebar,
     onOpenCreateChannel,
@@ -280,7 +282,9 @@
   </div>
 
   <nav class="primary-nav" aria-label="Primary navigation">
-    <button class="nav-item active"><House class="nav-icon" aria-hidden="true" />Home</button>
+    <button class="nav-item active" type="button" onclick={onShowWelcome} aria-label="Show welcome screen">
+      <House class="nav-icon" aria-hidden="true" />Home
+    </button>
   </nav>
 
   <div class="sidebar-divider"></div>

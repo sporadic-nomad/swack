@@ -25,11 +25,12 @@ from local rendering and interaction concerns.
 
 | Component | Owns | Receives from the route |
 | --- | --- | --- |
-| `ChatSidebar.svelte` | Workspace and direct-message navigation, unread agent-message badges, accessible channel and agent creation entries, workspace-channel and agent context menus, a keyboard-operable desktop resize control, and compact-width navigation layout. | Channel/direct-message/agent summaries, device-local unread counts, the local sidebar width, and selection/create-channel/create-agent/direct-message/delete-agent/delete-channel/resize callbacks. |
+| `ChatSidebar.svelte` | Workspace and direct-message navigation, Home welcome reset, unread agent-message badges, accessible channel and agent creation entries, workspace-channel and agent context menus, a keyboard-operable desktop resize control, and compact-width navigation layout. | Channel/direct-message/agent summaries, device-local unread counts, the local sidebar width, and selection/create-channel/create-agent/direct-message/delete-agent/delete-channel/resize callbacks. |
 | `ChannelHeader.svelte` | Conversation title, availability indicator, channel invitation, and panel controls. | Selected-channel summary, direct-message identity, availability snapshot, and callbacks. |
 | `ChannelTranscript.svelte` | Rendering canonical chat messages, already-validated live output, and transient agent-working indicators while omitting runtime lifecycle records; it scrolls to the bottom after a successful local post. | Read-only transcript and activity data plus load/recheck callbacks and a one-shot local-post scroll request. |
 | `MessageComposer.svelte` | Draft text, mention-menu selection, keyboard navigation, resolved-mention highlighting, and mention-to-agent-ID resolution. | Invited members, direct-message forced target, dispatch state, and one typed submit callback. |
 | `MembersPanel.svelte` | Session/job presentation and retry affordance rendering. | Member/session/job data and a retry callback. |
+| `WelcomeScreen.svelte` | The unselected workspace landing state with setup actions. | Workspace loading/error state and create-channel/create-agent callbacks. |
 | `CreateAgentDialog.svelte` | Local immutable-persona fields, the fixed model selector, offline advisory, and native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
 | `CreateChannelDialog.svelte` | Local channel name and Codex working-context fields, including a native folder picker, plus native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
 | `DeleteChannelDialog.svelte` | Focused irreversible-deletion confirmation for one workspace channel. | Bound channel summary, route-owned deletion/error state, and typed close/delete callbacks. |
@@ -58,6 +59,10 @@ from local rendering and interaction concerns.
    channel. After a successful agent creation, invalidate older workspace reads
    before applying the returned agent, then issue a successor reconciliation
    read so an earlier `list_agent_users` response cannot remove it.
+7. When no durable conversation is selected, render `WelcomeScreen` instead of
+   a channel header, transcript, composer, or member panel. Home clears the
+   stored selection with an explicit preference, so workspace refreshes stay
+   on the welcome screen rather than auto-selecting a channel.
 
 # Common changes
 

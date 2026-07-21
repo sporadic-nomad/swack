@@ -31,12 +31,14 @@
   import MembersPanel from "$lib/components/chat/MembersPanel.svelte";
   import MessageComposer from "$lib/components/chat/MessageComposer.svelte";
   import InviteAgentDialog from "$lib/components/chat/InviteAgentDialog.svelte";
+  import WelcomeScreen from "$lib/components/chat/WelcomeScreen.svelte";
   import type { JobDisplay } from "$lib/components/chat/chat-types";
 
   // This route is the UI coordinator: it owns Tauri calls, canonical durable
   // state, and event reconciliation. Child components render typed inputs and
   // report user intent through callbacks; they do not talk to Tauri directly.
   const selectedChannelStorageKey = "swack.selected-channel-id";
+  const noSelectedChannelStorageValue = "__swack-no-selected-channel__";
   const channelReadSequencesStorageKey = "swack.channel-read-sequences";
   const sidebarWidthStorageKey = "swack.sidebar-width";
   const transcriptPageSize = 100;
@@ -330,7 +332,9 @@
 
   function persistSelectedChannel(channelId: string | null) {
     if (channelId) window.localStorage.setItem(selectedChannelStorageKey, channelId);
-    else window.localStorage.removeItem(selectedChannelStorageKey);
+    // Preserve an explicit Home choice. A missing key remains the legacy
+    // first-launch state, which selects the first available conversation.
+    else window.localStorage.setItem(selectedChannelStorageKey, noSelectedChannelStorageValue);
   }
 
   function restoreChannelReadSequences(): Record<string, number> {
@@ -413,6 +417,31 @@
     const constrainedWidth = Math.min(maximumSidebarWidth, Math.max(minimumSidebarWidth, width));
     sidebarWidth = constrainedWidth;
     window.localStorage.setItem(sidebarWidthStorageKey, String(constrainedWidth));
+  }
+
+  function clearActiveChannelSelection() {
+    // Invalidate detail reads before emptying route state so a late response
+    // cannot repopulate a conversation after the user returns Home.
+    transcriptLoadGeneration += 1;
+    selectedChannelId = null;
+    transcript = [];
+    transcriptMembers = [];
+    historicalAgentUsers = [];
+    sessions = {};
+    clearAllAgentOutput();
+    knownJobs = {};
+    retryErrors = {};
+    retryingJobIds = [];
+    inviteError = null;
+    showInviteAgentDialog = false;
+    inviteDialogChannelId = null;
+    isLoadingTranscript = false;
+    isLoadingEarlierTranscript = false;
+    hasLoadedChannelDetails = false;
+    olderTranscriptCursor = null;
+    hasOlderTranscriptEvents = false;
+    showMembers = false;
+    persistSelectedChannel(null);
   }
 
   async function loadActiveChannel(
@@ -534,29 +563,21 @@
         ...channelResponse.channels,
         ...(channelResponse.direct_messages ?? []).map(({ channel }) => channel)
       ];
-      const rememberedChannelId = window.localStorage.getItem(selectedChannelStorageKey);
-      const usableChannelId = [selectedChannelId, rememberedChannelId, workspaceConversations[0]?.channel.id]
+      const savedChannelPreference = window.localStorage.getItem(selectedChannelStorageKey);
+      const hasExplicitWelcomePreference = savedChannelPreference === noSelectedChannelStorageValue;
+      const rememberedChannelId = hasExplicitWelcomePreference ? null : savedChannelPreference;
+      const usableChannelId = [
+        selectedChannelId,
+        rememberedChannelId,
+        ...(hasExplicitWelcomePreference ? [] : [workspaceConversations[0]?.channel.id])
+      ]
         .find((channelId): channelId is string => Boolean(channelId && workspaceConversations.some(({ channel }) => channel.id === channelId)));
 
       if (usableChannelId) {
         if (usableChannelId !== selectedChannelId) await selectChannel(usableChannelId);
         else await loadActiveChannel(usableChannelId);
       } else {
-        selectedChannelId = null;
-        transcript = [];
-        transcriptMembers = [];
-        historicalAgentUsers = [];
-        sessions = {};
-        clearAllAgentOutput();
-        knownJobs = {};
-        retryErrors = {};
-        retryingJobIds = [];
-        inviteError = null;
-        showInviteAgentDialog = false;
-        inviteDialogChannelId = null;
-        hasLoadedChannelDetails = false;
-        olderTranscriptCursor = null;
-        hasOlderTranscriptEvents = false;
+        clearActiveChannelSelection();
       }
       void refreshUnreadMessageCounts(channelResponse.channels);
     } catch (error) {
@@ -626,21 +647,7 @@
       if (pendingDirectMessageAgentUserId === agentUserId) closeDirectMessageDialog();
 
       if (deletedDirectMessage && selectedChannelId === deletedDirectMessage.channel.channel.id) {
-        selectedChannelId = null;
-        transcript = [];
-        transcriptMembers = [];
-        historicalAgentUsers = [];
-        sessions = {};
-        clearAllAgentOutput();
-        knownJobs = {};
-        retryErrors = {};
-        retryingJobIds = [];
-        isLoadingTranscript = false;
-        isLoadingEarlierTranscript = false;
-        hasLoadedChannelDetails = false;
-        olderTranscriptCursor = null;
-        hasOlderTranscriptEvents = false;
-        persistSelectedChannel(null);
+        clearActiveChannelSelection();
       }
 
       await loadWorkspace({ resetAgentOutput: false });
@@ -736,21 +743,7 @@
       workspaceLoadGeneration += 1;
       forgetChannelReadState(channelId);
       if (selectedChannelId === channelId) {
-        selectedChannelId = null;
-        transcript = [];
-        transcriptMembers = [];
-        historicalAgentUsers = [];
-        sessions = {};
-        clearAllAgentOutput();
-        knownJobs = {};
-        retryErrors = {};
-        retryingJobIds = [];
-        isLoadingTranscript = false;
-        isLoadingEarlierTranscript = false;
-        hasLoadedChannelDetails = false;
-        olderTranscriptCursor = null;
-        hasOlderTranscriptEvents = false;
-        persistSelectedChannel(null);
+        clearActiveChannelSelection();
       }
       await loadWorkspace({ resetAgentOutput: false });
       return true;
@@ -1065,7 +1058,7 @@
 </svelte:head>
 
 <main
-  class:members-open={showMembers}
+  class:members-open={showMembers && selectedChannel !== null}
   class="app-shell"
   style={`--sidebar-width: ${sidebarWidth}px`}
 >
@@ -1081,6 +1074,7 @@
     {sidebarWidth}
     sidebarMinWidth={minimumSidebarWidth}
     sidebarMaxWidth={maximumSidebarWidth}
+    onShowWelcome={clearActiveChannelSelection}
     onSelectChannel={(channelId) => void selectChannel(channelId)}
     onResizeSidebar={resizeSidebar}
     onOpenCreateChannel={openCreateChannelDialog}
@@ -1093,54 +1087,63 @@
     onOpenDeleteChannel={openDeleteChannelDialog}
   />
 
-  <!-- Main channel surface: header, durable transcript, and local composer. -->
-  <section class="conversation" aria-label={"Conversation " + activeChannelName}>
-    <!-- Channel identity, availability, invitation, and member-panel controls. -->
-    <ChannelHeader
-      {selectedChannel}
-      {activeChannelName}
-      {isDirectMessage}
-      {activeMembers}
-      {availability}
-      {isRechecking}
-      onOpenInvite={openInviteAgentDialog}
-      onOpenDelete={openSelectedChannelDeleteDialog}
-      onRecheckAvailability={() => void recheckAvailability()}
-      onToggleMembers={() => showMembers = !showMembers}
-    />
-    <!-- Canonical persisted events plus already-validated transient output. -->
-    <ChannelTranscript
+  {#if selectedChannel}
+    <!-- Main channel surface: header, durable transcript, and local composer. -->
+    <section class="conversation" aria-label={"Conversation " + activeChannelName}>
+      <!-- Channel identity, availability, invitation, and member-panel controls. -->
+      <ChannelHeader
+        {selectedChannel}
+        {activeChannelName}
+        {isDirectMessage}
+        {activeMembers}
+        {availability}
+        {isRechecking}
+        onOpenInvite={openInviteAgentDialog}
+        onOpenDelete={openSelectedChannelDeleteDialog}
+        onRecheckAvailability={() => void recheckAvailability()}
+        onToggleMembers={() => showMembers = !showMembers}
+      />
+      <!-- Canonical persisted events plus already-validated transient output. -->
+      <ChannelTranscript
+        {appError}
+        {availability}
+        {isRechecking}
+        {selectedChannel}
+        {activeChannelName}
+        {isDirectMessage}
+        {activeMembers}
+        {historicalAgentUsers}
+        {transcript}
+        {visibleAgentOutput}
+        {workingAgentSessionIds}
+        {isLoadingTranscript}
+        {hasOlderTranscriptEvents}
+        {isLoadingEarlierTranscript}
+        {scrollToLatestMessageRequest}
+        onRecheckAvailability={() => void recheckAvailability()}
+        onLoadEarlierTranscript={() => void loadEarlierTranscript()}
+      />
+      <!-- Local draft and @-mention interaction; submits typed intent to the route. -->
+      <MessageComposer
+        {activeChannelName}
+        {activeMembers}
+        {isDirectMessage}
+        directMessageAgentUserId={selectedDirectMessage?.agent_user.id ?? null}
+        {canDispatch}
+        {codexAvailable}
+        onSend={sendMessage}
+      />
+    </section>
+  {:else}
+    <WelcomeScreen
       {appError}
-      {availability}
-      {isRechecking}
-      {selectedChannel}
-      {activeChannelName}
-      {isDirectMessage}
-      {activeMembers}
-      {historicalAgentUsers}
-      {transcript}
-      {visibleAgentOutput}
-      {workingAgentSessionIds}
-      {isLoadingTranscript}
-      {hasOlderTranscriptEvents}
-      {isLoadingEarlierTranscript}
-      {scrollToLatestMessageRequest}
-      onRecheckAvailability={() => void recheckAvailability()}
-      onLoadEarlierTranscript={() => void loadEarlierTranscript()}
+      {isLoadingWorkspace}
+      onOpenCreateChannel={openCreateChannelDialog}
+      onOpenCreateAgent={() => showCreateAgentDialog = true}
     />
-    <!-- Local draft and @-mention interaction; submits typed intent to the route. -->
-    <MessageComposer
-      {activeChannelName}
-      {activeMembers}
-      {isDirectMessage}
-      directMessageAgentUserId={selectedDirectMessage?.agent_user.id ?? null}
-      {canDispatch}
-      {codexAvailable}
-      onSend={sendMessage}
-    />
-  </section>
+  {/if}
 
-  {#if showMembers}
+  {#if showMembers && selectedChannel}
     <!-- Optional channel-member and recent-job side panel. -->
     <MembersPanel
       {activeMembers}

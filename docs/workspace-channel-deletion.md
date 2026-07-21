@@ -41,9 +41,8 @@ foreign keys. Agent profiles are global reusable data and are not deleted.
 
 After success, the route invalidates outstanding transcript reads, clears the
 selected-channel preference and local per-channel state, then reloads the
-canonical workspace navigation. The normal selection policy chooses a remaining
-conversation when one exists; otherwise the main pane returns to its empty
-state.
+canonical workspace navigation. It then renders the welcome screen, even when
+other conversations remain, so the user explicitly chooses the next one.
 
 # Related documents
 
