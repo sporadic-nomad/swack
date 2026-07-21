@@ -141,10 +141,20 @@ safe failure instead leaves it open with its entered values for correction.
 
 The sidebar's accessible **Create channel** control sits beside the **Channels**
 heading and opens a focused `CreateChannelDialog`. Its availability-gated form
-collects a channel name and an optional existing absolute working-directory
-path. When left blank, Swack creates an app-owned working folder for that
-channel; the UI explicitly calls a selected directory Codex's **working
-context**, not a sandbox or security boundary. It shows safe route-owned
+collects a channel name, an optional existing absolute working-directory path,
+and zero or more active agents. Its agent-name filter only changes the visible
+options; checkbox selections are submitted as durable agent-user IDs.
+When left blank, Swack creates an app-owned working folder for that channel;
+the UI explicitly calls a selected directory Codex's **working context**, not
+a sandbox or security boundary. The backend creates the channel and every
+selected membership, session, and joined delivery atomically, so a failure
+leaves no partially configured channel. Its typed response contains the final
+post-membership channel timestamp plus canonical initial jobs and sessions.
+The route treats that response as a handoff snapshot: it selects the new
+channel from the following workspace read, seeds its activity indicator, and
+holds bounded live output and durable job/session updates received during the
+creation-to-selection gap. The first canonical detail read then reconciles the
+seed rather than trusting it as history. The form shows safe route-owned
 validation errors, resets when reopened, and blocks close, Escape dismissal,
 and duplicate submission while a creation request is in flight.
 
@@ -154,8 +164,9 @@ specific channel. The dialog has an agent-name filter and presents only
 existing, not-yet-invited agents beneath it. Selecting an agent creates its
 membership, joined/bootstrap delivery, and queued session atomically; safe
 backend errors appear beside the agent list. The subsequent runtime wake occurs
-only after that transaction commits. Channel creation deliberately does not
-include invitation fields.
+only after that transaction commits. This remains useful for adding further
+participants after creation; the channel-creation form uses the same durable
+membership setup for its initial selected agents.
 
 Selecting an agent in the **Direct messages** sidebar either opens its existing
 private conversation or creates and opens a folderless one immediately. It

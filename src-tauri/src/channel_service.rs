@@ -1,6 +1,7 @@
 //! Channel workflows that validate user input before durable repository writes.
 
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -174,6 +175,21 @@ impl<'a> ChannelService<'a> {
         )
     }
 
+    /// Creates the service with generated-directory ownership and post-commit targets.
+    pub const fn with_generated_channel_working_directory_root_and_post_commit_dependencies(
+        pool: &'a SqlitePool,
+        generated_channel_working_directory_root: &'a Path,
+        frontend_event_emitter: &'a dyn FrontendEventEmitter,
+        worker_notifier: &'a dyn WorkerNotifier,
+    ) -> Self {
+        Self::with_dependencies(
+            pool,
+            Some(generated_channel_working_directory_root),
+            frontend_event_emitter,
+            worker_notifier,
+        )
+    }
+
     /// Creates the service with the post-commit targets owned by a command or
     /// runtime workflow. The targets are not called until the database write
     /// succeeds, which makes the transaction boundary explicit and testable.
@@ -232,8 +248,9 @@ impl<'a> ChannelService<'a> {
     /// Validates and persists a channel with a selected or generated directory.
     ///
     /// An omitted directory produces a unique app-owned folder. Every workspace
-    /// channel therefore retains a durable working context, but no Codex process
-    /// starts as part of this workflow.
+    /// channel therefore retains a durable working context. Selected initial
+    /// agents receive their memberships, sessions, and joined deliveries in the
+    /// same transaction; provider processes start only after that commit.
     pub async fn create_channel(
         &self,
         app_state: &AppState,
@@ -241,17 +258,58 @@ impl<'a> ChannelService<'a> {
     ) -> AppResult<CreateChannelResponse> {
         app_state.gate_mutating_operation().await?;
 
-        let new_channel = NewChannelInput::from_request(request)?
-            .into_new_channel(self.generated_channel_working_directory_root)?;
-        let channel = match repositories::insert_channel(self.pool, &new_channel.channel).await {
-            Ok(channel) => channel,
+        let input = NewChannelInput::from_request(request)?;
+        let agent_user_ids = input.agent_user_ids.clone();
+        let new_channel = input.into_new_channel(self.generated_channel_working_directory_root)?;
+        let joined_at = Timestamp::now()?;
+        let invitations = agent_user_ids
+            .into_iter()
+            .map(|agent_user_id| NewAgentInvitation {
+                channel_id: new_channel.channel.id,
+                agent_user_id,
+                agent_session_id: AgentSessionId::new(),
+                joined_at: joined_at.clone(),
+            })
+            .collect::<Vec<_>>();
+        let created = match repositories::create_channel_with_joined_deliveries(
+            self.pool,
+            &new_channel.channel,
+            &invitations,
+            joined_at,
+        )
+        .await
+        {
+            Ok(created) => created,
             Err(error) => {
                 new_channel.remove_generated_directory();
                 return Err(error);
             }
         };
 
-        Ok(CreateChannelResponse { channel })
+        let repositories::CreatedChannelWithJoinedInvitations {
+            channel,
+            invitations,
+            initial_jobs,
+            initial_sessions,
+        } = created;
+        let mut changes = PostCommitChanges::default();
+        for invitation in &invitations {
+            changes.record_channel_event(invitation.activity.event.clone());
+            for job in &invitation.activity.jobs {
+                changes.record_job_update(channel.id, job.clone());
+                changes.record_queued_session(job.agent_session_id);
+            }
+            for session in &invitation.activity.sessions {
+                changes.record_session_update(session.clone());
+            }
+        }
+        changes.publish(self.frontend_event_emitter, self.worker_notifier);
+
+        Ok(CreateChannelResponse {
+            channel,
+            initial_jobs,
+            initial_sessions,
+        })
     }
 
     /// Permanently deletes one workspace channel and its durable contents.
@@ -691,6 +749,7 @@ impl PostChannelMessageInput {
 struct NewChannelInput {
     name: String,
     working_directory: Option<CanonicalWorkingDirectory>,
+    agent_user_ids: Vec<crate::domain::AgentUserId>,
 }
 
 /// A repository-ready channel and an optional generated directory to clean up on failure.
@@ -747,10 +806,21 @@ impl NewChannelInput {
                 canonicalize_working_directory(PathBuf::from(working_directory))
             })
             .transpose()?;
+        let mut selected_agent_user_ids = HashSet::new();
+        if request
+            .agent_user_ids
+            .iter()
+            .any(|agent_user_id| !selected_agent_user_ids.insert(*agent_user_id))
+        {
+            return Err(AppError::validation_with_message(
+                "The channel agent selection is invalid.",
+            ));
+        }
 
         Ok(Self {
             name,
             working_directory,
+            agent_user_ids: request.agent_user_ids,
         })
     }
 
@@ -1028,6 +1098,7 @@ mod tests {
             CreateChannelRequest {
                 name: "Project".to_owned(),
                 working_directory: Some("relative/workspace".to_owned()),
+                agent_user_ids: Vec::new(),
             },
             create_channel_request("Project", &missing_directory),
             create_channel_request("Project", &file),
@@ -1067,6 +1138,7 @@ mod tests {
                         "/{}",
                         "x".repeat(MAX_WORKING_DIRECTORY_INPUT_LENGTH)
                     )),
+                    agent_user_ids: Vec::new(),
                 },
                 "The working directory is invalid.",
             ),
@@ -1100,6 +1172,7 @@ mod tests {
                         "/{}",
                         "x".repeat(MAX_WORKING_DIRECTORY_INPUT_LENGTH)
                     )),
+                    agent_user_ids: Vec::new(),
                 },
             )
             .await
@@ -1143,6 +1216,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn channel_creation_invites_selected_agents_atomically_and_wakes_them_after_commit() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let first_agent = insert_test_agent_user(&pool).await;
+        let second_agent = insert_named_test_agent_user(&pool, "Implementation agent").await;
+        let frontend_events = RecordingFrontendEventEmitter::default();
+        let worker_notifier = RecordingWorkerNotifier::default();
+        let service = ChannelService::with_post_commit_dependencies(
+            &pool,
+            &frontend_events,
+            &worker_notifier,
+        );
+
+        let creation = service
+            .create_channel(
+                &available_app_state(),
+                CreateChannelRequest {
+                    name: "Project".to_owned(),
+                    working_directory: Some(workspace.to_string_lossy().into_owned()),
+                    agent_user_ids: vec![first_agent.id, second_agent.id],
+                },
+            )
+            .await
+            .expect("channel creation should add its selected agents");
+        let channel = creation.channel;
+
+        assert_eq!(creation.initial_jobs.len(), 2);
+        assert_eq!(creation.initial_sessions.len(), 2);
+
+        let channel_summary = service
+            .list_channels(ListChannelsRequest {})
+            .await
+            .expect("new channel should be listed")
+            .channels
+            .into_iter()
+            .find(|summary| summary.channel.id == channel.id)
+            .expect("created channel should be in workspace navigation");
+        assert_eq!(
+            channel.updated_at, channel_summary.channel.updated_at,
+            "the create response must use the post-membership channel timestamp"
+        );
+        assert_eq!(channel_summary.members.len(), 2);
+        assert!(channel_summary
+            .members
+            .iter()
+            .any(|member| member.agent_user.id == first_agent.id));
+        assert!(channel_summary
+            .members
+            .iter()
+            .any(|member| member.agent_user.id == second_agent.id));
+        for agent_user_id in [first_agent.id, second_agent.id] {
+            assert_eq!(
+                service
+                    .get_agent_session(GetAgentSessionRequest {
+                        channel_id: channel.id,
+                        agent_user_id,
+                    })
+                    .await
+                    .expect("selected agent should receive a session")
+                    .session
+                    .status,
+                AgentSessionStatus::Queued
+            );
+        }
+        assert_eq!(
+            frontend_events
+                .recorded_events()
+                .iter()
+                .filter(|event| matches!(event, RecordedFrontendEvent::ChannelEvent(_)))
+                .count(),
+            2,
+            "one committed member-joined event is published per selected agent"
+        );
+        assert_eq!(worker_notifier.woken_session_ids().len(), 2);
+
+        assert_eq!(
+            service
+                .create_channel(
+                    &available_app_state(),
+                    CreateChannelRequest {
+                        name: "Failed project".to_owned(),
+                        working_directory: Some(workspace.to_string_lossy().into_owned()),
+                        agent_user_ids: vec![first_agent.id, AgentUserId::new()],
+                    },
+                )
+                .await
+                .expect_err("a missing selected profile must roll back channel creation"),
+            AppError::not_found()
+        );
+        assert_eq!(
+            service
+                .list_channels(ListChannelsRequest {})
+                .await
+                .expect("failed creation must leave existing navigation intact")
+                .channels
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn generated_channel_directory_uses_durable_app_owned_storage() {
         let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
         let database_path = temporary_directory.path().join("channels.sqlite3");
@@ -1157,6 +1331,7 @@ mod tests {
                     CreateChannelRequest {
                         name: "General".to_owned(),
                         working_directory: None,
+                        agent_user_ids: Vec::new(),
                     },
                 )
                 .await
@@ -1212,6 +1387,7 @@ mod tests {
                     CreateChannelRequest {
                         name: "General".to_owned(),
                         working_directory: None,
+                        agent_user_ids: Vec::new(),
                     },
                 )
                 .await
@@ -3809,6 +3985,7 @@ mod tests {
         CreateChannelRequest {
             name: name.to_owned(),
             working_directory: Some(working_directory.to_string_lossy().into_owned()),
+            agent_user_ids: Vec::new(),
         }
     }
 

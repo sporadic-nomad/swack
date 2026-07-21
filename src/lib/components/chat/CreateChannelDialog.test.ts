@@ -16,10 +16,21 @@ afterEach(() => {
 type DialogProps = {
   open: boolean;
   codexAvailable: boolean;
+  availableAgentUsers: Array<{
+    id: string;
+    display_name: string;
+    provider: "codex";
+    model: string;
+    role_summary: string;
+  }>;
   createChannelError: { code: "validation"; message: string } | null;
   isCreatingChannel: boolean;
   onClose: () => void;
-  onCreateChannel: (details: { name: string; workingDirectory: string | null }) => Promise<boolean>;
+  onCreateChannel: (details: {
+    name: string;
+    workingDirectory: string | null;
+    agentUserIds: string[];
+  }) => Promise<boolean>;
   onClearCreateChannelError: () => void;
 };
 
@@ -27,6 +38,22 @@ function renderDialog(overrides: Partial<DialogProps> = {}) {
   const props: DialogProps = {
     open: true,
     codexAvailable: true,
+    availableAgentUsers: [
+      {
+        id: "agent-luna",
+        display_name: "Luna",
+        provider: "codex",
+        model: "gpt-5.6-luna",
+        role_summary: "Review specialist"
+      },
+      {
+        id: "agent-terra",
+        display_name: "Terra",
+        provider: "codex",
+        model: "gpt-5.6-terra",
+        role_summary: "Implementation specialist"
+      }
+    ],
     createChannelError: null,
     isCreatingChannel: false,
     onClose: vi.fn(),
@@ -49,7 +76,8 @@ describe("CreateChannelDialog", () => {
 
     expect(onCreateChannel).toHaveBeenCalledWith({
       name: "architecture",
-      workingDirectory: "/workspace/swack"
+      workingDirectory: "/workspace/swack",
+      agentUserIds: []
     });
   });
 
@@ -78,7 +106,31 @@ describe("CreateChannelDialog", () => {
 
     expect(onCreateChannel).toHaveBeenCalledWith({
       name: "general",
-      workingDirectory: null
+      workingDirectory: null,
+      agentUserIds: []
+    });
+  });
+
+  it("filters available agents and includes selected agents in the create request", async () => {
+    const onCreateChannel = vi.fn().mockResolvedValue(false);
+    renderDialog({ onCreateChannel });
+
+    const agentFilter = screen.getByLabelText("Agent name");
+    expect(screen.getByText("Filter agents to add them when this channel is created.")).toBeTruthy();
+    await fireEvent.input(agentFilter, { target: { value: "LU" } });
+
+    expect(screen.getByLabelText("Select Luna")).toBeTruthy();
+    expect(screen.queryByLabelText("Select Terra")).toBeNull();
+    await fireEvent.click(screen.getByLabelText("Select Luna"));
+    await fireEvent.input(agentFilter, { target: { value: "" } });
+    await fireEvent.click(screen.getByLabelText("Select Terra"));
+    await fireEvent.input(screen.getByLabelText("Channel name"), { target: { value: "architecture" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Create channel" }));
+
+    expect(onCreateChannel).toHaveBeenCalledWith({
+      name: "architecture",
+      workingDirectory: null,
+      agentUserIds: ["agent-luna", "agent-terra"]
     });
   });
 

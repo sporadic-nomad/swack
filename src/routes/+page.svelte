@@ -67,6 +67,14 @@
   // triggers has applied the final durable message. Keep that session's live
   // bubble until the next requested snapshot can replace it without a gap.
   let pendingAgentOutputClearGenerations = $state<Record<string, number>>({});
+  // A channel's runtime can emit output after its creation transaction commits
+  // but before the route has loaded navigation and selected it. Keep that
+  // short-lived output bounded until the create response identifies the new
+  // channel and sessions that may safely consume it.
+  let pendingCreatedChannelOutput = $state<Record<string, Record<string, string>>>({});
+  let pendingCreatedChannelJobs = $state<Record<string, Record<string, AgentJob>>>({});
+  let pendingCreatedChannelSessions = $state<Record<string, Record<string, AgentSession>>>({});
+  let seededChannelOutputSessionIds = $state<string[]>([]);
   let availability = $state<CodexAvailability | null>(null);
   let appError = $state<AppError | null>(null);
   let createAgentError = $state<AppError | null>(null);
@@ -163,6 +171,11 @@
     )
   ]);
 
+  type ChannelSelectionSeed = {
+    initialJobs: AgentJob[];
+    initialSessions: AgentSession[];
+  };
+
   function jobActivityFromJob(job: AgentJob): JobActivity {
     return {
       id: job.id,
@@ -240,6 +253,71 @@
   function clearAllAgentOutput() {
     agentOutput = {};
     pendingAgentOutputClearGenerations = {};
+    seededChannelOutputSessionIds = [];
+  }
+
+  function bufferCreatedChannelOutput(channelId: string, sessionId: string, delta: string) {
+    const channelOutput = pendingCreatedChannelOutput[channelId] ?? {};
+    const currentOutput = channelOutput[sessionId] ?? "";
+    if (utf8ByteLength(currentOutput) + utf8ByteLength(delta) > MAX_AGENT_OUTPUT_DELTA_BYTES) return;
+    pendingCreatedChannelOutput = {
+      ...pendingCreatedChannelOutput,
+      [channelId]: {
+        ...channelOutput,
+        [sessionId]: `${currentOutput}${delta}`
+      }
+    };
+  }
+
+  function bufferCreatedChannelJob(channelId: string, job: AgentJob) {
+    pendingCreatedChannelJobs = {
+      ...pendingCreatedChannelJobs,
+      [channelId]: {
+        ...(pendingCreatedChannelJobs[channelId] ?? {}),
+        [job.id]: job
+      }
+    };
+  }
+
+  function bufferCreatedChannelSession(channelId: string, session: AgentSession) {
+    pendingCreatedChannelSessions = {
+      ...pendingCreatedChannelSessions,
+      [channelId]: {
+        ...(pendingCreatedChannelSessions[channelId] ?? {}),
+        [session.id]: session
+      }
+    };
+  }
+
+  function consumeCreatedChannelState(channelId: string, seed: ChannelSelectionSeed): {
+    initialJobs: AgentJob[];
+    initialSessions: AgentSession[];
+    output: Record<string, string>;
+  } {
+    const channelOutput = pendingCreatedChannelOutput[channelId] ?? {};
+    const initialSessionIds = new Set(seed.initialSessions.map(({ id }) => id));
+    const output = Object.fromEntries(
+      Object.entries(channelOutput).filter(([sessionId]) => initialSessionIds.has(sessionId))
+    );
+    const jobs = new Map(seed.initialJobs.map((job) => [job.id, job]));
+    for (const job of Object.values(pendingCreatedChannelJobs[channelId] ?? {})) {
+      if (initialSessionIds.has(job.agent_session_id)) jobs.set(job.id, job);
+    }
+    const sessions = new Map(seed.initialSessions.map((session) => [session.id, session]));
+    for (const session of Object.values(pendingCreatedChannelSessions[channelId] ?? {})) {
+      if (initialSessionIds.has(session.id)) sessions.set(session.id, session);
+    }
+    const { [channelId]: _consumedOutput, ...remainingOutput } = pendingCreatedChannelOutput;
+    const { [channelId]: _consumedJobs, ...remainingJobs } = pendingCreatedChannelJobs;
+    const { [channelId]: _consumedSessions, ...remainingSessions } = pendingCreatedChannelSessions;
+    pendingCreatedChannelOutput = remainingOutput;
+    pendingCreatedChannelJobs = remainingJobs;
+    pendingCreatedChannelSessions = remainingSessions;
+    return {
+      initialJobs: [...jobs.values()],
+      initialSessions: [...sessions.values()],
+      output
+    };
   }
 
   function clearAgentOutputAfterReconciliation(sessionId: string) {
@@ -440,6 +518,21 @@
       const canonicalSessions = Object.fromEntries(sessionResponses.map(({ session }) => [session.id, session]));
       sessions = canonicalSessions;
       if (!append) reconcileKnownJobs(canonicalTranscript, canonicalSessions);
+      if (!append && seededChannelOutputSessionIds.length > 0) {
+        const terminalSeededOutputSessionIds = seededChannelOutputSessionIds.filter((sessionId) => {
+          const status = canonicalSessions[sessionId]?.status;
+          return status === "idle" || status === "failed";
+        });
+        if (terminalSeededOutputSessionIds.length > 0) {
+          const terminalSessionIds = new Set(terminalSeededOutputSessionIds);
+          agentOutput = Object.fromEntries(
+            Object.entries(agentOutput).filter(([sessionId]) => !terminalSessionIds.has(sessionId))
+          );
+          seededChannelOutputSessionIds = seededChannelOutputSessionIds.filter(
+            (sessionId) => !terminalSessionIds.has(sessionId)
+          );
+        }
+      }
       // Apply the saved message and remove its streaming predecessor in the
       // same Svelte update, rather than briefly leaving a blank transcript.
       // An older-page request cannot contain the final message at the newest
@@ -465,7 +558,7 @@
     await loadActiveChannel(selectedChannelId, { cursor: olderTranscriptCursor, append: true });
   }
 
-  async function selectChannel(channelId: string) {
+  async function selectChannel(channelId: string, seed: ChannelSelectionSeed | null = null) {
     const channel = conversations.find(({ channel: candidate }) => candidate.id === channelId);
     if (!channel) return;
     if (channelId === selectedChannelId) {
@@ -483,6 +576,13 @@
     sessions = {};
     clearAllAgentOutput();
     knownJobs = {};
+    if (seed) {
+      const createdChannelState = consumeCreatedChannelState(channelId, seed);
+      sessions = Object.fromEntries(createdChannelState.initialSessions.map((session) => [session.id, session]));
+      knownJobs = Object.fromEntries(createdChannelState.initialJobs.map((job) => [job.id, jobActivityFromJob(job)]));
+      agentOutput = createdChannelState.output;
+      seededChannelOutputSessionIds = Object.keys(agentOutput);
+    }
     inviteError = null;
     hasLoadedChannelDetails = false;
     olderTranscriptCursor = null;
@@ -491,7 +591,15 @@
     await loadActiveChannel(channelId);
   }
 
-  async function loadWorkspace({ resetAgentOutput = true }: { resetAgentOutput?: boolean } = {}) {
+  async function loadWorkspace({
+    resetAgentOutput = true,
+    preferredChannelId = null,
+    preferredChannelSeed = null
+  }: {
+    resetAgentOutput?: boolean;
+    preferredChannelId?: string | null;
+    preferredChannelSeed?: ChannelSelectionSeed | null;
+  } = {}) {
     // Workspace reads are intentionally independent of Codex availability so the
     // user can still browse durable data while dispatch is unavailable.
     const generation = ++workspaceLoadGeneration;
@@ -523,6 +631,7 @@
       const hasExplicitWelcomePreference = savedChannelPreference === noSelectedChannelStorageValue;
       const rememberedChannelId = hasExplicitWelcomePreference ? null : savedChannelPreference;
       const usableChannelId = [
+        preferredChannelId,
         selectedChannelId,
         rememberedChannelId,
         ...(hasExplicitWelcomePreference ? [] : [workspaceConversations[0]?.channel.id])
@@ -530,7 +639,8 @@
         .find((channelId): channelId is string => Boolean(channelId && workspaceConversations.some(({ channel }) => channel.id === channelId)));
 
       if (usableChannelId) {
-        if (usableChannelId !== selectedChannelId) await selectChannel(usableChannelId);
+        const selectionSeed = usableChannelId === preferredChannelId ? preferredChannelSeed : null;
+        if (usableChannelId !== selectedChannelId) await selectChannel(usableChannelId, selectionSeed);
         else await loadActiveChannel(usableChannelId);
       } else {
         clearActiveChannelSelection();
@@ -690,7 +800,11 @@
     }
   }
 
-  async function createChannel(details: { name: string; workingDirectory: string | null }): Promise<boolean> {
+  async function createChannel(details: {
+    name: string;
+    workingDirectory: string | null;
+    agentUserIds: string[];
+  }): Promise<boolean> {
     if (!codexAvailable || isCreatingChannel) return false;
 
     isCreatingChannel = true;
@@ -698,16 +812,26 @@
     try {
       const response = await tauriClient.createChannel({
         name: details.name,
-        working_directory: details.workingDirectory
+        working_directory: details.workingDirectory,
+        agent_user_ids: details.agentUserIds
       });
-      await loadWorkspace({ resetAgentOutput: false });
-      await selectChannel(response.channel.id);
+      await loadWorkspace({
+        resetAgentOutput: false,
+        preferredChannelId: response.channel.id,
+        preferredChannelSeed: {
+          initialJobs: response.initial_jobs,
+          initialSessions: response.initial_sessions
+        }
+      });
       return true;
     } catch (error) {
       createChannelError = toSafeAppError(error);
       return false;
     } finally {
       isCreatingChannel = false;
+      pendingCreatedChannelOutput = {};
+      pendingCreatedChannelJobs = {};
+      pendingCreatedChannelSessions = {};
     }
   }
 
@@ -909,8 +1033,18 @@
   function handleFrontendEvent(event: FrontendEvent) {
     if (event.name === "agent-output") {
       // Agent output is transient display data, not a durable transcript event.
-      if (!selectedChannelId) return;
-      if (event.payload.channel_id !== selectedChannelId || !isKnownSelectedChannelSession(event.payload.agent_session_id)) return;
+      if (!selectedChannelId
+        || event.payload.channel_id !== selectedChannelId
+        || !isKnownSelectedChannelSession(event.payload.agent_session_id)) {
+        if (isCreatingChannel && event.payload.channel_id !== selectedChannelId) {
+          bufferCreatedChannelOutput(
+            event.payload.channel_id,
+            event.payload.agent_session_id,
+            event.payload.delta
+          );
+        }
+        return;
+      }
       const currentOutput = agentOutput[event.payload.agent_session_id] ?? "";
       if (utf8ByteLength(currentOutput) + utf8ByteLength(event.payload.delta) > MAX_AGENT_OUTPUT_DELTA_BYTES) return;
       agentOutput = {
@@ -946,8 +1080,16 @@
         };
       }
     }
-    if (!selectedChannelId) return;
-    if (eventChannelId !== selectedChannelId) return;
+    if (!selectedChannelId || eventChannelId !== selectedChannelId) {
+      if (isCreatingChannel) {
+        if (event.name === "agent-job-updated") {
+          bufferCreatedChannelJob(eventChannelId, event.payload.job);
+        } else if (event.name === "agent-session-updated") {
+          bufferCreatedChannelSession(eventChannelId, event.payload.session);
+        }
+      }
+      return;
+    }
 
     if (event.name === "channel-event-created") {
       // A lifecycle record is the durable fallback when its matching live job
@@ -1142,6 +1284,7 @@
 <CreateChannelDialog
   open={showCreateChannelDialog}
   {codexAvailable}
+  availableAgentUsers={agentUsers}
   {createChannelError}
   {isCreatingChannel}
   onClose={closeCreateChannelDialog}

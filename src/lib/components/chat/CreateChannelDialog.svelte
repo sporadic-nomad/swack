@@ -1,15 +1,17 @@
 <script lang="ts">
   import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
-  import type { AppError } from "$lib/tauri-client";
+  import type { AgentUserSummary, AppError } from "$lib/tauri-client";
 
   type ChannelDetails = {
     name: string;
     workingDirectory: string | null;
+    agentUserIds: string[];
   };
 
   type Props = {
     open: boolean;
     codexAvailable: boolean;
+    availableAgentUsers: AgentUserSummary[];
     createChannelError: AppError | null;
     isCreatingChannel: boolean;
     onClose: () => void;
@@ -20,6 +22,7 @@
   let {
     open,
     codexAvailable,
+    availableAgentUsers,
     createChannelError,
     isCreatingChannel,
     onClose,
@@ -31,13 +34,27 @@
   let dialog = $state<HTMLDialogElement | null>(null);
   let name = $state("");
   let workingDirectory = $state("");
+  let agentNameFilter = $state("");
+  let selectedAgentUserIds = $state<string[]>([]);
   let isSubmitting = $state(false);
   let isPickingDirectory = $state(false);
   let isSaving = $derived(isCreatingChannel || isSubmitting);
+  let filteredAgentUsers = $derived(availableAgentUsers.filter((agentUser) => (
+    agentUser.display_name.toLowerCase().includes(agentNameFilter.trim().toLowerCase())
+  )));
 
   function resetForm() {
     name = "";
     workingDirectory = "";
+    agentNameFilter = "";
+    selectedAgentUserIds = [];
+  }
+
+  function toggleAgentSelection(agentUserId: string) {
+    selectedAgentUserIds = selectedAgentUserIds.includes(agentUserId)
+      ? selectedAgentUserIds.filter((selectedAgentUserId) => selectedAgentUserId !== agentUserId)
+      : [...selectedAgentUserIds, agentUserId];
+    onClearCreateChannelError();
   }
 
   $effect(() => {
@@ -84,7 +101,8 @@
       const selectedDirectory = workingDirectory.trim();
       const created = await onCreateChannel({
         name,
-        workingDirectory: selectedDirectory || null
+        workingDirectory: selectedDirectory || null,
+        agentUserIds: selectedAgentUserIds
       });
       if (created) {
         resetForm();
@@ -154,6 +172,48 @@
       </button>
     </div>
     <p class="form-hint" id="create-channel-working-directory-note">Leave blank and Swack creates a working folder for this channel. A provided directory must exist and is Codex's working context, not a sandbox or security boundary.</p>
+
+    {#if open}
+      <fieldset class="channel-agent-selection" disabled={!codexAvailable || isSaving}>
+        <legend>Initial agents</legend>
+        <label for="create-channel-agent-name">Agent name</label>
+        <input
+          id="create-channel-agent-name"
+          bind:value={agentNameFilter}
+          oninput={onClearCreateChannelError}
+          autocomplete="off"
+          aria-describedby="create-channel-agent-name-hint"
+        />
+        <p class="form-hint" id="create-channel-agent-name-hint">Filter agents to add them when this channel is created.</p>
+
+        {#if availableAgentUsers.length === 0}
+          <p class="invite-agent-empty">No agents are available yet. You can add agents after creating the channel.</p>
+        {:else if filteredAgentUsers.length === 0}
+          <p class="invite-agent-empty">No available agents match “{agentNameFilter}”.</p>
+        {:else}
+          <ul class="channel-agent-list" aria-label="Available agents">
+            {#each filteredAgentUsers as agentUser (agentUser.id)}
+              <li>
+                <label class="channel-agent-option" for={`create-channel-agent-${agentUser.id}`}>
+                  <input
+                    id={`create-channel-agent-${agentUser.id}`}
+                    class="channel-agent-checkbox"
+                    type="checkbox"
+                    checked={selectedAgentUserIds.includes(agentUser.id)}
+                    onchange={() => toggleAgentSelection(agentUser.id)}
+                    aria-label={`Select ${agentUser.display_name}`}
+                  />
+                  <span class="invite-agent-copy">
+                    <strong>{agentUser.display_name}</strong>
+                    <small>{agentUser.role_summary}</small>
+                  </span>
+                </label>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </fieldset>
+    {/if}
 
     {#if createChannelError}<p class="form-error" role="alert">{createChannelError.message}</p>{/if}
     <button class="form-submit" type="submit" disabled={!codexAvailable || isSaving}>

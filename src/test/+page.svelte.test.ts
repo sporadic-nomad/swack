@@ -10,6 +10,7 @@ const clientMocks = vi.hoisted(() => ({
   getChannelUnreadCount: vi.fn(),
   getAgentSession: vi.fn(),
   createAgentUser: vi.fn(),
+  createChannel: vi.fn(),
   deleteAgentUser: vi.fn(),
   deleteChannel: vi.fn(),
   logDeleteConfirmationDiagnostic: vi.fn(),
@@ -33,6 +34,7 @@ vi.mock("$lib/tauri-client", async (importOriginal) => {
       getChannelUnreadCount: clientMocks.getChannelUnreadCount,
       getAgentSession: clientMocks.getAgentSession,
       createAgentUser: clientMocks.createAgentUser,
+      createChannel: clientMocks.createChannel,
       deleteAgentUser: clientMocks.deleteAgentUser,
       deleteChannel: clientMocks.deleteChannel,
       logDeleteConfirmationDiagnostic: clientMocks.logDeleteConfirmationDiagnostic
@@ -130,6 +132,82 @@ describe("the workspace route", () => {
     successorAgentUsers.resolve({ agent_users: [createdAgent] });
     await waitFor(() => expect(screen.queryByText("Loading channels…")).toBeNull());
     expect(screen.getByText("Terra")).toBeTruthy();
+  });
+
+  it("keeps a new channel's initial activity and early output through selection", async () => {
+    let onFrontendEvent: ((event: FrontendEvent) => void) | undefined;
+    const startingSession = {
+      ...createdSession,
+      status: "starting" as const,
+      updated_at: "2026-07-21T12:00:02Z"
+    };
+    const startingJob = {
+      ...createdJob,
+      status: "starting" as const,
+      started_at: "2026-07-21T12:00:02Z"
+    };
+    const creation = deferred<{
+      channel: typeof createdChannel.channel;
+      initial_jobs: [typeof createdJob];
+      initial_sessions: [typeof createdSession];
+    }>();
+    clientMocks.getCodexAvailability.mockResolvedValue({ availability: { state: "available", version: "1.0.0" } });
+    clientMocks.listChannels
+      .mockResolvedValueOnce({ channels: [], direct_messages: [] })
+      .mockResolvedValue({ channels: [createdChannel], direct_messages: [] });
+    clientMocks.listAgentUsers.mockResolvedValue({ agent_users: [agent] });
+    clientMocks.listChannelEvents.mockResolvedValue({
+      page: { events: [], next_cursor: null, has_more: false },
+      members: createdChannel.members
+    });
+    clientMocks.getAgentSession.mockResolvedValue({ session: startingSession });
+    clientMocks.createChannel.mockReturnValue(creation.promise);
+    clientMocks.listenToFrontendEvents.mockImplementation((listener: (event: FrontendEvent) => void) => {
+      onFrontendEvent = listener;
+      return Promise.resolve(() => {});
+    });
+
+    render(Page);
+    await waitFor(() => expect(onFrontendEvent).toBeDefined());
+
+    await fireEvent.click(screen.getByRole("button", { name: "Create channel" }));
+    await fireEvent.input(screen.getByLabelText("Channel name"), { target: { value: "architecture" } });
+    await fireEvent.click(screen.getByLabelText("Select Atlas"));
+    await fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Create channel" }));
+    await waitFor(() => expect(clientMocks.createChannel).toHaveBeenCalledWith({
+      name: "architecture",
+      working_directory: null,
+      agent_user_ids: [agent.id]
+    }));
+
+    // The runtime may publish its starting state and output before the command
+    // response gives the route the new channel ID. Both must survive selection.
+    onFrontendEvent?.({
+      name: "agent-job-updated",
+      payload: { channel_id: createdChannel.channel.id, job: startingJob }
+    });
+    onFrontendEvent?.({
+      name: "agent-session-updated",
+      payload: { session: startingSession }
+    });
+    onFrontendEvent?.({
+      name: "agent-output",
+      payload: {
+        channel_id: createdChannel.channel.id,
+        agent_session_id: createdSession.id,
+        delta: "I am ready."
+      }
+    });
+    creation.resolve({
+      channel: createdChannel.channel,
+      initial_jobs: [createdJob],
+      initial_sessions: [createdSession]
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("working-agent-sessions").textContent).toContain(createdSession.id);
+      expect(screen.getByTestId("agent-output").textContent).toBe("I am ready.");
+    });
   });
 
   it("opens an agent confirmation from the sidebar action menu", async () => {
@@ -421,6 +499,54 @@ const secondChannel = {
     updated_at: "2026-07-20T00:00:00Z"
   },
   members: []
+};
+
+const createdSession = {
+  id: "session-created",
+  channel_id: "channel-created",
+  agent_user_id: agent.id,
+  status: "queued" as const,
+  last_delivered_message_seq: 0,
+  last_processed_activity_seq: 0,
+  last_completed_turn_seq: null,
+  created_at: "2026-07-21T12:00:00Z",
+  updated_at: "2026-07-21T12:00:00Z"
+};
+
+const createdChannel = {
+  channel: {
+    id: "channel-created",
+    name: "architecture",
+    working_directory: "/workspace/architecture",
+    created_at: "2026-07-21T12:00:00Z",
+    updated_at: "2026-07-21T12:00:01Z"
+  },
+  members: [{
+    member: {
+      channel_id: "channel-created",
+      agent_user_id: agent.id,
+      joined_at: "2026-07-21T12:00:01Z"
+    },
+    agent_user: agent,
+    agent_session_id: createdSession.id,
+    session_status: "queued" as const
+  }]
+};
+
+const createdJob = {
+  id: "job-created",
+  agent_session_id: createdSession.id,
+  delivery_through_seq: 1,
+  delivery_reasons: ["joined" as const],
+  bootstrap_history_through_seq: null,
+  eligible_at: "2026-07-21T12:00:02Z",
+  status: "queued" as const,
+  attempt_count: 0,
+  failure: null,
+  started_at: null,
+  finished_at: null,
+  created_at: "2026-07-21T12:00:01Z",
+  updated_at: "2026-07-21T12:00:01Z"
 };
 
 const userMessage = {

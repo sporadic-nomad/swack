@@ -222,8 +222,16 @@ export type ListAgentUsersRequest = Record<string, never>;
 export type ListAgentUsersResponse = { agent_users: AgentUserSummary[] };
 export type DeleteAgentUserRequest = { agent_user_id: Uuid };
 export type DeleteAgentUserResponse = { agent_user_id: Uuid };
-export type CreateChannelRequest = { name: string; working_directory?: string | null };
-export type CreateChannelResponse = { channel: Channel };
+export type CreateChannelRequest = {
+  name: string;
+  working_directory?: string | null;
+  agent_user_ids?: Uuid[];
+};
+export type CreateChannelResponse = {
+  channel: Channel;
+  initial_jobs: AgentJob[];
+  initial_sessions: AgentSession[];
+};
 export type DeleteChannelRequest = { channel_id: Uuid };
 export type DeleteChannelResponse = { channel_id: Uuid };
 export type CreateDirectMessageRequest = { agent_user_id: Uuid; working_directory?: string | null };

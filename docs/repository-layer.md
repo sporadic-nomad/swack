@@ -35,6 +35,17 @@ fails, the membership is rolled back. Duplicate invitations return the stable
 conflict application error. The repository only writes SQLite; the service
 publishes the committed records and wakes recipients after the commit.
 
+Workspace-channel creation may include a list of active agent-user IDs. It uses
+one immediate transaction to insert the channel and then apply each selected
+invitation with its `member_joined` activity and delivery work.
+If any selected profile is missing or any write fails, the entire transaction
+rolls back, including the new channel. The service removes an app-generated
+working directory after such a failed transaction and publishes all resulting
+events, sessions, jobs, and worker wakes only after a successful commit. The
+creation result re-reads the channel after the final membership event has
+updated its timestamp, and returns canonical final initial jobs and sessions
+rather than intermediate values that a later invitation may have coalesced.
+
 A direct-message transaction serializes by agent user with `BEGIN IMMEDIATE`.
 It returns an existing mapping unchanged or creates a channel named from the
 immutable agent display name, its sole membership and session, the mapping,

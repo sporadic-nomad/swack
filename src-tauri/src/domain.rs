@@ -1281,19 +1281,27 @@ pub struct DeleteAgentUserResponse {
     pub agent_user_id: AgentUserId,
 }
 
-/// Request to create a durable channel with an optional Codex working directory.
+/// Request to create a durable channel with an optional Codex working directory
+/// and its initial agent participants.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateChannelRequest {
     pub name: String,
     #[serde(default)]
     pub working_directory: Option<String>,
+    /// Existing active agent profiles to invite atomically as the channel is created.
+    #[serde(default)]
+    pub agent_user_ids: Vec<AgentUserId>,
 }
 
-/// Response returned after a channel is persisted.
+/// Response returned after a channel and its initial agent work are persisted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateChannelResponse {
     pub channel: Channel,
+    /// Canonical queued work created for the selected initial participants.
+    pub initial_jobs: Vec<AgentJob>,
+    /// Canonical sessions created for the selected initial participants.
+    pub initial_sessions: Vec<AgentSession>,
 }
 
 /// Request to permanently remove one workspace channel and its durable contents.

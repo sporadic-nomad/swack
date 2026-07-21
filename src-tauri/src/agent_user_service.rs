@@ -543,6 +543,7 @@ mod tests {
                 CreateChannelRequest {
                     name: "Project".to_owned(),
                     working_directory: Some(workspace.to_string_lossy().into_owned()),
+                    agent_user_ids: Vec::new(),
                 },
             )
             .await

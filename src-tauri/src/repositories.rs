@@ -109,6 +109,20 @@ pub struct CreatedJoinedAgentInvitation {
     pub activity: CreatedMemberJoinedActivity,
 }
 
+/// One new workspace channel and every initial member invitation committed with it.
+///
+/// Keeping these writes together ensures a newly created channel cannot be
+/// observed without all of the agent sessions selected at creation time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedChannelWithJoinedInvitations {
+    pub channel: Channel,
+    pub invitations: Vec<CreatedJoinedAgentInvitation>,
+    /// Final durable job values after later initial invitations coalesce work.
+    pub initial_jobs: Vec<AgentJob>,
+    /// Final durable session values after all initial invitations complete.
+    pub initial_sessions: Vec<AgentSession>,
+}
+
 /// Values allocated by the service for a channel-backed direct message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewDirectMessage {
@@ -686,6 +700,80 @@ pub async fn insert_channel(pool: &SqlitePool, new_channel: &NewChannel) -> AppR
     Ok(channel)
 }
 
+/// Creates a workspace channel and all of its selected agents' joined deliveries.
+///
+/// The immediate transaction validates every selected active profile, writes
+/// their memberships and sessions, and adds their member-joined work before the
+/// channel is committed. A missing or duplicate profile rolls back the channel
+/// alongside every prior invitation in this request.
+pub async fn create_channel_with_joined_deliveries(
+    pool: &SqlitePool,
+    new_channel: &NewChannel,
+    invitations: &[NewAgentInvitation],
+    occurred_at: Timestamp,
+) -> AppResult<CreatedChannelWithJoinedInvitations> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+    let channel = insert_channel_in_transaction(&mut transaction, new_channel).await?;
+    let mut created_invitations = Vec::with_capacity(invitations.len());
+
+    for invitation in invitations {
+        // The service creates these inputs from the channel ID it just
+        // allocated. Treat a mismatched internal input as an invariant failure
+        // instead of attaching an initial member to another channel.
+        if invitation.channel_id != channel.id {
+            return Err(AppError::internal());
+        }
+
+        let created = invite_agent_to_channel_in_transaction(&mut transaction, invitation).await?;
+        let activity = append_member_joined_activity_in_transaction(
+            &mut transaction,
+            created.member.channel_id,
+            created.member.agent_user_id,
+            created.session.id,
+            occurred_at.clone(),
+        )
+        .await?;
+        let session =
+            get_agent_session_by_id_in_transaction(&mut transaction, created.session.id).await?;
+        created_invitations.push(CreatedJoinedAgentInvitation {
+            member: created.member,
+            session,
+            activity,
+        });
+    }
+
+    // Later initial invitations can coalesce an earlier participant's queued
+    // job and update its session. Re-read all initial records so callers never
+    // receive an intermediate state from the first invitation in the batch.
+    let mut initial_job_ids = HashSet::new();
+    let mut initial_jobs = Vec::new();
+    let mut initial_sessions = Vec::with_capacity(created_invitations.len());
+    for invitation in &created_invitations {
+        for job in &invitation.activity.jobs {
+            if initial_job_ids.insert(job.id) {
+                initial_jobs.push(get_agent_job_in_transaction(&mut transaction, job.id).await?);
+            }
+        }
+        initial_sessions.push(
+            get_agent_session_by_id_in_transaction(&mut transaction, invitation.session.id).await?,
+        );
+    }
+    // `member_joined` advances the channel timestamp. Return the final row,
+    // not the DTO captured directly after the original INSERT.
+    let channel = get_channel_in_transaction(&mut transaction, channel.id).await?;
+
+    transaction.commit().await.map_err(AppError::from)?;
+    Ok(CreatedChannelWithJoinedInvitations {
+        channel,
+        invitations: created_invitations,
+        initial_jobs,
+        initial_sessions,
+    })
+}
+
 async fn insert_channel_in_transaction(
     transaction: &mut Transaction<'_, Sqlite>,
     new_channel: &NewChannel,
@@ -731,6 +819,27 @@ pub async fn get_channel(pool: &SqlitePool, channel_id: ChannelId) -> AppResult<
     )
     .bind(channel_id.to_string())
     .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)?
+    .ok_or_else(AppError::not_found)?;
+
+    decode_channel(&row)
+}
+
+/// Reads one channel inside a caller-owned transaction.
+async fn get_channel_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    channel_id: ChannelId,
+) -> AppResult<Channel> {
+    let row = sqlx::query(
+        "SELECT id AS channel_id, name AS channel_name, \
+                working_directory AS channel_working_directory, \
+                created_at AS channel_created_at, updated_at AS channel_updated_at \
+         FROM channels \
+         WHERE id = ?",
+    )
+    .bind(channel_id.to_string())
+    .fetch_optional(&mut **transaction)
     .await
     .map_err(AppError::from)?
     .ok_or_else(AppError::not_found)?;

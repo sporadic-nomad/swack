@@ -137,25 +137,32 @@ pub async fn delete_agent_user(
     Ok(outcome.response)
 }
 
-/// Creates one durable channel with a selected or generated Codex working directory.
+/// Creates one durable channel and atomically invites its selected initial agents.
 #[tauri::command]
 pub async fn create_channel(
     request: CreateChannelRequest,
     app: AppHandle,
     app_state: State<'_, AppState>,
     database: State<'_, SqlitePool>,
+    runtime_manager: State<'_, RuntimeManager>,
 ) -> CommandResult<CreateChannelResponse> {
     if request.working_directory.is_some() {
-        return ChannelService::new(database.inner())
-            .create_channel(app_state.inner(), request)
-            .await;
+        return ChannelService::with_post_commit_dependencies(
+            database.inner(),
+            &app,
+            runtime_manager.inner(),
+        )
+        .create_channel(app_state.inner(), request)
+        .await;
     }
 
     let generated_working_directory_root =
         database::generated_channel_working_directory_root(&app)?;
-    ChannelService::with_generated_channel_working_directory_root(
+    ChannelService::with_generated_channel_working_directory_root_and_post_commit_dependencies(
         database.inner(),
         &generated_working_directory_root,
+        &app,
+        runtime_manager.inner(),
     )
     .create_channel(app_state.inner(), request)
     .await
@@ -442,7 +449,11 @@ mod tests {
     fn channel_request_dtos_accept_only_typed_client_fields() {
         assert!(serde_json::from_value::<CreateChannelRequest>(json!({
             "name": "Project alpha",
-            "working_directory": "/projects/alpha"
+            "working_directory": "/projects/alpha",
+            "agent_user_ids": [
+                "00000000-0000-4000-8000-000000000002",
+                "00000000-0000-4000-8000-000000000003"
+            ]
         }))
         .is_ok());
         assert!(serde_json::from_value::<CreateChannelRequest>(json!({

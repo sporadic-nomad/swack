@@ -170,6 +170,15 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .invite-agent-copy small { color: #817a87; font-size: 10px; }
 .invite-agent-action { flex: none; color: #5b4267; font-size: 11px; font-weight: 700; }
 .invite-agent-empty { margin: 0; border: 1px dashed #ded7e1; border-radius: 6px; padding: 11px; color: #817a87; background: #faf9fb; font-size: 11px; line-height: 1.4; }
+.channel-agent-selection { display: grid; gap: 7px; min-width: 0; margin: 4px 0 0; border: 0; padding: 0; }
+.channel-agent-selection:disabled { opacity: .65; }
+.channel-agent-selection legend { margin: 0 0 2px; padding: 0; color: #332f38; font-size: 12px; font-weight: 700; }
+.channel-agent-list { display: grid; gap: 4px; max-height: 190px; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+.channel-agent-option { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 48px; border: 1px solid #e7e1e9; border-radius: 6px; padding: 7px 9px; color: #3e3742; background: #fff; cursor: pointer; }
+.channel-agent-option:hover { border-color: #cdbbd6; background: #faf6fc; }
+.channel-agent-option:has(.channel-agent-checkbox:checked) { border-color: #7e5a8f; background: #f6eff8; }
+.channel-agent-checkbox { flex: none; width: 15px; height: 15px; accent-color: #5b4267; }
+.channel-agent-selection:disabled .channel-agent-option { cursor: default; }
 .welcome-block { padding: 0 0 18px; }
 .welcome-block h2 { margin: 0; color: #272530; font-size: 18px; letter-spacing: -.025em; }
 .day-divider { display: flex; align-items: center; gap: 12px; margin: 0 -46px 19px; color: #85818a; font-size: 11px; font-weight: 650; }
