@@ -125,6 +125,13 @@ describe("ChannelTranscript", () => {
     expect(screen.queryByText("Read file started")).toBeNull();
   });
 
+  it("uses the first visible message date as the transcript divider label", () => {
+    render(ChannelTranscript, { props: props() });
+
+    expect(screen.getByText("Monday, July 20th")).toBeTruthy();
+    expect(screen.queryByText("DURABLE TRANSCRIPT")).toBeNull();
+  });
+
   it("uses durable addressed IDs, not visible @text, to highlight an address", async () => {
     const addressedText = "@Atlas, please review this.";
     const unaddressedLookalike: MessageChannelEvent = {

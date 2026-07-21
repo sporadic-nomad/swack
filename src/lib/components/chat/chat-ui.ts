@@ -23,3 +23,30 @@ export function formatTime(timestamp: string): string {
   if (Number.isNaN(parsed.getTime())) return "";
   return new Intl.DateTimeFormat("en", { hour: "numeric", minute: "2-digit" }).format(parsed);
 }
+
+export function formatDateDivider(timestamp: string): string {
+  const parsed = new Date(timestamp);
+  if (Number.isNaN(parsed.getTime())) return "";
+
+  const weekday = new Intl.DateTimeFormat("en", { weekday: "long" }).format(parsed);
+  const month = new Intl.DateTimeFormat("en", { month: "long" }).format(parsed);
+  const day = parsed.getDate();
+
+  return `${weekday}, ${month} ${day}${ordinalSuffix(day)}`;
+}
+
+function ordinalSuffix(day: number): string {
+  const lastTwoDigits = day % 100;
+  if (lastTwoDigits >= 11 && lastTwoDigits <= 13) return "th";
+
+  switch (day % 10) {
+    case 1:
+      return "st";
+    case 2:
+      return "nd";
+    case 3:
+      return "rd";
+    default:
+      return "th";
+  }
+}

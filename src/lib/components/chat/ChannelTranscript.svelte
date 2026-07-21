@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { ChevronDown } from "@lucide/svelte";
   import type {
     AgentUserSummary,
     AppError,
@@ -8,7 +9,7 @@
     ChannelSummary,
     CodexAvailability
   } from "$lib/tauri-client";
-  import { colorFor, formatTime, initials } from "./chat-ui";
+  import { colorFor, formatDateDivider, formatTime, initials } from "./chat-ui";
   import { richTextSegments, type RichTextSegment } from "./message-formatting";
 
   type Props = {
@@ -58,6 +59,9 @@
   // Runtime lifecycle records remain durable for job reconciliation, but they
   // are implementation detail rather than conversation content.
   let visibleTranscript = $derived(transcript.filter((event) => event.type === "message"));
+  let dateDividerLabel = $derived(formatDateDivider(
+    visibleTranscript[0]?.created_at ?? selectedChannel?.channel.created_at ?? new Date().toISOString()
+  ));
 
   function memberForAgent(agentUserId: string | null): ChannelMemberSummary | undefined {
     return agentUserId ? activeMembers.find(({ agent_user }) => agent_user.id === agentUserId) : undefined;
@@ -159,7 +163,12 @@
   <div class="welcome-block">
     <h2>{selectedChannel ? isDirectMessage ? `Direct message with ${activeChannelName}` : `Welcome to #${activeChannelName}` : "Welcome to Swack"}</h2>
   </div>
-  <div class="day-divider"><span>DURABLE TRANSCRIPT</span></div>
+  <div class="day-divider">
+    <span class="day-divider-pill">
+      {dateDividerLabel}
+      <ChevronDown aria-hidden="true" />
+    </span>
+  </div>
 
   <!-- Canonical saved events, followed by non-persisted live agent activity. -->
   <div class="message-list" aria-busy={isLoadingTranscript}>

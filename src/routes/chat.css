@@ -184,8 +184,10 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .channel-agent-selection:disabled .channel-agent-option { cursor: default; }
 .welcome-block { padding: 0 0 18px; }
 .welcome-block h2 { margin: 0; color: #272530; font-size: 18px; letter-spacing: -.025em; }
-.day-divider { display: flex; align-items: center; gap: 12px; margin: 0 -46px 19px; color: #85818a; font-size: 11px; font-weight: 650; }
+.day-divider { display: flex; align-items: center; gap: 0; margin: 0 -46px 19px; color: #1d1c1d; font-size: 15px; font-weight: 750; }
 .day-divider::before, .day-divider::after { flex: 1; height: 1px; content: ""; background: #eeecf0; }
+.day-divider-pill { z-index: 1; display: inline-flex; flex: none; align-items: center; gap: 7px; min-height: 36px; border: 1px solid #d7d5d9; border-radius: 999px; padding: 0 16px 0 17px; background: #fff; box-shadow: 0 1px 3px rgba(29,28,29,.12); line-height: 1; white-space: nowrap; }
+.day-divider-pill svg { width: 14px; height: 14px; stroke-width: 2.5; }
 .message-list { display: grid; gap: 18px; }
 .message { display: flex; gap: 11px; }
 .message-avatar { width: 34px; height: 34px; margin-top: 1px; border-radius: 8px; font-size: 13px; }
