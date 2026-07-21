@@ -414,13 +414,15 @@
       {#if directMessagesExpanded}
         <div class="direct-message-list" id="direct-message-list">
           <div class="dm current">
-            <span class="avatar tiny" style="--avatar: #3d76ef">YO</span>You <span class="presence online"></span>
+            <span class="avatar tiny" style="--avatar: #3d76ef">YO</span>You
           </div>
           {#each agentUsers as agentUser (agentUser.id)}
             {@const directMessage = directMessages.find(({ agent_user }) => agent_user.id === agentUser.id)}
-            <div class="dm-agent-row">
+            <div
+              class:active={selectedChannelId === directMessage?.channel.channel.id}
+              class="dm-agent-row"
+            >
               <button
-                class:active={selectedChannelId === directMessage?.channel.channel.id}
                 class="dm"
                 type="button"
                 onclick={() => {
@@ -433,7 +435,6 @@
                 aria-haspopup="menu"
               >
                 <span class="avatar tiny" style={`--avatar: ${colorFor(agentUser.id, agentAvatarColors)}`}>{initials(agentUser.display_name)}</span>{agentUser.display_name}
-                <span class:online={Boolean(directMessage)} class="presence"></span>
               </button>
               <button
                 class="edit-agent-instructions-control"

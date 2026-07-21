@@ -83,6 +83,9 @@ describe("ChatSidebar", () => {
 
     const editAgent = screen.getByRole("button", { name: "Edit Luna instructions" });
     expect(editAgent.classList.contains("edit-agent-instructions-control")).toBe(true);
+    const agentRow = editAgent.closest(".dm-agent-row");
+    expect(agentRow?.contains(screen.getByRole("button", { name: "Message Luna" }))).toBe(true);
+    expect(agentRow?.closest(".direct-message-list")?.querySelector(".presence")).toBeNull();
     await fireEvent.click(editAgent);
     expect(onOpenEditAgent).toHaveBeenCalledWith("agent-luna");
 

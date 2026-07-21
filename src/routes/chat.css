@@ -46,9 +46,12 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .channel.active .hash { color: #fff; }
 .dm { color: #d1c3d6; padding-left: 12px; }
 .dm.current { color: #fff; font-weight: 600; }
-.dm.active { color: white; background: #755083; font-weight: 650; }
-.dm-agent-row { display: grid; grid-template-columns: minmax(0, 1fr) 26px; align-items: center; gap: 2px; }
+.dm-agent-row { display: grid; grid-template-columns: minmax(0, 1fr) 26px; align-items: center; gap: 2px; border-radius: 5px; }
+.dm-agent-row:hover, .dm-agent-row:focus-within { background: rgba(255,255,255,.12); }
+.dm-agent-row.active { background: #755083; }
 .dm-agent-row .dm { min-width: 0; }
+.dm-agent-row .dm:hover { background: transparent; }
+.dm-agent-row.active .dm { color: white; font-weight: 650; }
 .edit-agent-instructions-control { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 4px; color: #d9cbdc; background: transparent; opacity: 0; transition: opacity .12s ease; }
 .edit-agent-instructions-control svg { width: 14px; height: 14px; stroke-width: 2; }
 .dm-agent-row:hover .edit-agent-instructions-control, .dm-agent-row:focus-within .edit-agent-instructions-control { opacity: 1; }

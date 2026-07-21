@@ -132,7 +132,7 @@ when a required reply is intended.
 cap). `MembersPanel.svelte` and `InviteAgentDialog.svelte` display that public
 summary but never private instructions. `EditAgentInstructionsDialog.svelte`
 receives private text only after the route explicitly loads the selected active
-profile; a sidebar pencil appears on hover and is revealed by keyboard focus.
+profile; a sidebar pencil appears within its direct-message row on hover and is revealed by keyboard focus.
 `MessageComposer.svelte` records
 resolved IDs as addresses: every invited agent receives workspace activity,
 while an `@` address requires a visible reply. `ChannelTranscript.svelte`
