@@ -37,8 +37,11 @@
   let model = $state<string>(defaultAgentModel);
   let roleSummary = $state("");
   let instructions = $state("");
+  let instructionsFileInput = $state<HTMLInputElement | null>(null);
   let isSubmitting = $state(false);
+  let isLoadingInstructions = $state(false);
   let isSaving = $derived(isCreatingAgent || isSubmitting);
+  let isFormBusy = $derived(isSaving || isLoadingInstructions);
 
   function resetForm() {
     displayName = "";
@@ -56,16 +59,38 @@
   });
 
   function dismiss() {
-    if (!isSaving) onClose();
+    if (!isFormBusy) onClose();
   }
 
   function preventInFlightDismissal(event: Event) {
     // Native Escape dispatches `cancel`; never allow it to abandon a pending write.
-    if (isSaving) event.preventDefault();
+    if (isFormBusy) event.preventDefault();
+  }
+
+  function openInstructionsFilePicker() {
+    if (!isFormBusy) instructionsFileInput?.click();
+  }
+
+  async function loadInstructionsFromFile(event: Event) {
+    const fileInput = event.currentTarget as HTMLInputElement;
+    const selectedFile = fileInput.files?.[0];
+    if (!selectedFile || isFormBusy) return;
+
+    isLoadingInstructions = true;
+    try {
+      // The browser file input exposes only the user-selected file. Its text
+      // replaces the private instructions without persisting a source path.
+      instructions = await selectedFile.text();
+      onClearCreateAgentError();
+    } finally {
+      isLoadingInstructions = false;
+      // Allow reselecting the same file if the user wants to restore it.
+      fileInput.value = "";
+    }
   }
 
   async function createAgent() {
-    if (isSaving) return;
+    if (isFormBusy) return;
     isSubmitting = true;
     try {
       const created = await onCreateAgent({ displayName, model, roleSummary, instructions });
@@ -96,7 +121,7 @@
       class="close-setup"
       type="button"
       onclick={dismiss}
-      disabled={isSaving}
+      disabled={isFormBusy}
       aria-label="Close create agent"
     >×</button>
   </div>
@@ -111,7 +136,7 @@
       id="create-agent-display-name"
       bind:value={displayName}
       oninput={onClearCreateAgentError}
-      disabled={isSaving}
+      disabled={isFormBusy}
       autocomplete="off"
       required
     />
@@ -121,7 +146,7 @@
       id="create-agent-model"
       bind:value={model}
       onchange={onClearCreateAgentError}
-      disabled={isSaving}
+      disabled={isFormBusy}
     >
       {#each agentModels as agentModel}
         <option value={agentModel}>{agentModel}</option>
@@ -133,7 +158,7 @@
       id="create-agent-role-summary"
       bind:value={roleSummary}
       oninput={onClearCreateAgentError}
-      disabled={isSaving}
+      disabled={isFormBusy}
       maxlength="160"
       required
       autocomplete="off"
@@ -147,12 +172,31 @@
       class="form-textarea"
       bind:value={instructions}
       oninput={onClearCreateAgentError}
-      disabled={isSaving}
+      disabled={isFormBusy}
       required
     ></textarea>
+    <input
+      id="create-agent-instructions-file"
+      class="visually-hidden"
+      bind:this={instructionsFileInput}
+      type="file"
+      accept=".md,.txt,text/markdown,text/plain"
+      tabindex="-1"
+      disabled={isFormBusy}
+      onchange={(event) => void loadInstructionsFromFile(event)}
+    />
+    <button
+      class="instructions-file-picker"
+      type="button"
+      onclick={openInstructionsFilePicker}
+      disabled={isFormBusy}
+    >
+      {isLoadingInstructions ? "Loading instructions…" : "Load instructions from file"}
+    </button>
+    <p class="form-copy">Choose a Markdown or text file to replace the instructions above.</p>
 
     {#if createAgentError}<p class="form-error" role="alert">{createAgentError.message}</p>{/if}
-    <button class="form-submit" type="submit" disabled={isSaving}>
+    <button class="form-submit" type="submit" disabled={isFormBusy}>
       {isSaving ? "Creating agent…" : "Create agent"}
     </button>
   </form>

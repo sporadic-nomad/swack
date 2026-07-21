@@ -49,6 +49,23 @@ describe("CreateAgentDialog", () => {
     expect((screen.getByRole("button", { name: "Create agent" }) as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it("loads a selected instructions file into the private instructions field", async () => {
+    const onClearCreateAgentError = vi.fn();
+    const { container } = renderDialog({ onClearCreateAgentError });
+    const fileInput = container.querySelector<HTMLInputElement>("#create-agent-instructions-file");
+    const fileInputClick = vi.spyOn(fileInput!, "click");
+    const instructionsFile = new File(["Review every change."], "reviewer.md", { type: "text/markdown" });
+    Object.defineProperty(instructionsFile, "text", { value: vi.fn().mockResolvedValue("Review every change.") });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Load instructions from file" }));
+    expect(fileInputClick).toHaveBeenCalledTimes(1);
+
+    await fireEvent.change(fileInput!, { target: { files: [instructionsFile] } });
+
+    await waitFor(() => expect((screen.getByLabelText("Persona instructions") as HTMLTextAreaElement).value).toBe("Review every change."));
+    expect(onClearCreateAgentError).toHaveBeenCalledTimes(1);
+  });
+
   it("resets fields and restores terra after close and reopen", async () => {
     const { props, rerender } = renderDialog();
     const name = screen.getByLabelText("Display name") as HTMLInputElement;

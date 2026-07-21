@@ -31,7 +31,7 @@ from local rendering and interaction concerns.
 | `MessageComposer.svelte` | Draft text, inline-format controls, mention-menu selection, keyboard navigation, resolved-mention highlighting, and mention-to-agent-ID resolution. | Invited members, direct-message forced target, dispatch state, and one typed submit callback. |
 | `MembersPanel.svelte` | Session/job presentation and retry affordance rendering. | Member/session/job data and a retry callback. |
 | `WelcomeScreen.svelte` | The unselected workspace landing state with setup actions. | Workspace loading/error state and create-channel/create-agent callbacks. |
-| `CreateAgentDialog.svelte` | Local immutable-persona fields, the fixed model selector, offline advisory, and native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
+| `CreateAgentDialog.svelte` | Local immutable-persona fields, the fixed model selector, offline advisory, instructions-file loading, and native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
 | `CreateChannelDialog.svelte` | Local channel name and Codex working-context fields, including a native folder picker, plus native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
 | `DeleteChannelDialog.svelte` | Focused irreversible-deletion confirmation for one workspace channel. | Bound channel summary, route-owned deletion/error state, and typed close/delete callbacks. |
 | `DeleteAgentDialog.svelte` | Focused deactivation confirmation for one agent profile; deletion interrupts any active turns. | Bound agent profile, route-owned deletion/error state, and typed close/delete callbacks. |
