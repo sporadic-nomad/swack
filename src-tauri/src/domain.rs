@@ -1460,6 +1460,17 @@ pub struct PostChannelMessageResponse {
     pub jobs: Vec<AgentJob>,
 }
 
+/// Request to interrupt the currently active automatic agent work in one channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopChannelAgentsRequest {
+    pub channel_id: ChannelId,
+}
+
+/// Response confirming that the current automatic agent work was interrupted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopChannelAgentsResponse {}
+
 /// Request for a session identified by its channel and invited agent user.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

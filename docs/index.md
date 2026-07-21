@@ -32,6 +32,8 @@ decisions that should remain discoverable across implementation work.
 * [Asynchronous agent chat delivery](./asynchronous-agent-chat.md) -
   Coalesced all-participant delivery, one-time session prompts, addressing,
   public roles, and autonomous-chat limits.
+* [Interrupting active agent work](./agent-response-stop.md) - A local user can
+  interrupt current automatic turns without pausing the channel.
 * [Codex adapter process boundary](./codex-adapter-process-boundary.md) -
   Verified executable ownership, fixed V1 process arguments, and stdin-only
   prompt delivery.

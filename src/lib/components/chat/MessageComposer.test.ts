@@ -18,7 +18,9 @@ function props(overrides = {}) {
     directMessageAgentUserId: null,
     canDispatch: true,
     codexAvailable: true,
+    isStoppingAgents: false,
     onSend: vi.fn().mockResolvedValue(true),
+    onStopAgents: vi.fn().mockResolvedValue(true),
     ...overrides
   };
 }
@@ -104,6 +106,15 @@ describe("MessageComposer", () => {
 
     expect(editor.textContent).toBe("👍");
     expect(screen.queryByRole("dialog", { name: "Choose an emoji" })).toBeNull();
+  });
+
+  it("interrupts the currently active agent replies", async () => {
+    const onStopAgents = vi.fn().mockResolvedValue(true);
+    render(MessageComposer, { props: props({ onStopAgents }) });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Stop agents" }));
+
+    expect(onStopAgents).toHaveBeenCalledOnce();
   });
 
   it("renders a selected draft range as rich text while sending portable markers", async () => {

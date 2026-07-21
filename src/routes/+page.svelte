@@ -99,6 +99,7 @@
   let isLoadingTranscript = $state(false);
   let isLoadingEarlierTranscript = $state(false);
   let postingChannelIds = $state<string[]>([]);
+  let stoppingAgentChannelIds = $state<string[]>([]);
   let isRechecking = $state(false);
   let isCreatingAgent = $state(false);
   let isLoadingEditAgentInstructions = $state(false);
@@ -141,7 +142,14 @@
   );
   let codexAvailable = $derived(availability?.state === "available");
   let isPosting = $derived(Boolean(selectedChannelId && postingChannelIds.includes(selectedChannelId)));
-  let canDispatch = $derived(Boolean(selectedChannel && codexAvailable && !isPosting));
+  let isStoppingAgents = $derived(Boolean(
+    selectedChannelId && stoppingAgentChannelIds.includes(selectedChannelId)
+  ));
+  // Prevent a post from racing the one-shot interruption command. Once it
+  // completes, the channel immediately resumes its ordinary delivery flow.
+  let canDispatch = $derived(Boolean(
+    selectedChannel && codexAvailable && !isPosting && !isStoppingAgents
+  ));
   // Invitations stay bound to the channel that opened the dialog. This avoids
   // accidentally applying a delayed action to whichever channel is selected later.
   let inviteDialogChannel = $derived(inviteDialogChannelId
@@ -878,6 +886,28 @@
     }
   }
 
+  async function stopAgents(): Promise<boolean> {
+    const requestChannelId = selectedChannelId;
+    if (
+      !requestChannelId
+      || !selectedChannel
+      || selectedChannel.channel.id !== requestChannelId
+      || stoppingAgentChannelIds.includes(requestChannelId)
+    ) return false;
+
+    stoppingAgentChannelIds = [...stoppingAgentChannelIds, requestChannelId];
+    try {
+      await tauriClient.stopChannelAgents({ channel_id: requestChannelId });
+      if (selectedChannelId === requestChannelId) await loadActiveChannel(requestChannelId);
+      return true;
+    } catch (error) {
+      if (selectedChannelId === requestChannelId) appError = toSafeAppError(error);
+      return false;
+    } finally {
+      stoppingAgentChannelIds = stoppingAgentChannelIds.filter((channelId) => channelId !== requestChannelId);
+    }
+  }
+
   function clearCreateAgentError() {
     createAgentError = null;
   }
@@ -1154,7 +1184,6 @@
     {agentAvatarColors}
     {selectedChannelId}
     {isLoadingWorkspace}
-    {codexAvailable}
     {sidebarWidth}
     sidebarMinWidth={minimumSidebarWidth}
     sidebarMaxWidth={maximumSidebarWidth}
@@ -1218,7 +1247,9 @@
         directMessageAgentUserId={selectedDirectMessage?.agent_user.id ?? null}
         {canDispatch}
         {codexAvailable}
+        {isStoppingAgents}
         onSend={sendMessage}
+        onStopAgents={stopAgents}
       />
     </section>
   {:else}

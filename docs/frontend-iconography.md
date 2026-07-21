@@ -18,6 +18,9 @@ available as a production dependency.
   example `import { UserPlus } from "@lucide/svelte"`.
 - Use an icon component in place of hand-written inline SVG paths. Existing
   component CSS controls its displayed size, color, and stroke weight.
+- The local-user avatar is a supplied static image rather than an interface
+  icon. It is stored unchanged at `static/local-user-avatar.png` and is
+  decorative because the adjacent text already identifies the local user.
 - Give every icon-only control an accessible name on its parent button, then
   mark the decorative icon with `aria-hidden="true"`.
 - Keep text glyphs when they are the content itself, such as `#` channel

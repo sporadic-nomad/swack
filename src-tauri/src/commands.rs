@@ -22,7 +22,8 @@ use crate::{
         PostChannelMessageResponse, RecheckCodexAvailabilityRequest,
         RecheckCodexAvailabilityResponse, RetryAgentJobRequest, RetryAgentJobResponse,
         SetDirectMessageWorkingDirectoryRequest, SetDirectMessageWorkingDirectoryResponse,
-        UpdateAgentUserInstructionsRequest, UpdateAgentUserInstructionsResponse,
+        StopChannelAgentsRequest, StopChannelAgentsResponse, UpdateAgentUserInstructionsRequest,
+        UpdateAgentUserInstructionsResponse,
     },
     events::{
         emit_agent_job_updated_after_commit, emit_agent_session_updated_after_commit,
@@ -321,6 +322,28 @@ pub async fn post_channel_message(
     ChannelService::with_post_commit_dependencies(database.inner(), &app, runtime_manager.inner())
         .post_channel_message(app_state.inner(), request)
         .await
+}
+
+/// Interrupts the automatic agent work currently active in one channel.
+#[tauri::command]
+pub async fn stop_channel_agents(
+    request: StopChannelAgentsRequest,
+    app: AppHandle,
+    database: State<'_, SqlitePool>,
+    runtime_manager: State<'_, RuntimeManager>,
+) -> CommandResult<StopChannelAgentsResponse> {
+    let channel_id = request.channel_id;
+    let response = ChannelService::with_post_commit_dependencies(
+        database.inner(),
+        &app,
+        runtime_manager.inner(),
+    )
+    .stop_channel_agents(request)
+    .await?;
+    let session_ids =
+        crate::repositories::list_channel_agent_session_ids(database.inner(), channel_id).await?;
+    runtime_manager.cancel_agent_sessions(&session_ids).await;
+    Ok(response)
 }
 
 /// Deliberately retries a failed or interrupted delivery through the post-commit service boundary.

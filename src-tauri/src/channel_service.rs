@@ -20,7 +20,7 @@ use crate::{
         ListChannelsRequest, ListChannelsResponse, MessageEventPayload, PostChannelMessageRequest,
         PostChannelMessageResponse, RetryAgentJobRequest, RetryAgentJobResponse,
         SetDirectMessageWorkingDirectoryRequest, SetDirectMessageWorkingDirectoryResponse,
-        Timestamp,
+        StopChannelAgentsRequest, StopChannelAgentsResponse, Timestamp,
     },
     events::{
         AgentJobUpdatedEvent, AgentSessionUpdatedEvent, ChannelEventCreatedEvent,
@@ -634,6 +634,31 @@ impl<'a> ChannelService<'a> {
         })
     }
 
+    /// Interrupts the automatic agent work active at the instant of this call.
+    ///
+    /// Codex availability is intentionally irrelevant here: this changes only
+    /// durable channel/job state, and the command layer reaps matching runtime
+    /// processes after this transaction commits.
+    pub async fn stop_channel_agents(
+        &self,
+        request: StopChannelAgentsRequest,
+    ) -> AppResult<StopChannelAgentsResponse> {
+        let stopped =
+            repositories::stop_channel_agents(self.pool, request.channel_id, Timestamp::now()?)
+                .await?;
+        let mut changes = PostCommitChanges::default();
+        for interruption in stopped.interrupted_turns {
+            changes.record_channel_event(interruption.event);
+            changes.record_job_update(request.channel_id, interruption.job);
+        }
+        for session in stopped.updated_sessions {
+            changes.record_session_update(session);
+        }
+        changes.publish(self.frontend_event_emitter, self.worker_notifier);
+
+        Ok(StopChannelAgentsResponse {})
+    }
+
     /// Deliberately retries one previously failed or interrupted delivery.
     ///
     /// Availability is checked before reading or changing SQLite, so an
@@ -1002,7 +1027,8 @@ mod tests {
         CodexUnavailableReason, CreateDirectMessageRequest, DeleteChannelRequest, EventAuthorType,
         EventPageDirection, EventPageRequest, GetAgentSessionRequest, ListChannelEventsRequest,
         MessageEventPayload, Provider, RetryAgentJobRequest, SanitizedFailure,
-        SetDirectMessageWorkingDirectoryRequest, ToolStartedEventPayload, TurnStartedEventPayload,
+        SetDirectMessageWorkingDirectoryRequest, StopChannelAgentsRequest, ToolStartedEventPayload,
+        TurnStartedEventPayload,
     };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1313,6 +1339,58 @@ mod tests {
                 .channels
                 .len(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_message_uses_normal_delivery_after_current_agent_work_is_interrupted() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let agent = insert_test_agent_user(&pool).await;
+        let service = ChannelService::new(&pool);
+        let channel = service
+            .create_channel(
+                &available_app_state(),
+                CreateChannelRequest {
+                    name: "Project".to_owned(),
+                    working_directory: Some(workspace.to_string_lossy().into_owned()),
+                    agent_user_ids: vec![agent.id],
+                },
+            )
+            .await
+            .expect("channel should create")
+            .channel;
+
+        service
+            .stop_channel_agents(StopChannelAgentsRequest {
+                channel_id: channel.id,
+            })
+            .await
+            .expect("stopping agents should not require Codex availability");
+
+        let delivered = service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "Please continue from here.".to_owned(),
+                    addressed_agent_user_ids: vec![agent.id],
+                },
+            )
+            .await
+            .expect("a new local message should create normal delivery");
+        assert_eq!(delivered.jobs.len(), 1);
+        assert_eq!(
+            service
+                .get_agent_session(GetAgentSessionRequest {
+                    channel_id: channel.id,
+                    agent_user_id: agent.id,
+                })
+                .await
+                .expect("agent session should remain available")
+                .session
+                .status,
+            AgentSessionStatus::Queued
         );
     }
 

@@ -119,6 +119,7 @@ describe("ChannelTranscript", () => {
     expect(screen.getByText(messageEvent.text)).toBeTruthy();
     expect(screen.getByText("Ready to help.")).toBeTruthy();
     expect(document.querySelectorAll("article.message")).toHaveLength(2);
+    expect(document.querySelector('.message-avatar.local-user-avatar img[src="/local-user-avatar.png"]')).toBeTruthy();
     expect(screen.queryByText("Agent turn completed")).toBeNull();
     expect(screen.queryByText("Read file started")).toBeNull();
   });

@@ -246,7 +246,18 @@
       {#each visibleTranscript as event (event.id)}
         <!-- Lifecycle records stay available to the route, but do not interrupt the conversation. -->
         <article class="message">
-          <span class="avatar message-avatar" style={`--avatar: ${eventAvatarColor(event)}`}>{initials(displayAuthor(event))}</span>
+          <span
+            class="avatar message-avatar"
+            class:local-user-avatar={event.author_type === "local_user"}
+            style={`--avatar: ${eventAvatarColor(event)}`}
+            aria-hidden="true"
+          >
+            {#if event.author_type === "local_user"}
+              <img src="/local-user-avatar.png" alt="" />
+            {:else}
+              {initials(displayAuthor(event))}
+            {/if}
+          </span>
           <div class="message-content">
             <div class="message-meta"><strong>{displayAuthor(event)}</strong><time>{formatTime(event.created_at)}</time></div>
             <div class="message-copy">

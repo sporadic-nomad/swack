@@ -375,6 +375,13 @@ pub struct InterruptedAgentTurn {
     pub job: AgentJob,
 }
 
+/// Durable effects of interrupting the current automatic agent work in one channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterruptedChannelAgents {
+    pub interrupted_turns: Vec<InterruptedAgentTurn>,
+    pub updated_sessions: Vec<AgentSession>,
+}
+
 /// The durable outcome of deactivating an agent profile.
 ///
 /// Every active turn is made terminal in the same transaction as the profile
@@ -941,6 +948,131 @@ pub async fn update_direct_message_working_directory(
     })
 }
 
+/// Interrupts automatic agent work that is active at the instant of this call.
+///
+/// The immediate transaction records terminal jobs, interruption events, and
+/// returned-idle sessions together. It does not alter the channel itself, so
+/// later messages, invitations, and retries use their ordinary delivery flow.
+pub async fn stop_channel_agents(
+    pool: &SqlitePool,
+    channel_id: ChannelId,
+    stopped_at: Timestamp,
+) -> AppResult<InterruptedChannelAgents> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+    ensure_channel_exists_in_transaction(&mut transaction, channel_id).await?;
+
+    let rows = sqlx::query(
+        "SELECT agent_jobs.id, agent_jobs.agent_session_id, agent_jobs.delivery_through_seq, \
+                agent_jobs.delivery_reasons, agent_jobs.bootstrap_history_through_seq, \
+                agent_jobs.eligible_at, agent_jobs.status, agent_jobs.attempt_count, \
+                agent_jobs.failure_json, agent_jobs.started_at, agent_jobs.finished_at, \
+                agent_jobs.created_at \
+         FROM agent_jobs \
+         INNER JOIN agent_sessions ON agent_sessions.id = agent_jobs.agent_session_id \
+         WHERE agent_sessions.channel_id = ? \
+           AND agent_jobs.status IN ('queued', 'starting', 'running') \
+         ORDER BY agent_jobs.created_at ASC, agent_jobs.id ASC",
+    )
+    .bind(channel_id.to_string())
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    let active_jobs = rows
+        .iter()
+        .map(decode_agent_job)
+        .collect::<AppResult<Vec<_>>>()?;
+    let interrupted_failure = SanitizedFailure::new(crate::domain::AgentFailureCode::Interrupted);
+    let mut sessions = Vec::new();
+    let mut session_ids = HashSet::new();
+    let mut interrupted_turns = Vec::with_capacity(active_jobs.len());
+
+    for job in active_jobs {
+        if session_ids.insert(job.agent_session_id) {
+            sessions.push(
+                get_agent_session_by_id_in_transaction(&mut transaction, job.agent_session_id)
+                    .await?,
+            );
+        }
+
+        // Terminal jobs always carry a start timestamp, including a queued
+        // delivery that was halted before a provider process was started.
+        let interrupted_started_at = job.started_at.clone().or_else(|| Some(stopped_at.clone()));
+        if !transition_agent_job(
+            &mut transaction,
+            job.id,
+            &AgentJobTransition {
+                expected_status: job.status,
+                next_status: AgentJobStatus::Interrupted,
+                attempt_count: job.attempt_count,
+                failure: Some(interrupted_failure.clone()),
+                started_at: interrupted_started_at.clone(),
+                finished_at: Some(stopped_at.clone()),
+            },
+        )
+        .await?
+        {
+            return Err(AppError::conflict());
+        }
+
+        let event = append_channel_event(
+            &mut transaction,
+            &NewChannelEvent {
+                id: ChannelEventId::new(),
+                channel_id,
+                author_type: EventAuthorType::System,
+                author_agent_user_id: None,
+                payload: ChannelEventPayload::TurnInterrupted(TurnInterruptedEventPayload {
+                    agent_session_id: job.agent_session_id,
+                    agent_job_id: job.id,
+                    delivery_through_seq: job.delivery_through_seq,
+                }),
+                created_at: stopped_at.clone(),
+            },
+        )
+        .await?;
+        interrupted_turns.push(InterruptedAgentTurn {
+            event,
+            job: AgentJob {
+                status: AgentJobStatus::Interrupted,
+                failure: Some(interrupted_failure.clone()),
+                started_at: interrupted_started_at,
+                finished_at: Some(stopped_at.clone()),
+                ..job
+            },
+        });
+    }
+
+    let mut updated_sessions = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        let changed = sqlx::query(
+            "UPDATE agent_sessions SET status = 'idle', updated_at = ? \
+             WHERE id = ? AND status IN ('queued', 'starting', 'running')",
+        )
+        .bind(stopped_at.as_datetime())
+        .bind(session.id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+        if changed.rows_affected() != 1 {
+            return Err(AppError::conflict());
+        }
+        updated_sessions.push(AgentSession {
+            status: AgentSessionStatus::Idle,
+            updated_at: stopped_at.clone(),
+            ..session
+        });
+    }
+
+    transaction.commit().await.map_err(AppError::from)?;
+    Ok(InterruptedChannelAgents {
+        interrupted_turns,
+        updated_sessions,
+    })
+}
+
 /// Returns the sessions that belong to one workspace channel.
 ///
 /// This validates the workspace-channel boundary before a caller cancels its
@@ -973,6 +1105,22 @@ pub async fn list_workspace_channel_agent_session_ids(
         .await
         .map_err(AppError::from)?;
 
+    rows.iter()
+        .map(|row| decode_agent_session_id(row, "id"))
+        .collect()
+}
+
+/// Lists every durable session in one channel so its runtime workers can stop.
+pub async fn list_channel_agent_session_ids(
+    pool: &SqlitePool,
+    channel_id: ChannelId,
+) -> AppResult<Vec<AgentSessionId>> {
+    ensure_channel_exists(pool, channel_id).await?;
+    let rows = sqlx::query("SELECT id FROM agent_sessions WHERE channel_id = ?")
+        .bind(channel_id.to_string())
+        .fetch_all(pool)
+        .await
+        .map_err(AppError::from)?;
     rows.iter()
         .map(|row| decode_agent_session_id(row, "id"))
         .collect()
@@ -6614,6 +6762,166 @@ mod tests {
             .session;
 
         (channel, agent, session)
+    }
+
+    #[tokio::test]
+    async fn stopping_channel_agents_interrupts_current_work_without_pausing_later_delivery() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, _agent, session) = create_invited_session(&pool).await;
+        let mut transaction = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("delivery transaction should begin");
+        let message = append_channel_event(
+            &mut transaction,
+            &local_message_event(channel.id, "Please investigate this.", 3),
+        )
+        .await
+        .expect("message should append");
+        let deliveries = append_activity_and_coalesce_deliveries(
+            &mut transaction,
+            &message,
+            DeliveryReason::Messages,
+            &timestamp(3),
+            None,
+            None,
+        )
+        .await
+        .expect("message should queue agent delivery");
+        assert_eq!(deliveries.len(), 1);
+        transaction
+            .commit()
+            .await
+            .expect("delivery transaction should commit");
+        let claimed = claim_oldest_queued_agent_job(&pool, session.id, timestamp(6))
+            .await
+            .expect("job should claim")
+            .expect("queued job should exist");
+        let running = mark_claimed_agent_job_running(&pool, claimed, timestamp(7))
+            .await
+            .expect("job should begin running")
+            .expect("running claim should remain current");
+
+        let interruption = stop_channel_agents(&pool, channel.id, timestamp(8))
+            .await
+            .expect("channel agents should stop");
+
+        assert_eq!(interruption.interrupted_turns.len(), 1);
+        assert_eq!(interruption.interrupted_turns[0].job.id, running.job.id);
+        assert_eq!(
+            interruption.interrupted_turns[0].job.status,
+            AgentJobStatus::Interrupted
+        );
+        assert_eq!(
+            interruption.interrupted_turns[0].job.failure,
+            Some(SanitizedFailure::new(AgentFailureCode::Interrupted))
+        );
+        assert_eq!(interruption.updated_sessions.len(), 1);
+        assert_eq!(
+            interruption.updated_sessions[0].status,
+            AgentSessionStatus::Idle
+        );
+        assert_eq!(
+            get_agent_job(&pool, running.job.id)
+                .await
+                .expect("interrupted job should remain readable")
+                .status,
+            AgentJobStatus::Interrupted
+        );
+        assert_eq!(
+            get_agent_session_by_id(&pool, session.id)
+                .await
+                .expect("session should remain readable")
+                .status,
+            AgentSessionStatus::Idle
+        );
+
+        let mut transaction = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("later delivery transaction should begin");
+        let follow_up = append_channel_event(
+            &mut transaction,
+            &local_message_event(channel.id, "Please continue with the next task.", 9),
+        )
+        .await
+        .expect("follow-up activity should append to the transcript");
+        let deliveries = append_activity_and_coalesce_deliveries(
+            &mut transaction,
+            &follow_up,
+            DeliveryReason::Messages,
+            &timestamp(9),
+            None,
+            None,
+        )
+        .await
+        .expect("a one-shot stop must not suppress later delivery");
+        transaction
+            .commit()
+            .await
+            .expect("later delivery transaction should commit");
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].job.agent_session_id, session.id);
+        assert_eq!(deliveries[0].job.delivery_through_seq, follow_up.seq);
+        assert_eq!(deliveries[0].job.bootstrap_history_through_seq, None);
+        assert_eq!(
+            list_queued_agent_jobs(&pool, session.id)
+                .await
+                .expect("queued work should remain readable")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_agent_work_does_not_drop_a_later_join_bootstrap_boundary() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, _existing_agent, _existing_session) = create_invited_session(&pool).await;
+        let historical_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "Review this before joining.", 3),
+        )
+        .await
+        .expect("historical message should append");
+
+        stop_channel_agents(&pool, channel.id, timestamp(4))
+            .await
+            .expect("an empty one-shot stop should still validate the channel");
+
+        let joining_agent = agent_user("Joining agent", 5);
+        insert_agent_user(&pool, &joining_agent)
+            .await
+            .expect("joining agent should insert");
+        let joining_session =
+            invite_agent_to_channel(&pool, &invitation(channel.id, joining_agent.id, 6))
+                .await
+                .expect("joining membership should persist")
+                .session;
+        let joined = append_member_joined_activity(
+            &pool,
+            channel.id,
+            joining_agent.id,
+            joining_session.id,
+            timestamp(7),
+        )
+        .await
+        .expect("joining activity should create bootstrap work after a stop");
+
+        let joining_delivery = joined
+            .jobs
+            .iter()
+            .find(|job| job.agent_session_id == joining_session.id)
+            .expect("joining session should receive its bootstrap delivery");
+        assert_eq!(
+            joining_delivery.delivery_reasons,
+            DeliveryReasons::single(DeliveryReason::Joined)
+        );
+        assert_eq!(
+            joining_delivery.bootstrap_history_through_seq,
+            Some(historical_message.seq),
+            "pre-invitation messages remain historical rather than becoming new activity"
+        );
+        assert_eq!(joining_delivery.delivery_through_seq, joined.event.seq);
     }
 
     fn local_message_event(

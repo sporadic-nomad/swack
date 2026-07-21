@@ -16,7 +16,6 @@
     agentAvatarColors?: AgentAvatarColors;
     selectedChannelId: string | null;
     isLoadingWorkspace: boolean;
-    codexAvailable: boolean;
     sidebarWidth: number;
     sidebarMinWidth: number;
     sidebarMaxWidth: number;
@@ -44,7 +43,6 @@
     agentAvatarColors = {},
     selectedChannelId,
     isLoadingWorkspace,
-    codexAvailable,
     sidebarWidth,
     sidebarMinWidth,
     sidebarMaxWidth,
@@ -414,7 +412,7 @@
       {#if directMessagesExpanded}
         <div class="direct-message-list" id="direct-message-list">
           <div class="dm current">
-            <span class="avatar tiny" style="--avatar: #3d76ef">YO</span>You
+            <span class="avatar tiny local-user-avatar" aria-hidden="true"><img src="/local-user-avatar.png" alt="" /></span>You
           </div>
           {#each agentUsers as agentUser (agentUser.id)}
             {@const directMessage = directMessages.find(({ agent_user }) => agent_user.id === agentUser.id)}
@@ -476,15 +474,6 @@
         </div>
       {/if}
     </section>
-  </div>
-
-  <!-- Local-user identity and current dispatch availability. -->
-  <div class="profile-row">
-    <button class="profile-button">
-      <span class="avatar profile-avatar" style="--avatar: #3d76ef">YO</span>
-      <span class="profile-copy"><strong>You</strong><small>{codexAvailable ? "Codex ready" : "Read-only"}</small></span>
-      <ChevronDown aria-hidden="true" />
-    </button>
   </div>
 
   <!-- Pointer and keyboard resize control for the desktop navigation column. -->

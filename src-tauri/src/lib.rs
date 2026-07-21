@@ -168,6 +168,7 @@ pub fn run() {
             commands::get_agent_session,
             commands::invite_agent_to_channel,
             commands::post_channel_message,
+            commands::stop_channel_agents,
             commands::retry_agent_job
         ])
         .build(tauri::generate_context!())

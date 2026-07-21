@@ -257,6 +257,8 @@ export type GetChannelUnreadCountRequest = { channel_id: Uuid; after_seq: number
 export type GetChannelUnreadCountResponse = { unread_count: number };
 export type PostChannelMessageRequest = { channel_id: Uuid; text: string; addressed_agent_user_ids: Uuid[] };
 export type PostChannelMessageResponse = { event: ChannelEvent; jobs: AgentJob[] };
+export type StopChannelAgentsRequest = { channel_id: Uuid };
+export type StopChannelAgentsResponse = Record<string, never>;
 export type GetAgentSessionRequest = { channel_id: Uuid; agent_user_id: Uuid };
 export type GetAgentSessionResponse = { session: AgentSession };
 export type RetryAgentJobRequest = { job_id: Uuid };
@@ -469,6 +471,7 @@ export const tauriClient = {
   getAgentSession: (request: GetAgentSessionRequest) => invokeCommand<GetAgentSessionRequest, GetAgentSessionResponse>("get_agent_session", request),
   inviteAgentToChannel: (request: InviteAgentToChannelRequest) => invokeCommand<InviteAgentToChannelRequest, InviteAgentToChannelResponse>("invite_agent_to_channel", request),
   postChannelMessage: (request: PostChannelMessageRequest) => invokeCommand<PostChannelMessageRequest, PostChannelMessageResponse>("post_channel_message", request),
+  stopChannelAgents: (request: StopChannelAgentsRequest) => invokeCommand<StopChannelAgentsRequest, StopChannelAgentsResponse>("stop_channel_agents", request),
   retryAgentJob: (request: RetryAgentJobRequest) => invokeCommand<RetryAgentJobRequest, RetryAgentJobResponse>("retry_agent_job", request)
 };
 

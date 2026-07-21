@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Plus, SendHorizontal, Smile } from "@lucide/svelte";
+  import { Plus, SendHorizontal, Smile, Square } from "@lucide/svelte";
   import { tick } from "svelte";
   import type { ChannelMemberSummary } from "$lib/tauri-client";
   import { colorFor, initials, type AgentAvatarColors } from "./chat-ui";
@@ -28,7 +28,9 @@
     directMessageAgentUserId: string | null;
     canDispatch: boolean;
     codexAvailable: boolean;
+    isStoppingAgents: boolean;
     onSend: (text: string, addressedAgentUserIds: string[]) => Promise<boolean>;
+    onStopAgents: () => Promise<boolean>;
   };
 
   let {
@@ -39,7 +41,9 @@
     directMessageAgentUserId,
     canDispatch,
     codexAvailable,
-    onSend
+    isStoppingAgents,
+    onSend,
+    onStopAgents
   }: Props = $props();
 
   // Draft and keyboard-navigation state belong here because they are purely
@@ -450,6 +454,12 @@
     }
   }
 
+  async function stopAgents() {
+    if (isStoppingAgents) return;
+    showEmojiPicker = false;
+    await onStopAgents();
+  }
+
   function handleKeydown(event: KeyboardEvent) {
     if (event.key === "Escape" && showEmojiPicker) {
       event.preventDefault();
@@ -511,6 +521,18 @@
           <button type="button" class="format-action format-italic" onclick={() => void applyTextFormat("italic")} onmousedown={(event) => event.preventDefault()} aria-label="Italic" aria-pressed={isFormatActive("italic")} disabled={!canSend} title="Italic (⌘I)">I</button>
           <button type="button" class="format-action format-underline" onclick={() => void applyTextFormat("underline")} onmousedown={(event) => event.preventDefault()} aria-label="Underline" aria-pressed={isFormatActive("underline")} disabled={!canSend} title="Underline (⌘U)">U</button>
           <button type="button" class="format-action format-strikethrough" onclick={() => void applyTextFormat("strikethrough")} onmousedown={(event) => event.preventDefault()} aria-label="Strikethrough" aria-pressed={isFormatActive("strikethrough")} disabled={!canSend} title="Strikethrough (⌘⇧X)">S</button>
+          <span class="composer-format-spacer"></span>
+          <button
+            type="button"
+            class="stop-agents-button"
+            onclick={() => void stopAgents()}
+            disabled={isStoppingAgents}
+            aria-label="Stop agents"
+            title="Stop agents that are responding in this conversation"
+          >
+            <Square aria-hidden="true" />
+            <span>{isStoppingAgents ? "Stopping agents…" : "Stop agents"}</span>
+          </button>
         </div>
       {/if}
       <div class="composer-input-layer">

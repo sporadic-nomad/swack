@@ -37,7 +37,6 @@ describe("ChatSidebar", () => {
         }],
         selectedChannelId: null,
         isLoadingWorkspace: false,
-        codexAvailable: false,
         sidebarWidth: 252,
         sidebarMinWidth: 200,
         sidebarMaxWidth: 480,
@@ -68,6 +67,8 @@ describe("ChatSidebar", () => {
     expect(control.compareDocumentPosition(directAgent) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(unreadBadge.classList.contains("unread")).toBe(true);
     expect(screen.queryByRole("button", { name: "Open workspace menu" })).toBeNull();
+    expect(document.querySelectorAll('.local-user-avatar img[src="/local-user-avatar.png"]')).toHaveLength(1);
+    expect(screen.queryByText("YO")).toBeNull();
 
     await fireEvent.click(channelControl);
     expect(onOpenCreateChannel).toHaveBeenCalledOnce();
@@ -153,7 +154,6 @@ describe("ChatSidebar", () => {
         agentUsers: [],
         selectedChannelId: null,
         isLoadingWorkspace: false,
-        codexAvailable: false,
         sidebarWidth: 252,
         sidebarMinWidth: 200,
         sidebarMaxWidth: 480,
@@ -225,7 +225,6 @@ describe("ChatSidebar", () => {
         }],
         selectedChannelId: null,
         isLoadingWorkspace: false,
-        codexAvailable: true,
         sidebarWidth: 252,
         sidebarMinWidth: 200,
         sidebarMaxWidth: 480,
