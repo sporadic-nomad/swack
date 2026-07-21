@@ -164,7 +164,7 @@
       autocomplete="off"
       aria-describedby="create-agent-role-summary-help"
     />
-    <small id="create-agent-role-summary-help">A short, public description shown to collaborators. Persona instructions remain private.</small>
+    <p id="create-agent-role-summary-help" class="form-hint">A short, public description shown to collaborators. Persona instructions remain private.</p>
 
     <label for="create-agent-instructions">Persona instructions</label>
     <textarea
