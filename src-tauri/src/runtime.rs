@@ -73,6 +73,26 @@ struct WorkerDependencies {
     pool: SqlitePool,
     adapter: Arc<dyn CodingAgentAdapter>,
     frontend_event_emitter: Arc<dyn FrontendEventEmitter>,
+    clock: Arc<dyn RuntimeClock>,
+}
+
+/// Supplies the wall-clock timestamps written to durable runtime records.
+///
+/// Tokio owns waiting, but queue eligibility is persisted in UTC. Keeping this
+/// small boundary separate lets runtime tests advance that durable clock and
+/// wake a worker without relying on wall-clock sleeps.
+trait RuntimeClock: Send + Sync {
+    /// Returns the current timestamp used for one durable runtime operation.
+    fn now(&self) -> AppResult<Timestamp>;
+}
+
+/// The production clock delegates to the validated system UTC timestamp.
+struct SystemRuntimeClock;
+
+impl RuntimeClock for SystemRuntimeClock {
+    fn now(&self) -> AppResult<Timestamp> {
+        Timestamp::now()
+    }
 }
 
 /// All process-local runtime ownership. No durable data belongs here.
@@ -125,16 +145,43 @@ impl RuntimeManager {
         adapter: Arc<dyn CodingAgentAdapter>,
         frontend_event_emitter: Arc<dyn FrontendEventEmitter>,
     ) -> Self {
+        Self::with_clock(
+            pool,
+            adapter,
+            frontend_event_emitter,
+            Arc::new(SystemRuntimeClock),
+        )
+    }
+
+    /// Creates a runtime with an explicit UTC clock.
+    fn with_clock(
+        pool: SqlitePool,
+        adapter: Arc<dyn CodingAgentAdapter>,
+        frontend_event_emitter: Arc<dyn FrontendEventEmitter>,
+        clock: Arc<dyn RuntimeClock>,
+    ) -> Self {
         Self {
             inner: Arc::new(RuntimeInner {
                 dependencies: WorkerDependencies {
                     pool,
                     adapter,
                     frontend_event_emitter,
+                    clock,
                 },
                 state: Mutex::new(RuntimeState::default()),
             }),
         }
+    }
+
+    /// Creates a runtime whose durable clock is controlled by a test.
+    #[cfg(test)]
+    fn new_with_clock(
+        pool: SqlitePool,
+        adapter: Arc<dyn CodingAgentAdapter>,
+        frontend_event_emitter: Arc<dyn FrontendEventEmitter>,
+        clock: Arc<dyn RuntimeClock>,
+    ) -> Self {
+        Self::with_clock(pool, adapter, frontend_event_emitter, clock)
     }
 
     /// Returns the number of in-memory worker slots currently owned.
@@ -321,7 +368,7 @@ async fn worker_loop(
         if !worker_is_current(&inner, worker) {
             return;
         }
-        let claim = match claim_next_job(&dependencies.pool, worker.agent_session_id).await {
+        let claim = match claim_next_job(&dependencies, worker.agent_session_id).await {
             Ok(claim) => claim,
             Err(error) => {
                 tracing::warn!(
@@ -336,7 +383,7 @@ async fn worker_loop(
 
         let Some(claim) = claim else {
             if wait_for_deadline_or_wake(
-                &dependencies.pool,
+                &dependencies,
                 &inner,
                 worker,
                 &mut observed_wake_generation,
@@ -352,7 +399,7 @@ async fn worker_loop(
             return;
         }
         publish_lifecycle_update(&dependencies, &claim);
-        let Some(claim) = mark_claim_running(&dependencies.pool, claim).await else {
+        let Some(claim) = mark_claim_running(&dependencies, claim).await else {
             remove_worker(&inner, worker).await;
             return;
         };
@@ -391,13 +438,13 @@ async fn worker_loop(
 /// coalesced wake. SQLite is always reread after either path: a wake may have
 /// extended the deadline, and the eligible claim remains the final guard.
 async fn wait_for_deadline_or_wake(
-    pool: &SqlitePool,
+    dependencies: &WorkerDependencies,
     inner: &Weak<RuntimeInner>,
     worker: WorkerIdentity,
     observed_wake_generation: &mut u64,
 ) -> bool {
     let deadline = match repositories::earliest_queued_delivery_deadline(
-        pool,
+        &dependencies.pool,
         worker.agent_session_id,
     )
     .await
@@ -408,7 +455,7 @@ async fn wait_for_deadline_or_wake(
     let Some(deadline) = deadline else {
         return exit_or_recheck_after_idle(inner, worker, observed_wake_generation);
     };
-    let now = match Timestamp::now() {
+    let now = match dependencies.clock.now() {
         Ok(now) => now,
         Err(_) => return true,
     };
@@ -449,14 +496,28 @@ async fn wait_for_deadline_or_wake(
 }
 
 async fn claim_next_job(
-    pool: &SqlitePool,
+    dependencies: &WorkerDependencies,
     agent_session_id: AgentSessionId,
 ) -> AppResult<Option<ClaimedAgentJob>> {
-    repositories::claim_oldest_queued_agent_job(pool, agent_session_id, Timestamp::now()?).await
+    repositories::claim_oldest_queued_agent_job(
+        &dependencies.pool,
+        agent_session_id,
+        dependencies.clock.now()?,
+    )
+    .await
 }
 
-async fn mark_claim_running(pool: &SqlitePool, claim: ClaimedAgentJob) -> Option<ClaimedAgentJob> {
-    match repositories::mark_claimed_agent_job_running(pool, claim, Timestamp::now().ok()?).await {
+async fn mark_claim_running(
+    dependencies: &WorkerDependencies,
+    claim: ClaimedAgentJob,
+) -> Option<ClaimedAgentJob> {
+    match repositories::mark_claimed_agent_job_running(
+        &dependencies.pool,
+        claim,
+        dependencies.clock.now().ok()?,
+    )
+    .await
+    {
         Ok(claim) => claim,
         Err(error) => {
             tracing::warn!(error_code = ?error.code, "Unable to mark claimed agent job running");
@@ -565,7 +626,7 @@ async fn invoke_adapter(
                 let rebuilt = match repositories::rebuild_running_agent_session(
                     &dependencies.pool,
                     &claim,
-                    Timestamp::now()?,
+                    dependencies.clock.now()?,
                 )
                 .await
                 {
@@ -612,7 +673,7 @@ async fn invoke_adapter_attempt(
             &dependencies.pool,
             claim,
             None,
-            Timestamp::now()?,
+            dependencies.clock.now()?,
         )
         .await
         {
@@ -748,7 +809,7 @@ async fn invoke_adapter_attempt(
                                 expected_last_delivered_seq,
                                 highest_delivered_message_seq,
                                 claim.job.delivery_through_seq,
-                                Timestamp::now()?,
+                                dependencies.clock.now()?,
                             ).await {
                                 Ok(accepted) => {
                                     if let Some(accepted) = accepted {
@@ -907,7 +968,7 @@ async fn invoke_adapter_attempt(
             &dependencies.pool,
             &claim,
             turn_result.provider_session_id,
-            Timestamp::now()?,
+            dependencies.clock.now()?,
         )
         .await
         {
@@ -936,7 +997,7 @@ async fn invoke_adapter_attempt(
         &claim,
         final_text,
         provider_session_id.clone(),
-        Timestamp::now()?,
+        dependencies.clock.now()?,
     )
     .await
     {
@@ -995,7 +1056,7 @@ async fn invoke_adapter_attempt(
                     &dependencies.pool,
                     claim,
                     provider_session_id,
-                    Timestamp::now()?,
+                    dependencies.clock.now()?,
                 )
                 .await
                 {
@@ -1110,7 +1171,7 @@ async fn persist_tool_lifecycle(
         &dependencies.pool,
         claim,
         lifecycle,
-        Timestamp::now()?,
+        dependencies.clock.now()?,
     )
     .await?;
     let _ = dependencies
@@ -1129,7 +1190,7 @@ async fn persist_turn_failure(
         &dependencies.pool,
         claim,
         SanitizedFailure::new(failure_code),
-        Timestamp::now()?,
+        dependencies.clock.now()?,
     )
     .await?;
     let _ = dependencies
@@ -1462,6 +1523,67 @@ mod tests {
         }
     }
 
+    /// A test-owned UTC clock advanced only by a test's explicit wake steps.
+    ///
+    /// Delivery eligibility is durable UTC data rather than Tokio time. The
+    /// observation signal lets a test wait until a worker has reread it
+    /// without sleeping for a host-dependent interval.
+    struct ControlledRuntimeClock {
+        now: Mutex<Timestamp>,
+        observations: AtomicUsize,
+        observed: Notify,
+    }
+
+    impl ControlledRuntimeClock {
+        fn new(now: Timestamp) -> Self {
+            Self {
+                now: Mutex::new(now),
+                observations: AtomicUsize::new(0),
+                observed: Notify::new(),
+            }
+        }
+
+        fn current(&self) -> Timestamp {
+            self.now
+                .lock()
+                .expect("test clock lock should not be poisoned")
+                .clone()
+        }
+
+        fn advance(&self, duration: Duration) {
+            let duration =
+                chrono::Duration::from_std(duration).expect("test duration should fit in Chrono");
+            let mut now = self
+                .now
+                .lock()
+                .expect("test clock lock should not be poisoned");
+            *now = Timestamp::try_from(*now.as_datetime() + duration)
+                .expect("advanced test timestamp should remain persistable");
+        }
+
+        async fn wait_for_observations(&self, expected: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let notified = self.observed.notified();
+                    if self.observations.load(Ordering::SeqCst) >= expected {
+                        return;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("the worker should read the controlled clock");
+        }
+    }
+
+    impl RuntimeClock for ControlledRuntimeClock {
+        fn now(&self) -> AppResult<Timestamp> {
+            self.observations.fetch_add(1, Ordering::SeqCst);
+            self.observed.notify_waiters();
+            Ok(self.current())
+        }
+    }
+
     struct BlockingAdapter {
         calls: Mutex<Vec<AgentSessionId>>,
         started: Arc<Notify>,
@@ -1763,16 +1885,17 @@ mod tests {
             fixture.session.id,
             release_receiver,
         )])));
-        let runtime = RuntimeManager::new(
+        let clock = Arc::new(ControlledRuntimeClock::new(Timestamp::now().unwrap()));
+        let runtime = RuntimeManager::new_with_clock(
             fixture.pool.clone(),
             adapter.clone(),
             Arc::new(RecordingEmitter::default()),
+            clock.clone(),
         );
         let job = fixture.queue_job(fixture.session.id, 1).await;
-        let initial_deadline = Timestamp::try_from(
-            *Timestamp::now().unwrap().as_datetime() + chrono::Duration::milliseconds(300),
-        )
-        .unwrap();
+        let initial_deadline =
+            Timestamp::try_from(*clock.current().as_datetime() + chrono::Duration::seconds(30))
+                .unwrap();
         sqlx::query("UPDATE agent_jobs SET eligible_at = ? WHERE id = ?")
             .bind(initial_deadline.as_datetime())
             .bind(job.id.to_string())
@@ -1782,14 +1905,14 @@ mod tests {
 
         runtime.notify_session_has_queued_job(fixture.session.id);
         wait_for_worker_count(&runtime, 1).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        clock.wait_for_observations(2).await;
 
         // This mirrors a new activity transaction extending the quiet window
         // and then sending its post-commit wake to the existing worker.
-        let extended_deadline = Timestamp::try_from(
-            *Timestamp::now().unwrap().as_datetime() + chrono::Duration::milliseconds(500),
-        )
-        .unwrap();
+        clock.advance(Duration::from_secs(10));
+        let extended_deadline =
+            Timestamp::try_from(*clock.current().as_datetime() + chrono::Duration::seconds(60))
+                .unwrap();
         sqlx::query("UPDATE agent_jobs SET eligible_at = ? WHERE id = ?")
             .bind(extended_deadline.as_datetime())
             .bind(job.id.to_string())
@@ -1797,15 +1920,21 @@ mod tests {
             .await
             .unwrap();
         runtime.notify_session_has_queued_job(fixture.session.id);
+        clock.wait_for_observations(4).await;
 
-        // The initial deadline passes during this interval. A worker that did
-        // not reread the changed row would already have invoked the adapter.
-        tokio::time::sleep(Duration::from_millis(280)).await;
+        // Advance the durable clock past the original deadline, then wake the
+        // worker so it rereads SQLite. A worker that retained the old deadline
+        // would invoke the provider here. No host-time wait is involved.
+        clock.advance(Duration::from_secs(20));
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        clock.wait_for_observations(6).await;
         assert!(
             adapter.calls.lock().unwrap().is_empty(),
             "the provider must wait for the extended durable deadline"
         );
 
+        clock.advance(Duration::from_secs(40));
+        runtime.notify_session_has_queued_job(fixture.session.id);
         adapter.wait_for_calls(1).await;
         release_sender
             .send(())
