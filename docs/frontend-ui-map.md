@@ -25,13 +25,14 @@ from local rendering and interaction concerns.
 
 | Component | Owns | Receives from the route |
 | --- | --- | --- |
-| `ChatSidebar.svelte` | Workspace and direct-message navigation, local channel/direct-message section collapse state, Home welcome reset, unread agent-message badges, accessible channel and agent creation entries, workspace-channel and agent context menus, a keyboard-operable desktop resize control, and compact-width navigation layout. | Channel/direct-message/agent summaries, device-local unread counts, the local sidebar width, and selection/create-channel/create-agent/direct-message/delete-agent/delete-channel/resize callbacks. |
+| `ChatSidebar.svelte` | Workspace and direct-message navigation, local channel/direct-message section collapse state, Home welcome reset, unread agent-message badges, accessible channel and agent creation entries, a hover-revealed agent-instructions edit control, workspace-channel and agent context menus, a keyboard-operable desktop resize control, and compact-width navigation layout. | Channel/direct-message/agent summaries, device-local unread counts, the local sidebar width, and selection/create-channel/create-agent/direct-message/edit-agent/delete-agent/delete-channel/resize callbacks. |
 | `ChannelHeader.svelte` | Conversation title, availability indicator, channel invitation, direct-message working-context folder picker, and panel controls. | Selected-channel summary, direct-message identity, availability snapshot, and callbacks. |
 | `ChannelTranscript.svelte` | Rendering canonical chat messages and portable inline formatting, already-validated live output, and transient agent-working indicators while omitting runtime lifecycle records; it scrolls to the bottom after a successful local post. | Read-only transcript and activity data plus load/recheck callbacks and a one-shot local-post scroll request. |
 | `MessageComposer.svelte` | Rich-text draft editing, inline-format controls, mention-menu selection, keyboard navigation, resolved-mention highlighting, and mention-to-agent-ID resolution. | Invited members, direct-message forced target, dispatch state, and one typed submit callback. |
 | `MembersPanel.svelte` | Invited-agent identity and current session-status presentation. | Member and session data plus a close callback. |
 | `WelcomeScreen.svelte` | The unselected workspace landing state with setup actions. | Workspace loading/error state and create-channel/create-agent callbacks. |
-| `CreateAgentDialog.svelte` | Local immutable-persona fields, the fixed model selector, offline advisory, instructions-file loading, and native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
+| `CreateAgentDialog.svelte` | Local persona fields, the fixed model selector, offline advisory, instructions-file loading, and native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
+| `EditAgentInstructionsDialog.svelte` | The focused private-instructions edit form and native dialog synchronization. | Bound agent summary, route-loaded private text, route-owned request/error state, and typed close/save callbacks. |
 | `CreateChannelDialog.svelte` | Local channel name and Codex working-context fields, a native folder picker, and a name-filtered multi-select list of initial agents, plus native dialog synchronization. | Availability, active agent summaries, route-owned creation/error state, and typed close/create callbacks. |
 | `DeleteChannelDialog.svelte` | Focused irreversible-deletion confirmation for one workspace channel. | Bound channel summary, route-owned deletion/error state, and typed close/delete callbacks. |
 | `DeleteAgentDialog.svelte` | Focused deactivation confirmation for one agent profile; deletion interrupts any active turns. | Bound agent profile, route-owned deletion/error state, and typed close/delete callbacks. |
@@ -82,8 +83,8 @@ the channel, transcript, member list, session, or job data.
 
 An action's availability behavior is part of its command contract. In
 particular, `CreateAgentDialog` shows an advisory but remains enabled when
-Codex is unavailable because `create_agent_user` persists only an immutable
-profile; channel creation, direct-message creation, and invitations remain
+Codex is unavailable because `create_agent_user` persists only a profile; the
+focused private-instructions editor is also available offline. Channel creation, direct-message creation, and invitations remain
 unavailable in that state. The direct-message header's working-context picker
 is also available offline because it only changes saved configuration and does
 not wake or interrupt a provider process.
@@ -129,7 +130,10 @@ when a required reply is intended.
 
 `CreateAgentDialog.svelte` requires a public role summary (160-character UI
 cap). `MembersPanel.svelte` and `InviteAgentDialog.svelte` display that public
-summary but never private instructions. `MessageComposer.svelte` records
+summary but never private instructions. `EditAgentInstructionsDialog.svelte`
+receives private text only after the route explicitly loads the selected active
+profile; a sidebar pencil appears on hover and is revealed by keyboard focus.
+`MessageComposer.svelte` records
 resolved IDs as addresses: every invited agent receives workspace activity,
 while an `@` address requires a visible reply. `ChannelTranscript.svelte`
 renders only canonical messages and highlights addresses from durable ID

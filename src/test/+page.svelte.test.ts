@@ -10,6 +10,8 @@ const clientMocks = vi.hoisted(() => ({
   getChannelUnreadCount: vi.fn(),
   getAgentSession: vi.fn(),
   createAgentUser: vi.fn(),
+  getAgentUserInstructions: vi.fn(),
+  updateAgentUserInstructions: vi.fn(),
   createChannel: vi.fn(),
   deleteAgentUser: vi.fn(),
   deleteChannel: vi.fn(),
@@ -34,6 +36,8 @@ vi.mock("$lib/tauri-client", async (importOriginal) => {
       getChannelUnreadCount: clientMocks.getChannelUnreadCount,
       getAgentSession: clientMocks.getAgentSession,
       createAgentUser: clientMocks.createAgentUser,
+      getAgentUserInstructions: clientMocks.getAgentUserInstructions,
+      updateAgentUserInstructions: clientMocks.updateAgentUserInstructions,
       createChannel: clientMocks.createChannel,
       deleteAgentUser: clientMocks.deleteAgentUser,
       deleteChannel: clientMocks.deleteChannel,
@@ -228,6 +232,31 @@ describe("the workspace route", () => {
 
     const confirmation = await screen.findByRole("dialog", { name: "Delete Atlas?" });
     expect(confirmation).toHaveProperty("open", true);
+  });
+
+  it("edits an agent's private instructions from the sidebar control", async () => {
+    clientMocks.listChannels.mockResolvedValue({ channels: [], direct_messages: [] });
+    clientMocks.listAgentUsers.mockResolvedValue({ agent_users: [agent] });
+    clientMocks.getAgentUserInstructions.mockResolvedValue({
+      instructions: "Review changes carefully."
+    });
+    clientMocks.updateAgentUserInstructions.mockResolvedValue({ agent_user_id: agent.id });
+
+    render(Page);
+
+    await fireEvent.click(await screen.findByRole("button", { name: "Edit Atlas instructions" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit Atlas instructions" });
+    const instructions = await screen.findByLabelText("Agent instructions") as HTMLTextAreaElement;
+    expect(instructions.value).toBe("Review changes carefully.");
+
+    await fireEvent.input(instructions, { target: { value: "Focus on tests first." } });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Save instructions" }));
+
+    await waitFor(() => expect(clientMocks.updateAgentUserInstructions).toHaveBeenCalledWith({
+      agent_user_id: agent.id,
+      instructions: "Focus on tests first."
+    }));
+    expect(screen.queryByRole("dialog", { name: "Edit Atlas instructions" })).toBeNull();
   });
 
   it("opens a channel confirmation from the sidebar action menu", async () => {

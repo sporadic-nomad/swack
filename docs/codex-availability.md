@@ -39,7 +39,7 @@ posting, and job retry use that gate; list and transcript-read operations remain
 allowed because they do not depend on the provider executable.
 
 `create_agent_user` is the narrow exception. It validates and persists an
-immutable profile without starting Codex or creating a membership, session, or
+profile without starting Codex or creating a membership, session, or
 job, so it remains allowed while Codex is unavailable. Its model is restricted
 to the release-managed catalogue `gpt-5.6-luna`, `gpt-5.6-terra`, and
 `gpt-5.6-sol`. Availability checks intentionally verify only `codex --version`,

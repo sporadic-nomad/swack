@@ -130,7 +130,7 @@ in flight.
 
 Agent-profile creation is the deliberate availability exception. When Codex is
 unavailable, the dialog presents an advisory but leaves the form enabled: the
-typed command persists only an immutable profile and does not start Codex or
+typed command persists only a profile and does not start Codex or
 make runnable channel state. On success, the route first invalidates all
 workspace reads that began before the write, appends the returned canonical
 agent to `agentUsers`, and starts a non-blocking successor workspace read. This
@@ -138,6 +138,15 @@ ordering prevents a late `list_agent_users` response from erasing the new
 sidebar entry while the successor read remains responsible for clearing the
 loading state. The dialog resets and closes after that successful result; a
 safe failure instead leaves it open with its entered values for correction.
+
+Each full-width sidebar agent entry also reveals an accessible pencil control
+on hover or keyboard focus. It opens `EditAgentInstructionsDialog`, whose
+route-owned read loads only that active profile's private instructions. The
+editor retains its draft on a safe validation failure and never adds those
+instructions to `agentUsers`, channel summaries, or frontend events. Saving is
+also available while Codex is unavailable because it changes only durable
+profile text; the saved version is used when a future provider session
+bootstraps.
 
 The sidebar's accessible **Create channel** control sits beside the **Channels**
 heading and opens a focused `CreateChannelDialog`. Its availability-gated form

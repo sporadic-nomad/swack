@@ -115,7 +115,7 @@
   <div class="setup-heading">
     <div>
       <h2 id="create-agent-title">Create agent</h2>
-      <p>Create an immutable agent persona for use in your workspace.</p>
+      <p>Create an agent persona for use in your workspace.</p>
     </div>
     <button
       class="close-setup"

@@ -154,6 +154,8 @@ pub fn run() {
             commands::recheck_codex_availability,
             commands::create_agent_user,
             commands::list_agent_users,
+            commands::get_agent_user_instructions,
+            commands::update_agent_user_instructions,
             commands::delete_agent_user,
             commands::create_channel,
             commands::delete_channel,

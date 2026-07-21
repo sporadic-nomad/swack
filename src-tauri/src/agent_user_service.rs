@@ -1,4 +1,4 @@
-//! Immutable agent-user workflows that validate requests before durable writes.
+//! Agent-user workflows that validate requests before durable writes.
 
 use sqlx::SqlitePool;
 
@@ -6,12 +6,14 @@ use crate::{
     domain::{
         AgentUser, AgentUserId, AppError, AppResult, CreateAgentUserRequest,
         CreateAgentUserResponse, DeleteAgentUserRequest, DeleteAgentUserResponse,
-        ListAgentUsersRequest, ListAgentUsersResponse, Provider, Timestamp,
+        GetAgentUserInstructionsRequest, GetAgentUserInstructionsResponse, ListAgentUsersRequest,
+        ListAgentUsersResponse, Provider, Timestamp, UpdateAgentUserInstructionsRequest,
+        UpdateAgentUserInstructionsResponse,
     },
     repositories,
 };
 
-/// Bound immutable fields before they reach SQLite or a rendered provider prompt.
+/// Bound profile fields before they reach SQLite or a rendered provider prompt.
 pub(crate) const MAX_AGENT_USER_DISPLAY_NAME_LENGTH: usize = 160;
 pub(crate) const MAX_AGENT_USER_MODEL_LENGTH: usize = 256;
 /// Maximum UTF-8 byte length for a public agent coordination role.
@@ -20,7 +22,7 @@ pub(crate) const MAX_AGENT_USER_INSTRUCTIONS_LENGTH: usize = 32_000;
 
 const SUPPORTED_AGENT_USER_MODELS: [&str; 3] = ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"];
 
-/// Application service for reusable, immutable V1 Codex agent users.
+/// Application service for reusable Codex agent users.
 ///
 /// The service owns the fixed model policy, request validation, and
 /// server-assigned values. SQL remains in [`repositories`].
@@ -43,7 +45,7 @@ impl<'a> AgentUserService<'a> {
         Self { pool }
     }
 
-    /// Validates and persists a new immutable Codex agent user.
+    /// Validates and persists a new Codex agent user.
     ///
     /// Profile-only persistence works while Codex is unavailable and never
     /// starts a Codex process. The server owns the agent ID, provider, and
@@ -64,13 +66,56 @@ impl<'a> AgentUserService<'a> {
         })
     }
 
-    /// Lists all immutable agent users without requiring Codex availability.
+    /// Lists all active agent users without requiring Codex availability.
     pub async fn list_agent_users(
         &self,
         _request: ListAgentUsersRequest,
     ) -> AppResult<ListAgentUsersResponse> {
         Ok(ListAgentUsersResponse {
             agent_users: repositories::list_agent_users(self.pool).await?,
+        })
+    }
+
+    /// Returns one active agent's private instructions for the focused editor.
+    ///
+    /// The bulk directory response remains public-only. This targeted command
+    /// exists because a local user must be able to read the text before safely
+    /// replacing it.
+    pub async fn get_agent_user_instructions(
+        &self,
+        request: GetAgentUserInstructionsRequest,
+    ) -> AppResult<GetAgentUserInstructionsResponse> {
+        Ok(GetAgentUserInstructionsResponse {
+            instructions: repositories::get_agent_user_instructions(
+                self.pool,
+                request.agent_user_id,
+            )
+            .await?,
+        })
+    }
+
+    /// Validates and replaces an active agent profile's private instructions.
+    ///
+    /// Existing provider sessions retain their already-established bootstrap;
+    /// the saved text is used when a new provider session is prepared.
+    pub async fn update_agent_user_instructions(
+        &self,
+        request: UpdateAgentUserInstructionsRequest,
+    ) -> AppResult<UpdateAgentUserInstructionsResponse> {
+        let instructions = normalize_required_text(
+            request.instructions,
+            MAX_AGENT_USER_INSTRUCTIONS_LENGTH,
+            "The agent user instructions are invalid.",
+        )?;
+        repositories::update_agent_user_instructions(
+            self.pool,
+            request.agent_user_id,
+            &instructions,
+        )
+        .await?;
+
+        Ok(UpdateAgentUserInstructionsResponse {
+            agent_user_id: request.agent_user_id,
         })
     }
 
@@ -445,7 +490,7 @@ mod tests {
         let created = service
             .create_agent_user(request)
             .await
-            .expect("creating an immutable persona must not require Codex availability")
+            .expect("creating an agent persona must not require Codex availability")
             .agent_user;
         assert_eq!(created.model, "gpt-5.6-terra");
         assert_eq!(created.role_summary, "Security-focused reviewer");
@@ -469,6 +514,74 @@ mod tests {
                 .expect("created personas remain readable")
                 .agent_users,
             vec![created]
+        );
+    }
+
+    #[tokio::test]
+    async fn private_instructions_can_be_read_and_replaced_only_through_focused_commands() {
+        let (_temporary_directory, pool) = open_test_database().await;
+        let service = AgentUserService::new(&pool);
+        let created = service
+            .create_agent_user(valid_request(
+                "Review agent",
+                "gpt-5.6-terra",
+                "Review the requested changes.",
+            ))
+            .await
+            .expect("agent profile should be created")
+            .agent_user;
+
+        let loaded = service
+            .get_agent_user_instructions(GetAgentUserInstructionsRequest {
+                agent_user_id: created.id,
+            })
+            .await
+            .expect("the focused editor should load private instructions");
+        assert_eq!(loaded.instructions, "Review the requested changes.");
+        assert_eq!(
+            serde_json::to_value(
+                service
+                    .list_agent_users(ListAgentUsersRequest {})
+                    .await
+                    .expect("public directory should remain readable"),
+            )
+            .expect("public directory should serialize")["agent_users"][0]
+                .get("instructions"),
+            None,
+            "private instructions must stay out of public directory summaries"
+        );
+
+        service
+            .update_agent_user_instructions(UpdateAgentUserInstructionsRequest {
+                agent_user_id: created.id,
+                instructions: "  Prioritize regression coverage.  ".to_owned(),
+            })
+            .await
+            .expect("valid private instructions should save");
+        assert_eq!(
+            repositories::get_agent_user(&pool, created.id)
+                .await
+                .expect("runtime profile should remain readable")
+                .instructions,
+            "Prioritize regression coverage."
+        );
+
+        assert_eq!(
+            service
+                .update_agent_user_instructions(UpdateAgentUserInstructionsRequest {
+                    agent_user_id: created.id,
+                    instructions: " \n\t ".to_owned(),
+                })
+                .await
+                .expect_err("blank instructions must be rejected before writing"),
+            AppError::validation_with_message("The agent user instructions are invalid.")
+        );
+        assert_eq!(
+            repositories::get_agent_user(&pool, created.id)
+                .await
+                .expect("invalid updates must leave the saved instructions unchanged")
+                .instructions,
+            "Prioritize regression coverage."
         );
     }
 

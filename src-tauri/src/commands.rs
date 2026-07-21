@@ -13,6 +13,7 @@ use crate::{
         CreateChannelResponse, CreateDirectMessageRequest, CreateDirectMessageResponse,
         DeleteAgentUserRequest, DeleteAgentUserResponse, DeleteChannelRequest,
         DeleteChannelResponse, GetAgentSessionRequest, GetAgentSessionResponse,
+        GetAgentUserInstructionsRequest, GetAgentUserInstructionsResponse,
         GetChannelUnreadCountRequest, GetChannelUnreadCountResponse, GetCodexAvailabilityRequest,
         GetCodexAvailabilityResponse, InviteAgentToChannelRequest, InviteAgentToChannelResponse,
         ListAgentUsersRequest, ListAgentUsersResponse, ListChannelEventsRequest,
@@ -21,6 +22,7 @@ use crate::{
         PostChannelMessageResponse, RecheckCodexAvailabilityRequest,
         RecheckCodexAvailabilityResponse, RetryAgentJobRequest, RetryAgentJobResponse,
         SetDirectMessageWorkingDirectoryRequest, SetDirectMessageWorkingDirectoryResponse,
+        UpdateAgentUserInstructionsRequest, UpdateAgentUserInstructionsResponse,
     },
     events::{
         emit_agent_job_updated_after_commit, emit_agent_session_updated_after_commit,
@@ -55,7 +57,7 @@ pub async fn recheck_codex_availability(
     app_state.recheck_codex_availability(request).await
 }
 
-/// Creates one reusable, immutable Codex agent user.
+/// Creates one reusable Codex agent user.
 #[tauri::command]
 pub async fn create_agent_user(
     request: CreateAgentUserRequest,
@@ -74,6 +76,28 @@ pub async fn list_agent_users(
 ) -> CommandResult<ListAgentUsersResponse> {
     AgentUserService::new(database.inner())
         .list_agent_users(request)
+        .await
+}
+
+/// Reads private persona instructions for the focused local agent editor.
+#[tauri::command]
+pub async fn get_agent_user_instructions(
+    request: GetAgentUserInstructionsRequest,
+    database: State<'_, SqlitePool>,
+) -> CommandResult<GetAgentUserInstructionsResponse> {
+    AgentUserService::new(database.inner())
+        .get_agent_user_instructions(request)
+        .await
+}
+
+/// Replaces private persona instructions for one active agent profile.
+#[tauri::command]
+pub async fn update_agent_user_instructions(
+    request: UpdateAgentUserInstructionsRequest,
+    database: State<'_, SqlitePool>,
+) -> CommandResult<UpdateAgentUserInstructionsResponse> {
+    AgentUserService::new(database.inner())
+        .update_agent_user_instructions(request)
         .await
 }
 
@@ -325,11 +349,11 @@ mod tests {
     use crate::domain::{
         AppError, CreateAgentUserRequest, CreateChannelRequest, CreateDirectMessageRequest,
         DeleteChannelRequest, GetAgentSessionRequest, GetAgentSessionResponse,
-        GetChannelUnreadCountRequest, GetCodexAvailabilityRequest, InviteAgentToChannelRequest,
-        ListAgentUsersRequest, ListChannelEventsRequest, ListChannelsRequest,
-        LogDeleteConfirmationDiagnosticRequest, PostChannelMessageRequest,
+        GetAgentUserInstructionsRequest, GetChannelUnreadCountRequest, GetCodexAvailabilityRequest,
+        InviteAgentToChannelRequest, ListAgentUsersRequest, ListChannelEventsRequest,
+        ListChannelsRequest, LogDeleteConfirmationDiagnosticRequest, PostChannelMessageRequest,
         RecheckCodexAvailabilityRequest, RetryAgentJobRequest, RetryAgentJobResponse,
-        SetDirectMessageWorkingDirectoryRequest,
+        SetDirectMessageWorkingDirectoryRequest, UpdateAgentUserInstructionsRequest,
     };
 
     #[test]
@@ -443,6 +467,28 @@ mod tests {
             "provider": "codex"
         }))
         .is_err());
+
+        assert!(
+            serde_json::from_value::<GetAgentUserInstructionsRequest>(json!({
+                "agent_user_id": "00000000-0000-4000-8000-000000000001"
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<UpdateAgentUserInstructionsRequest>(json!({
+                "agent_user_id": "00000000-0000-4000-8000-000000000001",
+                "instructions": "Review the current change."
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<UpdateAgentUserInstructionsRequest>(json!({
+                "agent_user_id": "00000000-0000-4000-8000-000000000001",
+                "instructions": "Review the current change.",
+                "model": "gpt-5.6-sol"
+            }))
+            .is_err()
+        );
     }
 
     #[test]

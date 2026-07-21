@@ -39,14 +39,14 @@ The initial commands use empty, unknown-field-rejecting request objects:
 
 ## Agent-user commands
 
-The agent-user command surface has three operations:
+The agent-user command surface has five operations:
 
 - `create_agent_user` accepts only `display_name`, `model`, `role_summary`,
   and `instructions`. It removes surrounding Unicode whitespace, preserves all
   interior text, validates that each value remains nonblank, and accepts the
   model only when it is exactly `gpt-5.6-luna`, `gpt-5.6-terra`, or
   `gpt-5.6-sol`. Rust then assigns the UUID, UTC creation timestamp, and fixed
-  `codex` provider. This immutable-profile write is intentionally allowed while
+  `codex` provider. This profile write is intentionally allowed while
   Codex is unavailable: it does not start Codex or create a channel membership,
   session, job, or frontend event. V1 bounds display names and public role
   summaries to 160 UTF-8 bytes, model identifiers to 256 bytes, and
@@ -59,6 +59,17 @@ The agent-user command surface has three operations:
 - `list_agent_users` accepts an empty request and returns public summaries in
   creation-time order with UUID tie-breaking. It remains available while Codex
   is unavailable because it is read-only.
+- `get_agent_user_instructions` accepts one active agent-user ID and returns
+  only that profile's private instructions to the focused local editor. It is
+  the sole read command that exposes this text to the desktop; the create and
+  list responses, channel summaries, participant directories, transcript
+  reads, and frontend events continue to omit it.
+- `update_agent_user_instructions` accepts one active agent-user ID and its
+  replacement text. It applies the same Unicode-trimming, nonblank, and 32 KiB
+  validation as creation, remains available while Codex is unavailable, and
+  changes no membership, job, session, or frontend event. An existing provider
+  session retains the instructions from its bootstrap; a new provider session
+  reads the saved replacement.
 - `delete_agent_user` accepts an agent-user ID and deactivates that profile
   without rewriting its history. It remains available while Codex is
   unavailable. In one immediate SQLite transaction it converts every queued,
@@ -70,8 +81,9 @@ The agent-user command surface has three operations:
   session envelopes and wakes those recipient sessions.
 
 All requests reject unknown fields, so the frontend cannot inject provider,
-identity, timestamp, or other server-owned profile data. Profiles have no edit
-command.
+identity, timestamp, or other server-owned profile data. Only the private
+instructions field is editable; public identity, model, and role summary stay
+immutable.
 
 ## Channel commands
 
@@ -122,11 +134,11 @@ The V1 channel command surface has exactly these operations:
   are rejected. This configuration write remains available while Codex is
   unavailable, emits no event, and does not wake or interrupt a runtime worker.
 
-The offline write exceptions are limited to immutable profile persistence,
-agent deletion, workspace-channel deletion, and direct-message working-context
-updates. Channel creation, direct-message creation, invitation, message
-posting, and job retry retain their Codex-availability gates because they
-create or operate runnable channel state.
+The offline write exceptions are limited to profile persistence and private
+instruction updates, agent deletion, workspace-channel deletion, and
+direct-message working-context updates. Channel creation, direct-message
+creation, invitation, message posting, and job retry retain their
+Codex-availability gates because they create or operate runnable channel state.
 
 The frontend must describe a selected working directory as **Codex's working
 context, not a sandbox or security boundary**. Codex is launched with the

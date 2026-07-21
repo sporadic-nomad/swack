@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ChevronDown, House, Plus } from "@lucide/svelte";
+  import { ChevronDown, House, Pencil, Plus } from "@lucide/svelte";
   import type {
     AgentUserSummary,
     ChannelSummary,
@@ -25,6 +25,7 @@
     onOpenCreateChannel: () => void;
     onOpenCreateAgent: () => void;
     onOpenDirectMessage: (agentUserId: string) => void;
+    onOpenEditAgent: (agentUserId: string) => void;
     onDeleteContextMenuDiagnostic: (
       target: "agent" | "channel",
       targetId: string,
@@ -51,6 +52,7 @@
     onOpenCreateChannel,
     onOpenCreateAgent,
     onOpenDirectMessage,
+    onOpenEditAgent,
     onDeleteContextMenuDiagnostic,
     onOpenDeleteAgent,
     onOpenDeleteChannel
@@ -414,22 +416,34 @@
           </div>
           {#each agentUsers as agentUser (agentUser.id)}
             {@const directMessage = directMessages.find(({ agent_user }) => agent_user.id === agentUser.id)}
-            <button
-              class:active={selectedChannelId === directMessage?.channel.channel.id}
-              class="dm"
-              type="button"
-              onclick={() => {
-                closeAgentContextMenu();
-                onOpenDirectMessage(agentUser.id);
-              }}
-              oncontextmenu={(event) => openAgentContextMenu(event, agentUser.id)}
-              onkeydown={(event) => openAgentContextMenuFromKeyboard(event, agentUser.id)}
-              aria-label={`Message ${agentUser.display_name}`}
-              aria-haspopup="menu"
-            >
-              <span class="avatar tiny" style={`--avatar: ${colorFor(agentUser.id)}`}>{initials(agentUser.display_name)}</span>{agentUser.display_name}
-              <span class:online={Boolean(directMessage)} class="presence"></span>
-            </button>
+            <div class="dm-agent-row">
+              <button
+                class:active={selectedChannelId === directMessage?.channel.channel.id}
+                class="dm"
+                type="button"
+                onclick={() => {
+                  closeAgentContextMenu();
+                  onOpenDirectMessage(agentUser.id);
+                }}
+                oncontextmenu={(event) => openAgentContextMenu(event, agentUser.id)}
+                onkeydown={(event) => openAgentContextMenuFromKeyboard(event, agentUser.id)}
+                aria-label={`Message ${agentUser.display_name}`}
+                aria-haspopup="menu"
+              >
+                <span class="avatar tiny" style={`--avatar: ${colorFor(agentUser.id)}`}>{initials(agentUser.display_name)}</span>{agentUser.display_name}
+                <span class:online={Boolean(directMessage)} class="presence"></span>
+              </button>
+              <button
+                class="edit-agent-instructions-control"
+                type="button"
+                aria-label={`Edit ${agentUser.display_name} instructions`}
+                aria-haspopup="dialog"
+                onclick={() => {
+                  closeAgentContextMenu();
+                  onOpenEditAgent(agentUser.id);
+                }}
+              ><Pencil aria-hidden="true" /></button>
+            </div>
           {:else}
             <p class="sidebar-empty">Create an agent to start a direct message.</p>
           {/each}

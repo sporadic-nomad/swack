@@ -10,7 +10,7 @@ timestamp: 2026-07-21T00:00:00Z
 
 `turn_context::load_prepared_delivery` builds an internal, provider-neutral
 `PreparedDelivery` from the durable session, claimed delivery job, channel,
-immutable agent user, participant directory, and canonical transcript. It
+persistent agent user, participant directory, and canonical transcript. It
 receives durable session and job IDs, reloads both rows, and verifies that they
 belong together and share an active `starting` or `running` lifecycle state.
 The activity cursor and delivery high-water therefore never come from a
