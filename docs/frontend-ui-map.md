@@ -27,8 +27,8 @@ from local rendering and interaction concerns.
 | --- | --- | --- |
 | `ChatSidebar.svelte` | Workspace and direct-message navigation, Home welcome reset, unread agent-message badges, accessible channel and agent creation entries, workspace-channel and agent context menus, a keyboard-operable desktop resize control, and compact-width navigation layout. | Channel/direct-message/agent summaries, device-local unread counts, the local sidebar width, and selection/create-channel/create-agent/direct-message/delete-agent/delete-channel/resize callbacks. |
 | `ChannelHeader.svelte` | Conversation title, availability indicator, channel invitation, and panel controls. | Selected-channel summary, direct-message identity, availability snapshot, and callbacks. |
-| `ChannelTranscript.svelte` | Rendering canonical chat messages, already-validated live output, and transient agent-working indicators while omitting runtime lifecycle records; it scrolls to the bottom after a successful local post. | Read-only transcript and activity data plus load/recheck callbacks and a one-shot local-post scroll request. |
-| `MessageComposer.svelte` | Draft text, mention-menu selection, keyboard navigation, resolved-mention highlighting, and mention-to-agent-ID resolution. | Invited members, direct-message forced target, dispatch state, and one typed submit callback. |
+| `ChannelTranscript.svelte` | Rendering canonical chat messages and portable inline formatting, already-validated live output, and transient agent-working indicators while omitting runtime lifecycle records; it scrolls to the bottom after a successful local post. | Read-only transcript and activity data plus load/recheck callbacks and a one-shot local-post scroll request. |
+| `MessageComposer.svelte` | Draft text, inline-format controls, mention-menu selection, keyboard navigation, resolved-mention highlighting, and mention-to-agent-ID resolution. | Invited members, direct-message forced target, dispatch state, and one typed submit callback. |
 | `MembersPanel.svelte` | Session/job presentation and retry affordance rendering. | Member/session/job data and a retry callback. |
 | `WelcomeScreen.svelte` | The unselected workspace landing state with setup actions. | Workspace loading/error state and create-channel/create-agent callbacks. |
 | `CreateAgentDialog.svelte` | Local immutable-persona fields, the fixed model selector, offline advisory, and native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
@@ -100,6 +100,16 @@ an ordered, duplicate-free list of explicit agent-user IDs. The route must
 capture the channel ID before awaiting the post command and return whether the
 composer may safely clear the submitted draft. For a direct message, hide
 mention interaction and submit the conversation's sole agent ID instead.
+
+## Change message formatting
+
+The composer keeps the backend's text-only message contract by serializing its
+safe inline formats into lightweight markers: `**bold**`, `_italic_`,
+`__underline__`, and `~~strikethrough~~`. The transcript renders only those
+markers as semantic text styles; it must never inject message text as HTML.
+Formatting a resolved mention invalidates that explicit address instead of
+guessing an agent ID from altered text, so users should reselect the mention
+when a required reply is intended.
 
 # Related documents
 

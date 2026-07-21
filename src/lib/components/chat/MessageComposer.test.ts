@@ -83,11 +83,29 @@ describe("MessageComposer", () => {
     expect(screen.queryByRole("dialog", { name: "Choose an emoji" })).toBeNull();
   });
 
-  it("keeps the formatting actions in a dedicated header without inactive send options", () => {
+  it("wraps a selected draft range when a formatting toolbar action is used", async () => {
     render(MessageComposer, { props: props() });
+    const textarea = await enterDraft("Review this");
+    textarea.setSelectionRange(0, 6);
+    await fireEvent.select(textarea);
 
-    expect(screen.getByRole("toolbar", { name: "Unavailable rich-text formatting actions" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Additional send options are unavailable in this V1 prototype" })).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "Bold" }));
+
+    expect(textarea.value).toBe("**Review** this");
+    expect(screen.getByRole("toolbar", { name: "Format message" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Bold" }).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("formats typing from an empty selection and supports keyboard shortcuts", async () => {
+    render(MessageComposer, { props: props() });
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message general" });
+    textarea.setSelectionRange(0, 0);
+
+    await fireEvent.keyDown(textarea, { key: "b", metaKey: true });
+
+    expect(textarea.value).toBe("****");
+    expect(textarea.selectionStart).toBe(2);
+    expect(textarea.selectionEnd).toBe(2);
   });
 
   it("sends an empty address list for ordinary workspace activity", async () => {

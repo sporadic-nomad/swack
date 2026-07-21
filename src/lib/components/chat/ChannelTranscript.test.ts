@@ -148,6 +148,20 @@ describe("ChannelTranscript", () => {
     expect(document.querySelector(".message .mention-token")?.textContent).toBe("@Atlas");
   });
 
+  it("renders persisted lightweight formatting without interpreting HTML", () => {
+    const formattedMessage: MessageChannelEvent = {
+      ...messageEvent,
+      text: "**Bold** _italic_ __underline__ ~~removed~~\nnext line"
+    };
+    render(ChannelTranscript, { props: props({ transcript: [formattedMessage] }) });
+
+    expect(document.querySelector(".message-bold")?.textContent).toBe("Bold");
+    expect(document.querySelector(".message-italic")?.textContent).toBe("italic");
+    expect(document.querySelector(".message-underline")?.textContent).toBe("underline");
+    expect(document.querySelector(".message-strikethrough")?.textContent).toBe("removed");
+    expect(screen.getByText(/next line/)).toBeTruthy();
+  });
+
   it("retains a deactivated agent's historical label and resolved mention highlighting", () => {
     const historicalAgentMessage: MessageChannelEvent = {
       ...messageEvent,
