@@ -9,8 +9,7 @@
     utf8ByteLength,
     type AgentSession,
     type AgentJob,
-    type AgentJobStatus,
-    type AgentUser,
+    type AgentUserSummary,
     type ChannelEvent,
     type ChannelMemberSummary,
     type ChannelSummary,
@@ -45,11 +44,13 @@
   const minimumSidebarWidth = 200;
   const maximumSidebarWidth = 480;
 
-  // Canonical data returned by Tauri commands. `transcriptMembers` and
-  // `sessions` are valid only after the selected channel has loaded.
+  // Canonical data returned by Tauri commands. `transcriptMembers`,
+  // `historicalAgentUsers`, and `sessions` are valid only after the selected
+  // channel has loaded. Historical identities retain former authors' public
+  // labels without making them active participants.
   let channels = $state<ChannelSummary[]>([]);
   let directMessages = $state<DirectMessageSummary[]>([]);
-  let agentUsers = $state<AgentUser[]>([]);
+  let agentUsers = $state<AgentUserSummary[]>([]);
   let selectedChannelId = $state<string | null>(null);
   // Read markers are deliberately local to this desktop. The shared SQLite
   // transcript stays canonical while each device independently tracks what its
@@ -58,6 +59,7 @@
   let unreadMessageCounts = $state<Record<string, number>>({});
   let transcript = $state<ChannelEvent[]>([]);
   let transcriptMembers = $state<ChannelMemberSummary[]>([]);
+  let historicalAgentUsers = $state<AgentUserSummary[]>([]);
   let sessions = $state<Record<string, AgentSession>>({});
   let agentOutput = $state<Record<string, string>>({});
   // A terminal event can arrive before the canonical transcript request it
@@ -156,9 +158,9 @@
     : []
   );
   let visibleJobs = $derived(
-    Object.values({ ...jobsFromTranscript(transcript), ...knownJobs })
+    Object.values({ ...knownJobs, ...jobsFromTranscript(transcript) })
       .filter((job) => activeMembers.some(({ agent_session_id }) => agent_session_id === job.agentSessionId))
-      .sort((left, right) => right.triggerEventSeq - left.triggerEventSeq)
+      .sort((left, right) => right.deliveryThroughSeq - left.deliveryThroughSeq)
   );
   // A queued job gives immediate feedback after send; starting and running jobs
   // keep it visible until the agent reaches a terminal durable outcome.
@@ -174,7 +176,7 @@
     return {
       id: job.id,
       agentSessionId: job.agent_session_id,
-      triggerEventSeq: job.trigger_event_seq,
+      deliveryThroughSeq: job.delivery_through_seq,
       status: job.status,
       failure: job.failure,
       attemptCount: job.attempt_count
@@ -183,29 +185,46 @@
 
   // Lifecycle events are a compact fallback when a live job notification was missed.
   function jobDisplayFromEvent(event: ChannelEvent): JobDisplay | null {
-    if (event.type === "message") return null;
-
-    const base = {
-      id: event.agent_job_id,
-      agentSessionId: event.agent_session_id,
-      triggerEventSeq: "trigger_event_seq" in event ? event.trigger_event_seq : event.seq,
-      status: "running" as AgentJobStatus,
-      failure: null,
-      attemptCount: null
-    };
     switch (event.type) {
+      case "turn_started":
+      case "session_rebuilt":
+        return {
+          id: event.agent_job_id,
+          agentSessionId: event.agent_session_id,
+          deliveryThroughSeq: event.delivery_through_seq,
+          status: "running",
+          failure: null,
+          attemptCount: null
+        };
       case "turn_finished":
-        return { ...base, status: "completed" };
+        return {
+          id: event.agent_job_id,
+          agentSessionId: event.agent_session_id,
+          deliveryThroughSeq: event.delivery_through_seq,
+          status: "completed",
+          failure: null,
+          attemptCount: null
+        };
       case "turn_failed":
-        return { ...base, status: "failed", failure: event.failure };
+        return {
+          id: event.agent_job_id,
+          agentSessionId: event.agent_session_id,
+          deliveryThroughSeq: event.delivery_through_seq,
+          status: "failed",
+          failure: event.failure,
+          attemptCount: null
+        };
       case "turn_interrupted":
         return {
-          ...base,
+          id: event.agent_job_id,
+          agentSessionId: event.agent_session_id,
+          deliveryThroughSeq: event.delivery_through_seq,
           status: "interrupted",
-          failure: { code: "interrupted", message: "The turn was interrupted." }
+          failure: { code: "interrupted", message: "The turn was interrupted." },
+          attemptCount: null
         };
       default:
-        return base;
+        return null;
     }
   }
 
@@ -216,6 +235,25 @@
       if (job) jobs[job.id] = job;
     }
     return jobs;
+  }
+
+  function reconcileKnownJobs(events: ChannelEvent[], currentSessions: Record<string, AgentSession>) {
+    const canonicalJobs = jobsFromTranscript(events);
+    // Keep transient queued/running notifications only while the session is
+    // active and no durable lifecycle entry supersedes them. A full transcript
+    // read is canonical, so a missed terminal event cannot leave a cached job
+    // spinning indefinitely.
+    const retainedJobs = Object.fromEntries(
+      Object.entries(knownJobs).filter(([jobId, job]) => {
+        const session = currentSessions[job.agentSessionId];
+        if (!session || jobId in canonicalJobs) return false;
+        if (job.status === "queued") return session.status === "queued" || session.status === "running";
+        if (job.status === "starting") return session.status === "starting";
+        if (job.status === "running") return session.status === "running";
+        return true;
+      })
+    );
+    knownJobs = { ...retainedJobs, ...canonicalJobs };
   }
 
   function canRetryJob(job: JobDisplay): boolean {
@@ -402,11 +440,19 @@
 
       if (generation !== transcriptLoadGeneration || channelId !== selectedChannelId) return;
 
-      transcript = append
+      const canonicalTranscript = append
         ? mergeTranscriptEvents(transcript, response.page.events)
         : mergeTranscriptEvents([], response.page.events);
+      transcript = canonicalTranscript;
       transcriptMembers = response.members;
-      sessions = Object.fromEntries(sessionResponses.map(({ session }) => [session.id, session]));
+      // The backend directory includes deactivated profiles. The active-member
+      // fallback only protects an already-open development WebView during a
+      // code reload; every current backend response supplies the full list.
+      historicalAgentUsers = response.historical_agent_users
+        ?? response.members.map(({ agent_user }) => agent_user);
+      const canonicalSessions = Object.fromEntries(sessionResponses.map(({ session }) => [session.id, session]));
+      sessions = canonicalSessions;
+      if (!append) reconcileKnownJobs(canonicalTranscript, canonicalSessions);
       // Apply the saved message and remove its streaming predecessor in the
       // same Svelte update, rather than briefly leaving a blank transcript.
       // An older-page request cannot contain the final message at the newest
@@ -446,6 +492,7 @@
     inviteDialogChannelId = null;
     transcript = [];
     transcriptMembers = [];
+    historicalAgentUsers = [];
     sessions = {};
     clearAllAgentOutput();
     knownJobs = {};
@@ -498,6 +545,7 @@
         selectedChannelId = null;
         transcript = [];
         transcriptMembers = [];
+        historicalAgentUsers = [];
         sessions = {};
         clearAllAgentOutput();
         knownJobs = {};
@@ -530,7 +578,7 @@
     }
   }
 
-  async function createAgentUser(details: { displayName: string; model: string; instructions: string }): Promise<boolean> {
+  async function createAgentUser(details: { displayName: string; model: string; roleSummary: string; instructions: string }): Promise<boolean> {
     // Profile persistence is safe while Codex is unavailable. Channel and
     // invitation writes retain their availability gates because they create
     // runnable workspace state.
@@ -542,6 +590,7 @@
       const response = await tauriClient.createAgentUser({
         display_name: details.displayName,
         model: details.model,
+        role_summary: details.roleSummary,
         instructions: details.instructions
       });
       // A workspace response started before this write must not overwrite the
@@ -580,6 +629,7 @@
         selectedChannelId = null;
         transcript = [];
         transcriptMembers = [];
+        historicalAgentUsers = [];
         sessions = {};
         clearAllAgentOutput();
         knownJobs = {};
@@ -689,6 +739,7 @@
         selectedChannelId = null;
         transcript = [];
         transcriptMembers = [];
+        historicalAgentUsers = [];
         sessions = {};
         clearAllAgentOutput();
         knownJobs = {};
@@ -734,7 +785,7 @@
     }
   }
 
-  async function sendMessage(text: string, targetAgentUserIds: string[]): Promise<boolean> {
+  async function sendMessage(text: string, addressedAgentUserIds: string[]): Promise<boolean> {
     // Capture the selected channel before awaiting. A response for a channel the
     // user has left must not clear the composer now shown for another channel.
     const requestChannelId = selectedChannelId;
@@ -745,7 +796,7 @@
       const response = await tauriClient.postChannelMessage({
         channel_id: requestChannelId,
         text,
-        target_agent_user_ids: targetAgentUserIds
+        addressed_agent_user_ids: addressedAgentUserIds
       });
       if (selectedChannelId !== requestChannelId) return false;
 
@@ -946,6 +997,12 @@
     if (eventChannelId !== selectedChannelId) return;
 
     if (event.name === "channel-event-created") {
+      // A lifecycle record is the durable fallback when its matching live job
+      // notification was missed. Remember its terminal state so an older
+      // queued update cannot keep the activity indicator alive after the
+      // canonical reconciliation completes.
+      const lifecycleJob = jobDisplayFromEvent(event.payload.event);
+      if (lifecycleJob) knownJobs = { ...knownJobs, [lifecycleJob.id]: lifecycleJob };
       const completedSessionId = terminalSessionId(event.payload.event);
       if (completedSessionId) clearAgentOutputAfterReconciliation(completedSessionId);
     } else if (event.name === "agent-job-updated") {
@@ -1060,6 +1117,7 @@
       {activeChannelName}
       {isDirectMessage}
       {activeMembers}
+      {historicalAgentUsers}
       {transcript}
       {visibleAgentOutput}
       {workingAgentSessionIds}

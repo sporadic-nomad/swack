@@ -10,7 +10,7 @@ type DialogProps = {
   createAgentError: { code: "validation"; message: string } | null;
   isCreatingAgent: boolean;
   onClose: () => void;
-  onCreateAgent: (details: { displayName: string; model: string; instructions: string }) => Promise<boolean>;
+  onCreateAgent: (details: { displayName: string; model: string; roleSummary: string; instructions: string }) => Promise<boolean>;
   onClearCreateAgentError: () => void;
 };
 
@@ -53,16 +53,19 @@ describe("CreateAgentDialog", () => {
     const { props, rerender } = renderDialog();
     const name = screen.getByLabelText("Display name") as HTMLInputElement;
     const model = screen.getByLabelText("Model") as HTMLSelectElement;
+    const roleSummary = screen.getByLabelText("Public role summary") as HTMLInputElement;
     const instructions = screen.getByLabelText("Persona instructions") as HTMLTextAreaElement;
 
     await fireEvent.input(name, { target: { value: "Review agent" } });
     await fireEvent.change(model, { target: { value: "gpt-5.6-sol" } });
+    await fireEvent.input(roleSummary, { target: { value: "Code reviewer" } });
     await fireEvent.input(instructions, { target: { value: "Review every change." } });
     await rerender({ ...props, open: false });
     await rerender({ ...props, open: true });
 
     await waitFor(() => expect((screen.getByLabelText("Display name") as HTMLInputElement).value).toBe(""));
     expect((screen.getByLabelText("Model") as HTMLSelectElement).value).toBe("gpt-5.6-terra");
+    expect((screen.getByLabelText("Public role summary") as HTMLInputElement).value).toBe("");
     expect((screen.getByLabelText("Persona instructions") as HTMLTextAreaElement).value).toBe("");
   });
 
@@ -70,15 +73,18 @@ describe("CreateAgentDialog", () => {
     const onCreateAgent = vi.fn().mockResolvedValue(false);
     const { props, rerender } = renderDialog({ onCreateAgent });
     const name = screen.getByLabelText("Display name") as HTMLInputElement;
+    const roleSummary = screen.getByLabelText("Public role summary") as HTMLInputElement;
     const instructions = screen.getByLabelText("Persona instructions") as HTMLTextAreaElement;
 
     await fireEvent.input(name, { target: { value: "Review agent" } });
+    await fireEvent.input(roleSummary, { target: { value: "Code reviewer" } });
     await fireEvent.input(instructions, { target: { value: "Review every change." } });
     await fireEvent.click(screen.getByRole("button", { name: "Create agent" }));
 
     expect(onCreateAgent).toHaveBeenCalledWith({
       displayName: "Review agent",
       model: "gpt-5.6-terra",
+      roleSummary: "Code reviewer",
       instructions: "Review every change."
     });
     await rerender({

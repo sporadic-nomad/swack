@@ -18,7 +18,7 @@ const clientMocks = vi.hoisted(() => ({
 
 vi.mock("$lib/components/chat/ChannelHeader.svelte", async () => import("./ChatChildStub.svelte"));
 vi.mock("$lib/components/chat/ChannelTranscript.svelte", async () => import("./PageTranscriptStub.svelte"));
-vi.mock("$lib/components/chat/MembersPanel.svelte", async () => import("./ChatChildStub.svelte"));
+vi.mock("$lib/components/chat/MembersPanel.svelte", async () => import("./MembersPanelStub.svelte"));
 vi.mock("$lib/components/chat/MessageComposer.svelte", async () => import("./ChatChildStub.svelte"));
 vi.mock("$lib/tauri-client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("$lib/tauri-client")>();
@@ -55,8 +55,7 @@ const createdAgent = {
   display_name: "Terra",
   provider: "codex" as const,
   model: "gpt-5.6-terra",
-  instructions: "Implement carefully.",
-  created_at: "2026-07-20T00:00:00Z"
+  role_summary: "General agent"
 };
 
 describe("the workspace route", () => {
@@ -88,6 +87,7 @@ describe("the workspace route", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "Create agent" }));
     await fireEvent.input(screen.getByLabelText("Display name"), { target: { value: "Terra" } });
+    await fireEvent.input(screen.getByLabelText("Public role summary"), { target: { value: "Implementation partner" } });
     await fireEvent.input(screen.getByLabelText("Persona instructions"), { target: { value: "Implement carefully." } });
     await fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Create agent" }));
 
@@ -188,6 +188,102 @@ describe("the workspace route", () => {
     });
   });
 
+  it("keeps a queued delivery visible through its quiet window and reconciles a silent terminal boundary", async () => {
+    let onFrontendEvent: ((event: FrontendEvent) => void) | undefined;
+    const reconciliation = deferred<{
+      page: { events: Array<typeof userMessage | typeof turnFinished>; next_cursor: null; has_more: false };
+      members: typeof channel.members;
+    }>();
+
+    clientMocks.getCodexAvailability.mockResolvedValue({ availability: { state: "available", version: "1.0.0" } });
+    clientMocks.listChannels.mockResolvedValue({ channels: [channel], direct_messages: [] });
+    clientMocks.listAgentUsers.mockResolvedValue({ agent_users: [agent] });
+    clientMocks.listChannelEvents
+      .mockResolvedValueOnce({ page: { events: [userMessage], next_cursor: null, has_more: false }, members: channel.members })
+      .mockReturnValueOnce(reconciliation.promise);
+    clientMocks.getAgentSession.mockResolvedValue({ session });
+    clientMocks.listenToFrontendEvents.mockImplementation((listener: (event: FrontendEvent) => void) => {
+      onFrontendEvent = listener;
+      return Promise.resolve(() => {});
+    });
+
+    render(Page);
+    await waitFor(() => expect(clientMocks.listChannelEvents).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(onFrontendEvent).toBeDefined());
+
+    onFrontendEvent?.({
+      name: "agent-job-updated",
+      payload: { channel_id: channel.channel.id, job: queuedJob }
+    });
+    await waitFor(() => expect(screen.getByTestId("job-statuses").textContent).toContain("job-1:queued"));
+
+    onFrontendEvent?.({
+      name: "agent-output",
+      payload: { channel_id: channel.channel.id, agent_session_id: session.id, delta: agentMessage.text }
+    });
+    await waitFor(() => expect(screen.getByTestId("agent-output").textContent).toBe(agentMessage.text));
+
+    // A no-reply or cap-suppressed completion emits only this durable terminal
+    // boundary: it must replace the queued state without inventing a message.
+    onFrontendEvent?.({ name: "channel-event-created", payload: { event: turnFinished } });
+    await waitFor(() => expect(screen.getByTestId("job-statuses").textContent).toContain("job-1:completed"));
+    expect(screen.getByTestId("agent-output").textContent).toBe(agentMessage.text);
+
+    await waitFor(() => expect(clientMocks.listChannelEvents).toHaveBeenCalledTimes(2));
+    reconciliation.resolve({
+      page: { events: [userMessage, turnFinished], next_cursor: null, has_more: false },
+      members: channel.members
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("transcript-events").textContent).toBe(`${userMessage.id},${turnFinished.id}`);
+      expect(screen.getByTestId("agent-output").textContent).toBe("");
+      expect(screen.getByTestId("job-statuses").textContent).toContain("job-1:completed");
+    });
+  });
+
+  it("lets a canonical terminal lifecycle event replace a missed live terminal update", async () => {
+    let onFrontendEvent: ((event: FrontendEvent) => void) | undefined;
+    const reconciliation = deferred<{
+      page: { events: Array<typeof userMessage | typeof turnFinished>; next_cursor: null; has_more: false };
+      members: typeof channel.members;
+    }>();
+
+    clientMocks.getCodexAvailability.mockResolvedValue({ availability: { state: "available", version: "1.0.0" } });
+    clientMocks.listChannels.mockResolvedValue({ channels: [channel], direct_messages: [] });
+    clientMocks.listAgentUsers.mockResolvedValue({ agent_users: [agent] });
+    clientMocks.listChannelEvents
+      .mockResolvedValueOnce({ page: { events: [userMessage], next_cursor: null, has_more: false }, members: channel.members })
+      .mockReturnValueOnce(reconciliation.promise);
+    clientMocks.getAgentSession.mockResolvedValue({ session });
+    clientMocks.listenToFrontendEvents.mockImplementation((listener: (event: FrontendEvent) => void) => {
+      onFrontendEvent = listener;
+      return Promise.resolve(() => {});
+    });
+
+    render(Page);
+    await waitFor(() => expect(clientMocks.listChannelEvents).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(onFrontendEvent).toBeDefined());
+
+    onFrontendEvent?.({
+      name: "agent-job-updated",
+      payload: { channel_id: channel.channel.id, job: queuedJob }
+    });
+    await waitFor(() => expect(screen.getByTestId("job-statuses").textContent).toContain("job-1:queued"));
+
+    // The terminal notification is deliberately absent. The next canonical
+    // transcript read must still replace the cached queued lifecycle state.
+    await waitFor(() => expect(clientMocks.listChannelEvents).toHaveBeenCalledTimes(2));
+    reconciliation.resolve({
+      page: { events: [userMessage, turnFinished], next_cursor: null, has_more: false },
+      members: channel.members
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("job-statuses").textContent).toContain("job-1:completed");
+    });
+  });
+
   it("shows agent replies in unselected channel badges and clears them when opened", async () => {
     let onFrontendEvent: ((event: FrontendEvent) => void) | undefined;
     clientMocks.listChannels.mockResolvedValue({ channels: [channel, secondChannel], direct_messages: [] });
@@ -206,7 +302,6 @@ describe("the workspace route", () => {
     });
 
     render(Page);
-
     await waitFor(() => expect(screen.getByText("2").classList.contains("unread")).toBe(true));
     await waitFor(() => expect(onFrontendEvent).toBeDefined());
 
@@ -244,7 +339,6 @@ describe("the workspace route", () => {
     });
 
     render(Page);
-
     await waitFor(() => expect(screen.getByText("2").classList.contains("unread")).toBe(true));
     await waitFor(() => expect(onFrontendEvent).toBeDefined());
     onFrontendEvent?.({ name: "channel-event-created", payload: { event: agentMessage } });
@@ -259,8 +353,7 @@ const agent = {
   display_name: "Atlas",
   provider: "codex" as const,
   model: "gpt-5.6-terra",
-  instructions: "Help carefully.",
-  created_at: "2026-07-20T00:00:00Z"
+  role_summary: "General agent"
 };
 
 const session = {
@@ -268,7 +361,8 @@ const session = {
   channel_id: "channel-1",
   agent_user_id: agent.id,
   status: "idle" as const,
-  last_delivered_seq: 1,
+  last_delivered_message_seq: 1,
+  last_processed_activity_seq: 1,
   last_completed_turn_seq: 1,
   created_at: "2026-07-20T00:00:00Z",
   updated_at: "2026-07-20T00:00:00Z"
@@ -310,7 +404,7 @@ const userMessage = {
   created_at: "2026-07-20T12:00:00Z",
   type: "message" as const,
   text: "@Atlas can you help?",
-  target_agent_user_ids: [agent.id]
+  addressed_agent_user_ids: [agent.id]
 };
 
 const agentMessage = {
@@ -322,7 +416,7 @@ const agentMessage = {
   created_at: "2026-07-20T12:00:01Z",
   type: "message" as const,
   text: "I fixed it.",
-  target_agent_user_ids: []
+  addressed_agent_user_ids: []
 };
 
 const turnFinished = {
@@ -335,5 +429,21 @@ const turnFinished = {
   type: "turn_finished" as const,
   agent_session_id: session.id,
   agent_job_id: "job-1",
-  trigger_event_seq: userMessage.seq
+  delivery_through_seq: userMessage.seq
+};
+
+const queuedJob = {
+  id: "job-1",
+  agent_session_id: session.id,
+  delivery_through_seq: userMessage.seq,
+  delivery_reasons: ["messages" as const],
+  bootstrap_history_through_seq: null,
+  eligible_at: "2026-07-20T12:00:01Z",
+  status: "queued" as const,
+  attempt_count: 0,
+  failure: null,
+  started_at: null,
+  finished_at: null,
+  created_at: "2026-07-20T12:00:00Z",
+  updated_at: "2026-07-20T12:00:00Z"
 };

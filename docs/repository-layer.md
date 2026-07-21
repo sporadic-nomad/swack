@@ -13,31 +13,40 @@ future focused repository submodule). Commands, services, runtime workers, and
 the Codex adapter compose typed repository calls instead of issuing their own
 database queries.
 
-# Initial repository contract
+# Repository contract
 
-The repository can insert and list immutable global agent users, create and
-list channels with complete invited-agent summaries, and invite an existing
-agent user to an existing channel. It also atomically creates or reopens one
-private channel-backed direct message per agent. Channel, direct-message, and
-member lists use stable creation or invitation time order with UUID tie-breakers.
+The repository can insert private immutable global agent profiles and list only
+their public summaries, create and list channels with complete invited-agent
+summaries, and invite an existing agent user to an existing channel. Public
+summaries include the agent's immutable display name, provider, model, and
+coordination role summary, but never private provider-session instructions.
+The private profile lookup is reserved for runtime/provider context assembly.
+It also atomically creates or reopens one private channel-backed direct message
+per agent. Channel,
+direct-message, and member lists use stable creation or invitation time order
+with UUID tie-breakers.
 
-An invitation is one transaction: it verifies the agent user and channel,
-inserts the immutable membership, and creates the matching idle agent session
-with a delivery cursor of zero. It has no runtime or Codex-process side effect.
-If session creation fails, the membership is rolled back. Duplicate invitations
-return the stable conflict application error.
+An invitation through the channel service is one immediate transaction: it
+verifies the active agent user and workspace channel, inserts the immutable
+membership and matching session, appends `member_joined`, advances the
+participant-directory version, and creates the joining agent's bootstrap job
+plus roster-refresh deliveries for the already active recipients. If any part
+fails, the membership is rolled back. Duplicate invitations return the stable
+conflict application error. The repository only writes SQLite; the service
+publishes the committed records and wakes recipients after the commit.
 
 A direct-message transaction serializes by agent user with `BEGIN IMMEDIATE`.
 It returns an existing mapping unchanged or creates a channel named from the
-immutable agent display name, its sole membership and idle session, and the
-mapping together. Normal channel listing excludes mapped direct-message
-channels, while the direct-message query returns the same trusted member and
-session summary. The two navigation collections are read from one SQLite
-snapshot, so a concurrent direct-message creation cannot duplicate its backing
-channel in the response. A mapped channel rejects further invitations.
+immutable agent display name, its sole membership and session, the mapping,
+the `member_joined` activity, and the joining session's bootstrap delivery
+together. Normal channel listing excludes mapped direct-message channels,
+while the direct-message query returns the same trusted member and session
+summary. The two navigation collections are read from one SQLite snapshot, so
+a concurrent direct-message creation cannot duplicate its backing channel in
+the response. A mapped channel rejects further invitations.
 
 Channel insertion takes a `CanonicalWorkingDirectory` value rather than a raw
-frontend request string. The future channel service owns filesystem existence,
+frontend request string. `ChannelService` owns filesystem existence,
 directory, and canonicalization checks before it constructs that repository
 input.
 
@@ -53,17 +62,22 @@ an allocation/read race between concurrent channel writers.
 Transcript reads use `seq` keysets only. `before` pages are newest-first and
 strictly precede their cursor; `after` pages are oldest-first and strictly
 follow it. They request one extra record to report a continuation and never
-use offset pagination. The prepared-turn context read selects only typed
-`message` events after a session's delivery cursor, in ascending sequence
-order, and asks SQLite for one bounded overflow row while measuring raw UTF-8
-message bytes before text crosses into Rust. Lifecycle and tool events cannot
-become Codex context.
+use offset pagination. Prepared-delivery reads use the claimed job's
+high-water sequence: a joined delivery reads message-only history through its
+bootstrap boundary, while current activity reads messages plus typed membership
+events after the effective activity cursor. Both sections are ascending,
+bounded independently by row count, per-message bytes, and aggregate message
+bytes before JSON crosses into Rust. Lifecycle and tool events cannot become
+Codex context.
 
 Channel transcript reads first validate the channel, so a valid channel with no
-events is distinguishable from an unknown channel. They also load the invited
-member summaries for that channel in stable invitation order, providing the UI
-with trusted agent identities and session summaries instead of relying on
-event payloads to reconstruct authors.
+events is distinguishable from an unknown channel. They also load the active
+invited-member summaries for that channel in stable invitation order, providing
+the UI with trusted agent identities and session summaries instead of relying
+on event payloads to reconstruct authors. A separate public historical-agent
+directory includes deactivated memberships so saved author labels and resolved
+mentions remain stable without returning those agents as active members or
+exposing their private instructions.
 
 The repository exposes stable FIFO reads for a session's queued jobs, session
 lookup by its invited `(channel, agent user)` pair or durable session ID, job
@@ -75,10 +89,13 @@ and mark its session `failed`. It deliberately leaves queued jobs untouched
 and never dispatches them.
 
 Explicit retry also uses an immediate transaction. Only a `failed` or
-`interrupted` job can become `queued`; the same durable row retains its
-`created_at` FIFO key and trigger sequence, increments its attempt count, and
-clears failure/start/finish fields. Its session is returned to `queued` in the
-same commit. All other job states return the stable conflict error.
+`interrupted` job can be retried. With no queued successor, the same durable
+row retains its `created_at` FIFO key and delivery high-water, increments its
+attempt count, clears failure/start/finish fields, and returns its session to
+`queued`. If new activity already created the one allowed queued follow-up,
+that successor covers the failed range; retry increments its attempt count and
+returns it with the session to `queued`, while retaining the predecessor as a
+terminal audit. All other job states return the stable conflict error.
 
 Posting a local-user message starts a SQLite immediate write transaction before
 it validates the channel and every explicit target agent against
@@ -100,7 +117,13 @@ matches and returns whether it did. Job failures use the typed
 `SanitizedFailure` JSON value; provider-session IDs and timestamps are bound as
 typed values. Delivery-cursor advancement is a separate guarded update: the
 target must be a later, existing `message` event in that session's channel, so
-callers cannot advance a cursor to a tool or lifecycle event.
+callers cannot advance a cursor to a tool or lifecycle event. Prompt acceptance
+advances that message cursor only to the latest message actually quoted to the
+provider, including joined-session history, and advances the separate activity
+cursor through the claimed high-water. A membership-only delivery consequently
+advances no fabricated message cursor. A running claim already covered by its
+activity cursor completes with its terminal audit lifecycle without starting a
+provider.
 
 For a running turn, the repository also owns three guarded immediate
 transactions: prompt-acceptance cursor advancement, compact normalized tool
@@ -119,9 +142,22 @@ provider process without requeuing or incrementing the job.
 
 # Related documents
 
-- [Embedded SQLite migrations](./database-migrations.md) - The schema and
-  storage validation used by repository queries.
+- [First-run SQLite schema bootstrap](./database-bootstrap.md) - The schema
+  and storage validation used by repository queries.
 - [Backend test database helper](./backend-test-database.md) - Isolated,
-  migrated SQLite instances for repository tests.
+  current-schema SQLite instances for repository tests.
 - [Provider session resume and transcript rebuild](./provider-session-rebuild.md) -
   Provider-only context recovery under the running-job guard.
+
+## Asynchronous delivery contract
+
+The repository allocates canonical message and membership sequences and
+coalesces each activity into at most one queued delivery per active session.
+Each job has a high-water sequence, canonical reason set, optional joined
+history boundary, and durable `eligible_at` deadline. New activity advances
+that row, unions reasons, and restarts its quiet window; activity during a
+running turn creates one future queued delivery instead.
+
+Invitation, first direct-message creation, and agent deactivation each commit
+their membership event and recipient deliveries in the same transaction. The
+service publishes returned records and wakes recipients only after commit.

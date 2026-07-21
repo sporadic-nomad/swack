@@ -75,3 +75,21 @@ session no longer satisfy its guarded claim.
   narrow, fakeable provider invocation boundary used by a running worker.
 - [Durable agent turn outcomes](./agent-turn-outcomes.md) - Prompt acceptance,
   transient output, and the terminal transactions a worker commits.
+
+## Quiet windows and follow-up work
+
+Workers claim only when a delivery's durable `eligible_at` deadline has passed.
+Before then a worker waits for that deadline or a newer wake generation and
+rereads SQLite. Queued work behind a failed session remains durable until an
+explicit retry returns that session to `queued`.
+
+There is one queued-job slot per session. When a running job fails after
+activity has filled that slot, retry resumes the queued follow-up because its
+high-water already covers the failed delivery. The failed predecessor remains a
+terminal audit record, and the worker is woken only after the retry transaction
+commits the successor and session state.
+
+Visible output commits the message, ceiling increment, terminal state, and
+downstream deliveries together. The runtime publishes committed records and
+then wakes each recipient. Stale, silent, and ceiling-suppressed completions
+create no downstream wake.

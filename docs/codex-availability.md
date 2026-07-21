@@ -9,7 +9,7 @@ timestamp: 2026-07-19T00:00:00Z
 # Decision
 
 Swack treats Codex availability as launch-scoped, in-memory application state.
-On startup it opens and migrates SQLite before it checks the local CLI, so an
+On startup it opens SQLite before it checks the local CLI, so an
 unavailable CLI never prevents durable channel and transcript reads.
 
 # Discovery and validation
@@ -49,8 +49,8 @@ unsupported selected model.
 
 # Related documents
 
-- [Embedded SQLite migrations](./database-migrations.md) - Database startup
-  and durable state rules.
+- [First-run SQLite schema bootstrap](./database-bootstrap.md) - Database
+  startup and durable state rules.
 - [SQLite repository layer](./repository-layer.md) - Read and write ownership
   for durable channel state.
 - [Backend implementation plan](../BACKEND_IMPLEMENTATION_PLAN.md) - The V1

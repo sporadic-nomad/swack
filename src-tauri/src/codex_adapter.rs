@@ -16,13 +16,13 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
-    sync::{mpsc, Mutex},
+    sync::{mpsc, watch, Mutex},
 };
 
 use crate::{
     app_state::{AppState, VerifiedCodexExecutable},
-    domain::{AgentFailureCode, AgentSession, PreparedTurn, ToolOutcome},
-    turn_context::render_prepared_turn_prompt,
+    domain::{AgentFailureCode, AgentSession, PreparedDelivery, ToolOutcome},
+    turn_context::{render_delivery_envelope, render_session_bootstrap, NO_REPLY_MARKER},
 };
 
 const CODEX_SANDBOX_ARGUMENT: &str = "--sandbox";
@@ -452,15 +452,30 @@ impl AgentError {
     }
 }
 
-/// The bounded terminal provider data a runtime needs to finalize one successful turn.
+/// The bounded terminal provider outcome a runtime needs to finalize one turn.
 ///
-/// `final_text` is extracted only from a bounded `agent_message` JSONL item;
-/// it is not raw stdout. The runtime remains solely responsible for deciding
-/// whether that text becomes a canonical message in a later task.
+/// It is extracted only from a bounded `agent_message` JSONL item, never raw
+/// stdout. The adapter recognizes the private no-reply protocol token here so
+/// downstream code cannot accidentally persist it as a visible message.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TurnResult {
     pub provider_session_id: Option<String>,
-    pub final_text: String,
+    pub outcome: TurnOutcome,
+}
+
+/// The only successful terminal provider outcomes Swack accepts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnOutcome {
+    /// A bounded visible agent response that may become a channel message.
+    VisibleText(String),
+    /// The exact private marker authorizes optional silence.
+    NoReply,
+}
+
+impl Default for TurnOutcome {
+    fn default() -> Self {
+        Self::VisibleText(String::new())
+    }
 }
 
 /// Provider-neutral execution boundary used by the per-session runtime.
@@ -471,7 +486,7 @@ pub trait CodingAgentAdapter: Send + Sync {
     fn run_turn<'a>(
         &'a self,
         session: &'a AgentSession,
-        turn: PreparedTurn,
+        turn: PreparedDelivery,
         sink: AgentEventSink,
         process_supervisor: Arc<dyn TurnProcessSupervisor>,
     ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>>;
@@ -500,7 +515,7 @@ impl CodexAdapter {
     async fn command_spec(
         &self,
         session: &AgentSession,
-        turn: &PreparedTurn,
+        turn: &PreparedDelivery,
     ) -> Result<CodexCommandSpec, AgentError> {
         let executable = self
             .app_state
@@ -514,7 +529,7 @@ impl CodexAdapter {
     async fn spawn_turn(
         &self,
         session: &AgentSession,
-        turn: &PreparedTurn,
+        turn: &PreparedDelivery,
     ) -> Result<Child, AgentError> {
         tracing::debug!(
             agent_session_id = %session.id,
@@ -539,10 +554,18 @@ impl CodexAdapter {
     }
 
     /// Applies fixed process configuration after command arguments are built.
-    fn configure_child_process(&self, command: &mut Command, turn: &PreparedTurn) {
-        if turn.channel.working_directory.is_none() {
-            command.current_dir(&self.general_codex_working_directory);
-        }
+    ///
+    /// `codex exec resume` has no `--cd` option, so the process working
+    /// directory carries the durable channel context for resumed turns. Fresh
+    /// turns also use it as a defense-in-depth match for their `--cd` argument.
+    fn configure_child_process(&self, command: &mut Command, turn: &PreparedDelivery) {
+        let working_directory = turn
+            .channel
+            .working_directory
+            .as_deref()
+            .map(Path::new)
+            .unwrap_or(&self.general_codex_working_directory);
+        command.current_dir(working_directory);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -555,12 +578,12 @@ impl CodingAgentAdapter for CodexAdapter {
     fn run_turn<'a>(
         &'a self,
         session: &'a AgentSession,
-        turn: PreparedTurn,
+        turn: PreparedDelivery,
         sink: AgentEventSink,
         process_supervisor: Arc<dyn TurnProcessSupervisor>,
     ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
         Box::pin(async move {
-            let prompt = render_prepared_turn_prompt(&turn);
+            let prompt = render_turn_prompt(session, &turn);
             let is_resumed_session = session.provider_session_id.is_some();
             let child = Arc::new(ManagedCodexChild::new(
                 self.spawn_turn(session, &turn).await?,
@@ -579,15 +602,20 @@ impl CodingAgentAdapter for CodexAdapter {
             };
             // Completion is deliberately retained by the stdout normalizer
             // until both readers and the process itself have succeeded.
-            // Other live events can continue to use the cloned sink.
+            // The reader drains immediately, but waits before publishing its
+            // first event so a fast Codex process cannot beat the durable
+            // stdin acknowledgement below.
+            let (prompt_accepted_sender, prompt_accepted_receiver) = watch::channel(false);
             let stdout_task = tokio::spawn(consume_codex_stdout(
                 stdout,
                 sink.clone(),
                 is_resumed_session,
+                prompt_accepted_receiver,
             ));
             let stderr_task = tokio::spawn(consume_codex_stderr(stderr, is_resumed_session));
 
             let Some(mut stdin) = child.take_stdin().await else {
+                drop(prompt_accepted_sender);
                 let stderr_diagnostic =
                     abort_child_and_join_readers(&child, stdout_task, stderr_task).await;
                 stderr_diagnostic.log_failure_summary();
@@ -598,13 +626,25 @@ impl CodingAgentAdapter for CodexAdapter {
 
             if let Err(error) = write_and_close_prompt(&mut stdin, &prompt).await {
                 drop(stdin);
+                drop(prompt_accepted_sender);
                 let stderr_diagnostic =
                     abort_child_and_join_readers(&child, stdout_task, stderr_task).await;
                 stderr_diagnostic.log_failure_summary();
                 return Err(stderr_diagnostic.prefer_session_unavailable(error));
             }
             drop(stdin);
-            sink.emit(AgentEvent::PromptAccepted)?;
+            if let Err(error) = sink.emit(AgentEvent::PromptAccepted) {
+                drop(prompt_accepted_sender);
+                let stderr_diagnostic =
+                    abort_child_and_join_readers(&child, stdout_task, stderr_task).await;
+                stderr_diagnostic.log_failure_summary();
+                return Err(stderr_diagnostic.prefer_session_unavailable(error));
+            }
+            // Signal only after the acknowledgement has entered the same
+            // bounded event queue that the runtime observes. This preserves
+            // the protocol ordering even when Codex emits `thread.started`
+            // before its stdin close has returned to this task.
+            let _ = prompt_accepted_sender.send(true);
 
             let normalized_output = match await_reader_task(stdout_task).await {
                 Ok(normalized_output) => normalized_output,
@@ -646,6 +686,24 @@ impl CodingAgentAdapter for CodexAdapter {
                 &sink,
             )
         })
+    }
+}
+
+/// Renders the sole stdin prompt for one provider invocation.
+///
+/// A durable provider-session ID means Codex will resume an already bootstrapped
+/// conversation, so it receives only fresh quoted delivery data. Clearing that
+/// ID during recovery deliberately takes the new-session path and establishes
+/// the same fixed bootstrap before any durable history or current activity.
+fn render_turn_prompt(session: &AgentSession, turn: &PreparedDelivery) -> String {
+    if session.provider_session_id.is_some() {
+        render_delivery_envelope(turn)
+    } else {
+        format!(
+            "{}\n{}",
+            render_session_bootstrap(turn),
+            render_delivery_envelope(turn)
+        )
     }
 }
 
@@ -735,6 +793,7 @@ async fn consume_codex_stdout<R>(
     mut reader: R,
     sink: AgentEventSink,
     is_resumed_session: bool,
+    mut prompt_accepted: watch::Receiver<bool>,
 ) -> Result<NormalizedTurnOutput, AgentError>
 where
     R: AsyncRead + Unpin,
@@ -760,6 +819,7 @@ where
             }
 
             if *byte == b'\n' {
+                wait_for_prompt_acceptance(&mut prompt_accepted).await?;
                 normalize_stdout_line(&line, &mut output, &sink, is_resumed_session)?;
                 line.clear();
                 continue;
@@ -773,17 +833,37 @@ where
     }
 
     if !line.is_empty() {
+        wait_for_prompt_acceptance(&mut prompt_accepted).await?;
         normalize_stdout_line(&line, &mut output, &sink, is_resumed_session)?;
     }
 
     Ok(output)
 }
 
+/// Holds streamed provider records until the runtime has acknowledged stdin.
+///
+/// The stdout task is already reading before this wait, so Codex diagnostics
+/// cannot block prompt delivery. The wait occurs immediately before the first
+/// line is normalized and emitted, which keeps `PromptAccepted` first in the
+/// runtime event protocol without advancing a durable cursor before stdin
+/// closes successfully.
+async fn wait_for_prompt_acceptance(
+    prompt_accepted: &mut watch::Receiver<bool>,
+) -> Result<(), AgentError> {
+    while !*prompt_accepted.borrow() {
+        prompt_accepted
+            .changed()
+            .await
+            .map_err(|_| AgentError::ProcessFailed)?;
+    }
+    Ok(())
+}
+
 /// Holds the only bounded data retained from parsed stdout for a successful turn.
 #[derive(Default)]
 struct NormalizedTurnOutput {
     provider_session_id: Option<String>,
-    final_text: String,
+    final_outcome: Option<TurnOutcome>,
     completed: bool,
 }
 
@@ -793,9 +873,13 @@ impl NormalizedTurnOutput {
             return Err(AgentError::OutputInvalid);
         }
 
+        let Some(outcome) = self.final_outcome else {
+            return Err(AgentError::OutputInvalid);
+        };
+
         Ok(TurnResult {
             provider_session_id: self.provider_session_id,
-            final_text: self.final_text,
+            outcome,
         })
     }
 }
@@ -943,12 +1027,18 @@ fn normalize_item_event(
     event_kind: ItemEventKind,
 ) -> Result<(), AgentError> {
     let item = required_object(event, "item")?;
-    validate_item(item)?;
     let item_type = required_object_string(item, "type")?;
 
     if matches!(event_kind, ItemEventKind::Updated) {
+        // Updates are provider progress snapshots. Swack neither renders nor
+        // persists them, and recent Codex versions may omit the terminal-only
+        // fields from an in-progress agent-message update. Retain only the
+        // universal identifier/type validation before dropping the snapshot.
+        validate_item(item, event_kind)?;
         return Ok(());
     }
+
+    validate_item(item, event_kind)?;
 
     if matches!(event_kind, ItemEventKind::Completed) && item_type == "agent_message" {
         let text = required_object_string(item, "text")?;
@@ -956,8 +1046,22 @@ fn normalize_item_event(
             return Err(AgentError::OutputLimitExceeded);
         }
         let text = text.to_owned();
-        sink.emit(AgentEvent::TextDelta { text: text.clone() })?;
-        output.final_text = text;
+        let outcome = if text == NO_REPLY_MARKER {
+            // Optional silence is an exact private protocol token. It is never
+            // a transient delta, so it cannot flash in the UI or enter a
+            // transcript.
+            TurnOutcome::NoReply
+        } else {
+            // Blank output is not an implicit silence outcome. A marker in
+            // otherwise visible text is also invalid, rather than allowing a
+            // private control token to leak into transient or durable output.
+            if text.trim().is_empty() || text.contains(NO_REPLY_MARKER) {
+                return Err(AgentError::OutputInvalid);
+            }
+            sink.emit(AgentEvent::TextDelta { text: text.clone() })?;
+            TurnOutcome::VisibleText(text)
+        };
+        output.final_outcome = Some(outcome);
         return Ok(());
     }
 
@@ -1052,14 +1156,18 @@ fn validate_turn_completed_event(event: &serde_json::Value) -> Result<(), AgentE
 /// Validates the v0.144.5 item shape without copying provider fields into a
 /// normalized event. Unknown item types are intentionally ignored after their
 /// universally required `id` and `type` are structurally checked.
-fn validate_item(item: &serde_json::Map<String, serde_json::Value>) -> Result<(), AgentError> {
+fn validate_item(
+    item: &serde_json::Map<String, serde_json::Value>,
+    event_kind: ItemEventKind,
+) -> Result<(), AgentError> {
     required_object_string(item, "id")?;
     let item_type = required_object_string(item, "type")?;
 
     match item_type {
-        "agent_message" | "reasoning" => {
+        "agent_message" | "reasoning" if matches!(event_kind, ItemEventKind::Completed) => {
             required_object_string(item, "text")?;
         }
+        "agent_message" | "reasoning" => optional_object_string(item, "text")?,
         "error" => {
             required_object_string(item, "message")?;
         }
@@ -1575,7 +1683,7 @@ impl CodexCommandSpec {
 fn build_codex_command_spec(
     executable: VerifiedCodexExecutable,
     session: &AgentSession,
-    turn: &PreparedTurn,
+    turn: &PreparedDelivery,
 ) -> Result<CodexCommandSpec, AgentError> {
     if session.id != turn.session_id {
         return Err(AgentError::InvalidTurn);
@@ -1604,7 +1712,9 @@ fn build_codex_command_spec(
 
     if let Some(provider_session_id) = provider_session_id {
         arguments.push(OsString::from(CODEX_RESUME_ARGUMENT));
-        arguments.extend(turn_arguments(model, working_directory));
+        // `codex exec resume` does not support `--cd`; `configure_child_process`
+        // applies the same validated context as the process working directory.
+        arguments.extend(turn_arguments(model, None));
         arguments.push(provider_session_id);
     } else {
         arguments.extend(turn_arguments(model, working_directory));
@@ -1699,10 +1809,13 @@ mod tests {
     use crate::{
         app_state::AppState,
         domain::{
-            AgentSessionId, AgentSessionStatus, AgentUserId, ChannelId, PreparedTurnAgent,
-            PreparedTurnChannel, PreparedTurnMessage, PreparedTurnMessageAuthor,
-            PreparedTurnMessageRange, Timestamp,
+            AgentSessionId, AgentSessionStatus, AgentUserId, ChannelId, DeliveryReason,
+            DeliveryReasons, ParticipantDirectory, PreparedDeliveryActivity,
+            PreparedDeliveryActivityRange, PreparedDeliveryAgent, PreparedDeliveryChannel,
+            PreparedDeliveryMessage, PreparedDeliveryMessageAuthor, PreparedDeliveryMessageRange,
+            Timestamp,
         },
+        turn_context::render_prepared_delivery_prompt,
     };
 
     #[tokio::test]
@@ -1772,13 +1885,71 @@ mod tests {
                 "--model",
                 "gpt-5-codex",
                 "--skip-git-repo-check",
-                "--cd",
-                working_directory.as_str(),
                 "0197e716-6578-74a0-b1d1-17f5f961ed3a",
                 "-",
             ]
         );
         assert_prompt_is_not_an_argument(&command_spec, &turn);
+    }
+
+    #[test]
+    fn session_bootstrap_is_emitted_once_for_new_and_rebuilt_sessions() {
+        let new_session = session(None);
+        let resumed_session = session(Some("0197e716-6578-74a0-b1d1-17f5f961ed3a"));
+        // Recovery clears only the provider-owned ID. It must therefore take
+        // the same bootstrap path as a genuinely new provider session.
+        let mut rebuilt_session = resumed_session.clone();
+        rebuilt_session.provider_session_id = None;
+        let mut turn = turn(
+            new_session.id,
+            "/workspace/project",
+            "current channel activity",
+        );
+        turn.historical_message_range = PreparedDeliveryMessageRange {
+            after_sequence: 0,
+            first_message_seq: Some(1),
+            last_message_seq: Some(1),
+        };
+        turn.historical_messages = vec![PreparedDeliveryMessage {
+            sequence: 1,
+            author: PreparedDeliveryMessageAuthor::LocalUser,
+            text: "historical channel activity".to_owned(),
+            addressed_agent_user_ids: Vec::new(),
+        }];
+
+        let fresh_prompt = render_turn_prompt(&new_session, &turn);
+        let bootstrap = fresh_prompt
+            .find("<swack-fixed-instructions>")
+            .expect("a fresh provider session needs fixed Swack instructions");
+        let persona = fresh_prompt
+            .find("Review the change carefully.")
+            .expect("a fresh provider session needs the private persona");
+        let historical = fresh_prompt
+            .find("historical channel activity")
+            .expect("a rebuilt session retains quoted durable history");
+        let current = fresh_prompt
+            .find("current channel activity")
+            .expect("a rebuilt session retains current quoted activity");
+        assert!(bootstrap < persona && persona < historical && historical < current);
+        assert!(fresh_prompt.contains(NO_REPLY_MARKER));
+        assert_eq!(
+            fresh_prompt.matches("<swack-fixed-instructions>").count(),
+            1,
+            "a fresh provider prompt contains its fixed authority layer exactly once"
+        );
+
+        let rebuilt_prompt = render_turn_prompt(&rebuilt_session, &turn);
+        assert_eq!(
+            rebuilt_prompt, fresh_prompt,
+            "a cleared saved-session ID rebuilds the same fixed provider context"
+        );
+
+        let resumed_prompt = render_turn_prompt(&resumed_session, &turn);
+        assert!(resumed_prompt.contains("historical channel activity"));
+        assert!(resumed_prompt.contains("current channel activity"));
+        assert!(!resumed_prompt.contains("<swack-fixed-instructions>"));
+        assert!(!resumed_prompt.contains("Review the change carefully."));
+        assert!(!resumed_prompt.contains(NO_REPLY_MARKER));
     }
 
     #[tokio::test]
@@ -1830,6 +2001,27 @@ mod tests {
             command.as_std().get_current_dir(),
             Some(temporary_directory.path()),
             "folderless direct messages must not inherit Swack's launch directory"
+        );
+    }
+
+    #[test]
+    fn resumed_turn_uses_the_validated_channel_context_as_its_process_directory() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
+        let working_directory = canonical_directory(temporary_directory.path());
+        let adapter = CodexAdapter::new(
+            available_app_state(),
+            PathBuf::from("/unused-general-codex-directory"),
+        );
+        let session = session(Some("0197e716-6578-74a0-b1d1-17f5f961ed3a"));
+        let turn = turn(session.id, &working_directory, "general prompt");
+        let mut command = Command::new("codex");
+
+        adapter.configure_child_process(&mut command, &turn);
+
+        assert_eq!(
+            command.as_std().get_current_dir(),
+            Some(Path::new(&working_directory)),
+            "resumed turns use their channel context without an unsupported --cd argument"
         );
     }
 
@@ -1895,6 +2087,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fast_stdout_waits_for_prompt_acknowledgement_before_emitting_events() {
+        let fixture = include_bytes!("../tests/fixtures/codex-jsonl/successful-turn.jsonl");
+        let (mut writer, reader) = tokio::io::duplex(fixture.len().saturating_add(1));
+        writer
+            .write_all(fixture)
+            .await
+            .expect("the fixture writer should accept the JSONL records");
+        writer
+            .shutdown()
+            .await
+            .expect("the fixture writer should close");
+
+        let (sink, mut receiver) = AgentEventSink::channel();
+        let (prompt_accepted_sender, prompt_accepted_receiver) = watch::channel(false);
+        let stdout_task = tokio::spawn(consume_codex_stdout(
+            reader,
+            sink,
+            false,
+            prompt_accepted_receiver,
+        ));
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), receiver.recv())
+                .await
+                .is_err(),
+            "a fast provider must not publish before the durable prompt acknowledgement"
+        );
+
+        prompt_accepted_sender
+            .send(true)
+            .expect("the stdout task should still wait for acknowledgement");
+        let output = stdout_task
+            .await
+            .expect("the stdout task should not panic")
+            .expect("the valid fixture should normalize after acknowledgement");
+        assert!(output.completed);
+        assert!(
+            matches!(
+                receiver.recv().await,
+                Some(AgentEvent::SessionEstablished { .. })
+            ),
+            "the first normalized provider event is released only after acknowledgement"
+        );
+    }
+
+    #[tokio::test]
     async fn known_jsonl_fixture_extracts_only_bounded_safe_runtime_events() {
         let fixture = include_bytes!("../tests/fixtures/codex-jsonl/successful-turn.jsonl");
         let (result, events) = consume_jsonl_fixture(fixture, false).await;
@@ -1903,7 +2141,7 @@ mod tests {
             result.expect("the known successful fixture should normalize"),
             TurnResult {
                 provider_session_id: Some("0197e716-6578-74a0-b1d1-17f5f961ed3a".to_owned()),
-                final_text: "Implemented the requested change.".to_owned(),
+                outcome: TurnOutcome::VisibleText("Implemented the requested change.".to_owned()),
             }
         );
         assert_eq!(
@@ -1938,13 +2176,7 @@ mod tests {
         let fixture = include_bytes!("../tests/fixtures/codex-jsonl/mapped-tool-lifecycle.jsonl");
         let (result, events) = consume_jsonl_fixture(fixture, false).await;
 
-        assert_eq!(
-            result.expect("the mapped tool fixture should normalize"),
-            TurnResult {
-                provider_session_id: Some("0197e716-6578-74a0-b1d1-17f5f961ed3a".to_owned()),
-                final_text: String::new(),
-            }
-        );
+        assert_eq!(result, Err(AgentError::OutputInvalid));
         assert_eq!(
             events,
             vec![
@@ -1992,7 +2224,6 @@ mod tests {
                     label: "Searching the web".to_owned(),
                     outcome: ToolOutcome::Completed,
                 },
-                AgentEvent::TurnCompleted,
             ]
         );
 
@@ -2017,11 +2248,80 @@ mod tests {
             result.expect("unknown events should be ignored"),
             TurnResult {
                 provider_session_id: Some("0197e716-6578-74a0-b1d1-17f5f961ed3a".to_owned()),
-                final_text: "Healthy after an unknown event.".to_owned(),
+                outcome: TurnOutcome::VisibleText("Healthy after an unknown event.".to_owned()),
             }
         );
         assert_eq!(events.len(), 3);
         assert!(matches!(events[2], AgentEvent::TurnCompleted));
+    }
+
+    #[tokio::test]
+    async fn in_progress_agent_message_snapshots_without_text_are_ignored() {
+        let fixture = br#"{"type":"thread.started","thread_id":"0197e716-6578-74a0-b1d1-17f5f961ed3a"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"agent_message"}}
+{"type":"item.updated","item":{"id":"item_0","type":"agent_message"}}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"[[SWACK_NO_REPLY_4b78790c]]"}}
+{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":0}}
+"#;
+        let (result, events) = consume_jsonl_fixture(fixture, false).await;
+
+        assert_eq!(
+            result.expect("progress snapshots must not invalidate a completed turn"),
+            TurnResult {
+                provider_session_id: Some("0197e716-6578-74a0-b1d1-17f5f961ed3a".to_owned()),
+                outcome: TurnOutcome::NoReply,
+            }
+        );
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::SessionEstablished {
+                    provider_session_id: "0197e716-6578-74a0-b1d1-17f5f961ed3a".to_owned(),
+                },
+                AgentEvent::TurnCompleted,
+            ],
+            "unrendered progress records must not produce transcript output"
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_or_marker_bearing_final_text_is_rejected_without_a_delta() {
+        for final_text in [
+            String::new(),
+            format!(" {NO_REPLY_MARKER}"),
+            format!("{NO_REPLY_MARKER} "),
+            format!("A visible reply must not contain {NO_REPLY_MARKER}."),
+        ] {
+            let final_item = serde_json::json!({
+                "type": "item.completed",
+                "item": {
+                    "id": "item_0",
+                    "type": "agent_message",
+                    "text": final_text,
+                },
+            });
+            let fixture = [
+                "{\"type\":\"thread.started\",\"thread_id\":\"0197e716-6578-74a0-b1d1-17f5f961ed3a\"}",
+                "{\"type\":\"turn.started\"}",
+                &final_item.to_string(),
+                "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"cached_input_tokens\":0,\"output_tokens\":1,\"reasoning_output_tokens\":0}}",
+            ]
+            .join("\n");
+            let (result, events) = consume_jsonl_fixture(fixture.as_bytes(), false).await;
+
+            assert_eq!(result, Err(AgentError::OutputInvalid));
+            assert!(
+                events
+                    .iter()
+                    .all(|event| !matches!(event, AgentEvent::TextDelta { .. })),
+                "invalid marker-like text must not reach the transient output stream"
+            );
+            assert!(
+                !format!("{events:?}").contains(NO_REPLY_MARKER),
+                "the private marker must not leak through a failed turn"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2238,7 +2538,8 @@ mod tests {
             agent_user_id: AgentUserId::new(),
             provider_session_id: provider_session_id.map(str::to_owned),
             status: AgentSessionStatus::Running,
-            last_delivered_seq: 4,
+            last_delivered_message_seq: 4,
+            last_processed_activity_seq: 4,
             last_completed_turn_seq: Some(3),
             created_at: timestamp.clone(),
             updated_at: timestamp,
@@ -2249,32 +2550,48 @@ mod tests {
         session_id: AgentSessionId,
         working_directory: &str,
         prompt_text: &str,
-    ) -> PreparedTurn {
-        PreparedTurn {
+    ) -> PreparedDelivery {
+        PreparedDelivery {
             session_id,
-            channel: PreparedTurnChannel {
+            channel: PreparedDeliveryChannel {
                 id: ChannelId::new(),
                 name: "Project alpha".to_owned(),
                 working_directory: Some(working_directory.to_owned()),
             },
-            agent: PreparedTurnAgent {
+            agent: PreparedDeliveryAgent {
                 id: AgentUserId::new(),
                 display_name: "Review agent".to_owned(),
                 model: "gpt-5-codex".to_owned(),
                 instructions: "Review the change carefully.".to_owned(),
             },
-            trigger_event_seq: 5,
-            message_range: PreparedTurnMessageRange {
-                after_sequence: 4,
-                first_message_seq: Some(5),
-                last_message_seq: Some(5),
+            delivery_through_seq: 5,
+            delivery_reasons: DeliveryReasons::single(DeliveryReason::Messages),
+            bootstrap_history_through_seq: None,
+            historical_message_range: PreparedDeliveryMessageRange {
+                after_sequence: 0,
+                first_message_seq: None,
+                last_message_seq: None,
             },
-            highest_delivered_seq: Some(5),
-            messages: vec![PreparedTurnMessage {
+            delivered_activity_range: PreparedDeliveryActivityRange {
+                after_sequence: 4,
+                through_sequence: 5,
+                first_activity_seq: Some(5),
+                last_activity_seq: Some(5),
+            },
+            historical_messages: Vec::new(),
+            delivered_activity: vec![PreparedDeliveryActivity::Message(PreparedDeliveryMessage {
                 sequence: 5,
-                author: PreparedTurnMessageAuthor::LocalUser,
+                author: PreparedDeliveryMessageAuthor::LocalUser,
                 text: prompt_text.to_owned(),
-            }],
+                addressed_agent_user_ids: Vec::new(),
+            })],
+            participant_directory: ParticipantDirectory {
+                version: 0,
+                participants: Vec::new(),
+            },
+            is_direct_message: false,
+            requires_visible_reply: false,
+            consecutive_agent_message_count: 0,
         }
     }
 
@@ -2293,9 +2610,15 @@ mod tests {
             .collect()
     }
 
-    fn assert_prompt_is_not_an_argument(command_spec: &CodexCommandSpec, turn: &PreparedTurn) {
-        let prompt = render_prepared_turn_prompt(turn);
-        assert!(prompt.contains(&turn.messages[0].text));
+    fn assert_prompt_is_not_an_argument(
+        command_spec: &CodexCommandSpec,
+        delivery: &PreparedDelivery,
+    ) {
+        let prompt = render_prepared_delivery_prompt(delivery);
+        let PreparedDeliveryActivity::Message(message) = &delivery.delivered_activity[0] else {
+            panic!("test delivery must contain a message");
+        };
+        assert!(prompt.contains(&message.text));
         assert!(command_spec
             .arguments()
             .iter()
@@ -2303,7 +2626,11 @@ mod tests {
         assert!(command_spec
             .arguments()
             .iter()
-            .all(|argument| !argument.to_string_lossy().contains(&turn.messages[0].text)));
+            .all(|argument| !argument.to_string_lossy().contains(&message.text)));
+        assert!(command_spec
+            .arguments()
+            .iter()
+            .all(|argument| !argument.to_string_lossy().contains(NO_REPLY_MARKER)));
     }
 
     async fn consume_jsonl_fixture(
@@ -2338,7 +2665,8 @@ mod tests {
             .await
             .expect("the in-memory fixture writer should close");
 
-        consume_codex_stdout(reader, sink, is_resumed_session).await
+        let (_prompt_accepted_sender, prompt_accepted_receiver) = watch::channel(true);
+        consume_codex_stdout(reader, sink, is_resumed_session, prompt_accepted_receiver).await
     }
 
     async fn consume_stderr_fixture(input: &[u8], is_resumed_session: bool) -> StderrDiagnostic {

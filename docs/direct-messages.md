@@ -30,17 +30,20 @@ Selecting an agent without a direct message opens a focused setup dialog. The
 user may choose an existing absolute directory for Codex's working context or
 leave it unset for a general conversation; Swack does not silently borrow the
 currently selected channel's directory. When unset, Codex runs without a
-`--cd` argument but starts in Swack's neutral app-data `general-codex`
-directory rather than the desktop launch directory. That directory is not a
-sandbox or security boundary. Swack also passes Codex's
+`--cd` argument for a fresh turn and starts in Swack's neutral app-data
+`general-codex` directory rather than the desktop launch directory. Resumed
+turns use that directory as their operating-system working directory because
+`exec resume` has no `--cd` option. That directory is not a sandbox or security
+boundary. Swack also passes Codex's
 `--skip-git-repo-check` flag for every turn, so this neutral direct-message
 directory and user-selected non-repository contexts can run.
 
 `create_direct_message` is availability-gated, creates the backing channel,
-membership, idle session, and mapping in one transaction, and returns the
-existing conversation when the agent already has one. The initial idle session
-emits the usual committed session update; no Codex process starts until a
-message is posted.
+membership, mapping, `member_joined` activity, and queued joined/bootstrap
+delivery in one transaction, and returns the existing conversation when the
+agent already has one. The service emits committed event, job, and session
+updates and wakes the agent after that commit; it does not start Codex
+synchronously.
 
 Every direct-message post must explicitly target the mapped agent user. The
 backend enforces the exact one-ID target list before appending an event, so a
@@ -60,3 +63,11 @@ creation, posting, and retry retain the normal availability gates.
   Command and post-commit notification rules.
 - [Durable frontend channel state](./frontend-durable-channel-state.md) - UI
   selection and forced-target behavior.
+
+## Joined delivery and addressing
+
+Creating a direct message atomically creates its membership, `member_joined`
+event, joined/bootstrap delivery, and queued session. The agent can therefore
+initialize without waiting for an ordinary post. Every local post carries the
+sole agent's durable ID as an address, making a visible reply mandatory while
+still using the same all-participant delivery model as workspace channels.

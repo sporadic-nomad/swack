@@ -1,9 +1,9 @@
 <script lang="ts">
-  import type { AgentUser, AppError, DeleteConfirmationDiagnosticStage } from "$lib/tauri-client";
+  import type { AgentUserSummary, AppError, DeleteConfirmationDiagnosticStage } from "$lib/tauri-client";
 
   type Props = {
     open: boolean;
-    agentUser: AgentUser | null;
+    agentUser: AgentUserSummary | null;
     error: AppError | null;
     isDeletingAgent: boolean;
     onClose: () => void;

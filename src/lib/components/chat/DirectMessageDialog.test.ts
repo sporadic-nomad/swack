@@ -7,8 +7,7 @@ const agentUser = {
   display_name: "Terra",
   provider: "codex" as const,
   model: "gpt-5.6-terra",
-  instructions: "Implement carefully.",
-  created_at: "2026-07-20T00:00:00Z"
+  role_summary: "General agent"
 };
 
 afterEach(cleanup);

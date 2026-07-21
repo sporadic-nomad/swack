@@ -228,7 +228,7 @@ mod tests {
     use super::*;
     use crate::domain::{
         AgentJobId, AgentJobStatus, AgentSessionStatus, ChannelEventId, ChannelEventPayload,
-        EventAuthorType, MessageEventPayload, Timestamp,
+        DeliveryReason, DeliveryReasons, EventAuthorType, MessageEventPayload, Timestamp,
     };
 
     #[test]
@@ -277,14 +277,17 @@ mod tests {
             author_agent_user_id: None,
             payload: ChannelEventPayload::Message(MessageEventPayload {
                 text: "Please investigate this failure.".to_owned(),
-                target_agent_user_ids: vec![],
+                addressed_agent_user_ids: vec![],
             }),
             created_at: timestamp.clone(),
         };
         let job = AgentJob {
             id: job_id,
             agent_session_id: session_id,
-            trigger_event_seq: 7,
+            delivery_through_seq: 7,
+            delivery_reasons: DeliveryReasons::single(DeliveryReason::Messages),
+            bootstrap_history_through_seq: None,
+            eligible_at: timestamp.clone(),
             status: AgentJobStatus::Queued,
             attempt_count: 0,
             failure: None,
@@ -298,7 +301,8 @@ mod tests {
             agent_user_id: crate::domain::AgentUserId::from_uuid(uuid(5)),
             provider_session_id: Some("provider-session-not-serialized".to_owned()),
             status: AgentSessionStatus::Queued,
-            last_delivered_seq: 6,
+            last_delivered_message_seq: 6,
+            last_processed_activity_seq: 6,
             last_completed_turn_seq: Some(3),
             created_at: timestamp.clone(),
             updated_at: timestamp,
@@ -318,7 +322,7 @@ mod tests {
                     "author_agent_user_id": null,
                     "type": "message",
                     "text": "Please investigate this failure.",
-                    "target_agent_user_ids": [],
+                    "addressed_agent_user_ids": [],
                     "created_at": "2026-07-19T00:00:00Z"
                 }
             })
@@ -330,7 +334,10 @@ mod tests {
                 "job": {
                     "id": "00000000-0000-4000-8000-000000000003",
                     "agent_session_id": "00000000-0000-4000-8000-000000000002",
-                    "trigger_event_seq": 7,
+                    "delivery_through_seq": 7,
+                    "delivery_reasons": ["messages"],
+                    "bootstrap_history_through_seq": null,
+                    "eligible_at": "2026-07-19T00:00:00Z",
                     "status": "queued",
                     "attempt_count": 0,
                     "failure": null,
@@ -361,7 +368,8 @@ mod tests {
                     "channel_id": "00000000-0000-4000-8000-000000000001",
                     "agent_user_id": "00000000-0000-4000-8000-000000000005",
                     "status": "queued",
-                    "last_delivered_seq": 6,
+                    "last_delivered_message_seq": 6,
+                    "last_processed_activity_seq": 6,
                     "last_completed_turn_seq": 3,
                     "created_at": "2026-07-19T00:00:00Z",
                     "updated_at": "2026-07-19T00:00:00Z"

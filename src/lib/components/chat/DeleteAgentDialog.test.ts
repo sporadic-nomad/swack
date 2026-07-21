@@ -9,8 +9,7 @@ const agentUser = {
   display_name: "Luna",
   provider: "codex" as const,
   model: "gpt-5.6-luna",
-  instructions: "Review changes.",
-  created_at: "2026-07-20T00:00:00Z"
+  role_summary: "General agent"
 };
 
 function renderDialog(overrides: Partial<{

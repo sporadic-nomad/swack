@@ -40,20 +40,21 @@ sequence is:
 
 ```text
 --sandbox danger-full-access --ask-for-approval never exec resume \
-  --json --model <model> --skip-git-repo-check --cd <canonical-directory> \
-  <provider-session-id> -
+  --json --model <model> --skip-git-repo-check <provider-session-id> -
 ```
 
-For a direct message without a selected context, the adapter omits the `--cd`
-pair and sets the child process cwd to Swack's canonical app-data
-`general-codex` directory. This neutral directory prevents the process from
-inheriting the desktop launch directory; it is not a sandbox or security
-boundary. `--skip-git-repo-check` is part of every V1 turn because Swack has
-already validated or selected the working context and direct-message general
-chat can intentionally run outside a Git repository. The trailing `-` selects
-stdin. The prompt is written to that stdin pipe and the pipe is explicitly
-closed after the write. Prompt text, transcript messages, and profile
-instructions never appear in the executable arguments. V1 does not use either
+`exec resume` does not accept `--cd`. Every child therefore uses its selected
+canonical channel directory as its operating-system cwd; fresh turns retain
+the explicit `--cd` pair as well. A direct message without a selected context
+uses Swack's canonical app-data `general-codex` directory instead. This
+neutral directory prevents a process from inheriting the desktop launch
+directory; it is not a sandbox or security boundary. `--skip-git-repo-check`
+is part of every V1 turn because Swack has already validated or selected the
+working context and direct-message general chat can intentionally run outside
+a Git repository. The trailing `-` selects stdin. The prompt is written to
+that stdin pipe and the pipe is explicitly closed after the write. Prompt
+text, transcript messages, and profile instructions never appear in the
+executable arguments. V1 does not use either
 `--dangerously-bypass-approvals-and-sandbox` flag.
 
 When a saved-session resume returns the narrow `SessionUnavailable` category,

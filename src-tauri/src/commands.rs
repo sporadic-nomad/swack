@@ -26,7 +26,7 @@ use crate::{
         emit_channel_event_created_after_commit, AgentJobUpdatedEvent, AgentSessionUpdatedEvent,
         ChannelEventCreatedEvent,
     },
-    runtime::RuntimeManager,
+    runtime::{RuntimeManager, WorkerNotifier},
 };
 
 /// The only result convention for Tauri commands.
@@ -113,6 +113,25 @@ pub async fn delete_agent_user(
     for session in outcome.deactivation.updated_sessions {
         let _ = emit_agent_session_updated_after_commit(&app, AgentSessionUpdatedEvent { session });
     }
+    for event in outcome.deactivation.events {
+        let _ = emit_channel_event_created_after_commit(&app, ChannelEventCreatedEvent { event });
+    }
+    for delivery in outcome.deactivation.deliveries {
+        let _ = emit_agent_job_updated_after_commit(
+            &app,
+            AgentJobUpdatedEvent {
+                channel_id: delivery.session.channel_id,
+                job: delivery.job,
+            },
+        );
+        let _ = emit_agent_session_updated_after_commit(
+            &app,
+            AgentSessionUpdatedEvent {
+                session: delivery.session.clone(),
+            },
+        );
+        runtime_manager.notify_session_has_queued_job(delivery.session.id);
+    }
 
     Ok(outcome.response)
 }
@@ -178,8 +197,9 @@ pub async fn create_direct_message(
     app: AppHandle,
     app_state: State<'_, AppState>,
     database: State<'_, SqlitePool>,
+    runtime_manager: State<'_, RuntimeManager>,
 ) -> CommandResult<CreateDirectMessageResponse> {
-    ChannelService::with_frontend_event_emitter(database.inner(), &app)
+    ChannelService::with_post_commit_dependencies(database.inner(), &app, runtime_manager.inner())
         .create_direct_message(app_state.inner(), request)
         .await
 }
@@ -235,15 +255,16 @@ pub async fn invite_agent_to_channel(
     app: AppHandle,
     app_state: State<'_, AppState>,
     database: State<'_, SqlitePool>,
+    runtime_manager: State<'_, RuntimeManager>,
 ) -> CommandResult<InviteAgentToChannelResponse> {
-    ChannelService::with_frontend_event_emitter(database.inner(), &app)
+    ChannelService::with_post_commit_dependencies(database.inner(), &app, runtime_manager.inner())
         .invite_agent_to_channel(app_state.inner(), request)
         .await
 }
 
 /// Persists one explicit local-user message through the post-commit service boundary.
 ///
-/// The service commits the message and all target jobs before it emits a
+/// The service commits the message and all coalesced delivery jobs before it emits a
 /// durable event or notifies the runtime. Runtime notification does not
 /// construct a Codex process at this boundary.
 #[tauri::command]
@@ -259,11 +280,12 @@ pub async fn post_channel_message(
         .await
 }
 
-/// Deliberately requeues a failed or interrupted job through the post-commit service boundary.
+/// Deliberately retries a failed or interrupted delivery through the post-commit service boundary.
 ///
 /// The service gates Codex availability before it accesses SQLite. Once the
-/// same durable job row is queued again, the service emits its committed job
-/// and session state and wakes only that session's runtime worker.
+/// resulting queued delivery is committed, the service emits its job and
+/// session state and wakes only that session's runtime worker. A coalesced
+/// queued successor may be resumed when it already covers the failed range.
 #[tauri::command]
 pub async fn retry_agent_job(
     request: RetryAgentJobRequest,
@@ -283,10 +305,11 @@ mod tests {
 
     use crate::domain::{
         AppError, CreateAgentUserRequest, CreateChannelRequest, CreateDirectMessageRequest,
-        DeleteChannelRequest, GetAgentSessionRequest, GetChannelUnreadCountRequest,
-        GetCodexAvailabilityRequest, InviteAgentToChannelRequest, ListAgentUsersRequest,
-        ListChannelEventsRequest, ListChannelsRequest, LogDeleteConfirmationDiagnosticRequest,
-        PostChannelMessageRequest, RecheckCodexAvailabilityRequest, RetryAgentJobRequest,
+        DeleteChannelRequest, GetAgentSessionRequest, GetAgentSessionResponse,
+        GetChannelUnreadCountRequest, GetCodexAvailabilityRequest, InviteAgentToChannelRequest,
+        ListAgentUsersRequest, ListChannelEventsRequest, ListChannelsRequest,
+        LogDeleteConfirmationDiagnosticRequest, PostChannelMessageRequest,
+        RecheckCodexAvailabilityRequest, RetryAgentJobRequest, RetryAgentJobResponse,
     };
 
     #[test]
@@ -365,9 +388,16 @@ mod tests {
         let valid_request = json!({
             "display_name": "Review agent",
             "model": "gpt-5.6-terra",
+            "role_summary": "Security-focused reviewer",
             "instructions": "Review the requested changes."
         });
         assert!(serde_json::from_value::<CreateAgentUserRequest>(valid_request).is_ok());
+        assert!(serde_json::from_value::<CreateAgentUserRequest>(json!({
+            "display_name": "Review agent",
+            "model": "gpt-5.6-terra",
+            "instructions": "Review the requested changes."
+        }))
+        .is_err());
 
         for client_owned_field in [
             ("provider", json!("claude_code")),
@@ -377,6 +407,7 @@ mod tests {
             let mut request = json!({
                 "display_name": "Review agent",
                 "model": "gpt-5.6-terra",
+                "role_summary": "Security-focused reviewer",
                 "instructions": "Review the requested changes."
             });
             request[client_owned_field.0] = client_owned_field.1;
@@ -539,22 +570,109 @@ mod tests {
     }
 
     #[test]
-    fn post_message_request_accepts_only_typed_explicit_target_ids() {
+    fn post_message_request_requires_addressed_ids_and_rejects_legacy_target_ids() {
         let channel_id = "00000000-0000-4000-8000-000000000001";
         let agent_user_id = "00000000-0000-4000-8000-000000000002";
 
         assert!(serde_json::from_value::<PostChannelMessageRequest>(json!({
             "channel_id": channel_id,
             "text": "Please investigate this.",
-            "target_agent_user_ids": [agent_user_id]
+            "addressed_agent_user_ids": [agent_user_id]
         }))
         .is_ok());
         assert!(serde_json::from_value::<PostChannelMessageRequest>(json!({
             "channel_id": channel_id,
             "text": "Please investigate this.",
-            "target_agent_user_ids": [agent_user_id],
-            "arbitrary_frontend_json": { "dispatch_all": true }
+            "addressed_agent_user_ids": []
+        }))
+        .is_ok());
+
+        let stale_target_only_error = serde_json::from_value::<PostChannelMessageRequest>(json!({
+            "channel_id": channel_id,
+            "text": "Please investigate this.",
+            "target_agent_user_ids": [agent_user_id]
+        }))
+        .expect_err("legacy target-only requests must be rejected")
+        .to_string();
+        assert!(stale_target_only_error.contains("target_agent_user_ids"));
+        assert!(serde_json::from_value::<PostChannelMessageRequest>(json!({
+            "channel_id": channel_id,
+            "text": "Please investigate this.",
+            "addressed_agent_user_ids": [agent_user_id],
+            "target_agent_user_ids": [agent_user_id]
         }))
         .is_err());
+    }
+
+    #[test]
+    fn session_and_job_results_expose_delivery_and_cursor_fields() {
+        let channel_id = "00000000-0000-4000-8000-000000000001";
+        let agent_user_id = "00000000-0000-4000-8000-000000000002";
+        let session_id = "00000000-0000-4000-8000-000000000003";
+        let timestamp = "2026-07-21T10:00:00Z";
+        let session = json!({
+            "id": session_id,
+            "channel_id": channel_id,
+            "agent_user_id": agent_user_id,
+            "status": "queued",
+            "last_delivered_message_seq": 4,
+            "last_processed_activity_seq": 7,
+            "last_completed_turn_seq": 6,
+            "created_at": timestamp,
+            "updated_at": timestamp
+        });
+
+        let session_response: GetAgentSessionResponse = serde_json::from_value(json!({
+            "session": session
+        }))
+        .expect("the session result must expose both durable cursors");
+        let serialized_session = serde_json::to_value(session_response).unwrap();
+        assert_eq!(
+            serialized_session["session"]["last_delivered_message_seq"],
+            4
+        );
+        assert_eq!(
+            serialized_session["session"]["last_processed_activity_seq"],
+            7
+        );
+        assert!(serialized_session["session"]
+            .get("trigger_event_seq")
+            .is_none());
+
+        let retry_response: RetryAgentJobResponse = serde_json::from_value(json!({
+            "job": {
+                "id": "00000000-0000-4000-8000-000000000004",
+                "agent_session_id": session_id,
+                "delivery_through_seq": 7,
+                "delivery_reasons": ["messages", "joined"],
+                "bootstrap_history_through_seq": 3,
+                "eligible_at": timestamp,
+                "status": "queued",
+                "attempt_count": 2,
+                "failure": null,
+                "started_at": null,
+                "finished_at": null,
+                "created_at": timestamp
+            },
+            "session": {
+                "id": session_id,
+                "channel_id": channel_id,
+                "agent_user_id": agent_user_id,
+                "status": "queued",
+                "last_delivered_message_seq": 4,
+                "last_processed_activity_seq": 7,
+                "last_completed_turn_seq": 6,
+                "created_at": timestamp,
+                "updated_at": timestamp
+            }
+        }))
+        .expect("the retry result must expose the coalesced delivery contract");
+        let serialized_retry = serde_json::to_value(retry_response).unwrap();
+        let job = &serialized_retry["job"];
+        assert_eq!(job["delivery_through_seq"], 7);
+        assert_eq!(job["delivery_reasons"], json!(["messages", "joined"]));
+        assert_eq!(job["bootstrap_history_through_seq"], 3);
+        assert_eq!(job["eligible_at"], timestamp);
+        assert!(job.get("trigger_event_seq").is_none());
     }
 }

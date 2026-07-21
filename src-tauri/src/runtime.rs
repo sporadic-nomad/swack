@@ -13,12 +13,12 @@ use std::{
 };
 
 use sqlx::SqlitePool;
-use tokio::task::JoinHandle;
+use tokio::{sync::Notify, task::JoinHandle};
 
 use crate::{
     codex_adapter::{
         validate_agent_event, ActiveAgentProcess, ActiveProcessRegistration, AgentError,
-        AgentEvent, AgentEventSink, CodingAgentAdapter, TurnProcessSupervisor,
+        AgentEvent, AgentEventSink, CodingAgentAdapter, TurnOutcome, TurnProcessSupervisor,
     },
     domain::{
         AgentFailureCode, AgentSessionId, AppError, AppResult, ChannelId, SanitizedFailure,
@@ -73,6 +73,26 @@ struct WorkerDependencies {
     pool: SqlitePool,
     adapter: Arc<dyn CodingAgentAdapter>,
     frontend_event_emitter: Arc<dyn FrontendEventEmitter>,
+    clock: Arc<dyn RuntimeClock>,
+}
+
+/// Supplies the wall-clock timestamps written to durable runtime records.
+///
+/// Tokio owns waiting, but queue eligibility is persisted in UTC. Keeping this
+/// small boundary separate lets runtime tests advance that durable clock and
+/// wake a worker without relying on wall-clock sleeps.
+trait RuntimeClock: Send + Sync {
+    /// Returns the current timestamp used for one durable runtime operation.
+    fn now(&self) -> AppResult<Timestamp>;
+}
+
+/// The production clock delegates to the validated system UTC timestamp.
+struct SystemRuntimeClock;
+
+impl RuntimeClock for SystemRuntimeClock {
+    fn now(&self) -> AppResult<Timestamp> {
+        Timestamp::now()
+    }
 }
 
 /// All process-local runtime ownership. No durable data belongs here.
@@ -107,6 +127,7 @@ struct WorkerIdentity {
 struct WorkerEntry {
     owner: WorkerIdentity,
     wake_generation: u64,
+    wake_notifier: Arc<Notify>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -124,16 +145,43 @@ impl RuntimeManager {
         adapter: Arc<dyn CodingAgentAdapter>,
         frontend_event_emitter: Arc<dyn FrontendEventEmitter>,
     ) -> Self {
+        Self::with_clock(
+            pool,
+            adapter,
+            frontend_event_emitter,
+            Arc::new(SystemRuntimeClock),
+        )
+    }
+
+    /// Creates a runtime with an explicit UTC clock.
+    fn with_clock(
+        pool: SqlitePool,
+        adapter: Arc<dyn CodingAgentAdapter>,
+        frontend_event_emitter: Arc<dyn FrontendEventEmitter>,
+        clock: Arc<dyn RuntimeClock>,
+    ) -> Self {
         Self {
             inner: Arc::new(RuntimeInner {
                 dependencies: WorkerDependencies {
                     pool,
                     adapter,
                     frontend_event_emitter,
+                    clock,
                 },
                 state: Mutex::new(RuntimeState::default()),
             }),
         }
+    }
+
+    /// Creates a runtime whose durable clock is controlled by a test.
+    #[cfg(test)]
+    fn new_with_clock(
+        pool: SqlitePool,
+        adapter: Arc<dyn CodingAgentAdapter>,
+        frontend_event_emitter: Arc<dyn FrontendEventEmitter>,
+        clock: Arc<dyn RuntimeClock>,
+    ) -> Self {
+        Self::with_clock(pool, adapter, frontend_event_emitter, clock)
     }
 
     /// Returns the number of in-memory worker slots currently owned.
@@ -275,7 +323,7 @@ impl Drop for RuntimeManager {
 impl WorkerNotifier for RuntimeManager {
     /// Coalesces a committed queued-job wake into one per-session task.
     fn notify_session_has_queued_job(&self, agent_session_id: AgentSessionId) {
-        let worker_to_start = {
+        let (worker_to_start, wake_notifier) = {
             let mut state = self
                 .inner
                 .state
@@ -287,7 +335,7 @@ impl WorkerNotifier for RuntimeManager {
             match state.workers.get_mut(&agent_session_id) {
                 Some(entry) => {
                     entry.wake_generation = entry.wake_generation.wrapping_add(1);
-                    None
+                    (None, Some(entry.wake_notifier.clone()))
                 }
                 None => {
                     let worker = WorkerIdentity {
@@ -299,14 +347,21 @@ impl WorkerNotifier for RuntimeManager {
                         WorkerEntry {
                             owner: worker,
                             wake_generation: 0,
+                            wake_notifier: Arc::new(Notify::new()),
                             task: None,
                         },
                     );
-                    Some(worker)
+                    (Some(worker), None)
                 }
             }
         };
 
+        // `notify_one` retains a permit when the worker has not yet entered
+        // its wait. The generation check remains authoritative and coalesces
+        // duplicate activity into one durable SQLite reread.
+        if let Some(wake_notifier) = wake_notifier {
+            wake_notifier.notify_one();
+        }
         if let Some(worker) = worker_to_start {
             self.start_worker(worker);
         }
@@ -324,7 +379,7 @@ async fn worker_loop(
         if !worker_is_current(&inner, worker) {
             return;
         }
-        let claim = match claim_next_job(&dependencies.pool, worker.agent_session_id).await {
+        let claim = match claim_next_job(&dependencies, worker.agent_session_id).await {
             Ok(claim) => claim,
             Err(error) => {
                 tracing::warn!(
@@ -338,7 +393,14 @@ async fn worker_loop(
         };
 
         let Some(claim) = claim else {
-            if exit_or_recheck_after_idle(&inner, worker, &mut observed_wake_generation) {
+            if wait_for_deadline_or_wake(
+                &dependencies,
+                &inner,
+                worker,
+                &mut observed_wake_generation,
+            )
+            .await
+            {
                 return;
             }
             continue;
@@ -348,7 +410,7 @@ async fn worker_loop(
             return;
         }
         publish_lifecycle_update(&dependencies, &claim);
-        let Some(claim) = mark_claim_running(&dependencies.pool, claim).await else {
+        let Some(claim) = mark_claim_running(&dependencies, claim).await else {
             remove_worker(&inner, worker).await;
             return;
         };
@@ -383,15 +445,90 @@ async fn worker_loop(
     }
 }
 
-async fn claim_next_job(
-    pool: &SqlitePool,
-    agent_session_id: AgentSessionId,
-) -> AppResult<Option<ClaimedAgentJob>> {
-    repositories::claim_oldest_queued_agent_job(pool, agent_session_id, Timestamp::now()?).await
+/// Waits until the next durable quiet-window deadline or observes a newer
+/// coalesced wake. SQLite is always reread after either path: a wake may have
+/// extended the deadline, and the eligible claim remains the final guard.
+async fn wait_for_deadline_or_wake(
+    dependencies: &WorkerDependencies,
+    inner: &Weak<RuntimeInner>,
+    worker: WorkerIdentity,
+    observed_wake_generation: &mut u64,
+) -> bool {
+    let deadline = match repositories::earliest_queued_delivery_deadline(
+        &dependencies.pool,
+        worker.agent_session_id,
+    )
+    .await
+    {
+        Ok(deadline) => deadline,
+        Err(_) => return true,
+    };
+    let Some(deadline) = deadline else {
+        return exit_or_recheck_after_idle(inner, worker, observed_wake_generation);
+    };
+    let now = match dependencies.clock.now() {
+        Ok(now) => now,
+        Err(_) => return true,
+    };
+    let remaining = deadline
+        .as_datetime()
+        .signed_duration_since(*now.as_datetime())
+        .to_std()
+        .unwrap_or(Duration::ZERO);
+    let wake_notifier = {
+        let Some(runtime) = inner.upgrade() else {
+            return true;
+        };
+        let state = runtime
+            .state
+            .lock()
+            .expect("runtime state lock must not be poisoned");
+        let Some(entry) = state.workers.get(&worker.agent_session_id) else {
+            return true;
+        };
+        if !state.accepting_wakes || entry.owner != worker {
+            return true;
+        }
+        if entry.wake_generation != *observed_wake_generation {
+            *observed_wake_generation = entry.wake_generation;
+            return false;
+        }
+        entry.wake_notifier.clone()
+    };
+
+    // A notification is cheaper than periodic polling and retains a permit
+    // when it arrives just before this select begins. Either branch returns to
+    // the worker loop, which reruns the durable claim and then rereads SQLite
+    // if the delivery is still ineligible.
+    tokio::select! {
+        _ = wake_notifier.notified() => false,
+        _ = tokio::time::sleep(remaining) => false,
+    }
 }
 
-async fn mark_claim_running(pool: &SqlitePool, claim: ClaimedAgentJob) -> Option<ClaimedAgentJob> {
-    match repositories::mark_claimed_agent_job_running(pool, claim, Timestamp::now().ok()?).await {
+async fn claim_next_job(
+    dependencies: &WorkerDependencies,
+    agent_session_id: AgentSessionId,
+) -> AppResult<Option<ClaimedAgentJob>> {
+    repositories::claim_oldest_queued_agent_job(
+        &dependencies.pool,
+        agent_session_id,
+        dependencies.clock.now()?,
+    )
+    .await
+}
+
+async fn mark_claim_running(
+    dependencies: &WorkerDependencies,
+    claim: ClaimedAgentJob,
+) -> Option<ClaimedAgentJob> {
+    match repositories::mark_claimed_agent_job_running(
+        &dependencies.pool,
+        claim,
+        dependencies.clock.now().ok()?,
+    )
+    .await
+    {
         Ok(claim) => claim,
         Err(error) => {
             tracing::warn!(error_code = ?error.code, "Unable to mark claimed agent job running");
@@ -500,7 +637,7 @@ async fn invoke_adapter(
                 let rebuilt = match repositories::rebuild_running_agent_session(
                     &dependencies.pool,
                     &claim,
-                    Timestamp::now()?,
+                    dependencies.clock.now()?,
                 )
                 .await
                 {
@@ -538,22 +675,48 @@ async fn invoke_adapter_attempt(
     worker: WorkerIdentity,
     claim: &ClaimedAgentJob,
 ) -> AppResult<AdapterAttemptDisposition> {
-    let turn =
-        match turn_context::load_prepared_turn(&dependencies.pool, claim.session.id, claim.job.id)
-            .await
+    // A coalesced job can become redundant if a prior successful delivery
+    // advanced this session past its high-water before this worker claimed it.
+    // Complete it without invoking Codex: stale delivery must never create a
+    // provider turn or a visible message.
+    if claim.job.delivery_through_seq <= claim.session.last_processed_activity_seq {
+        return match repositories::complete_running_agent_turn_silently(
+            &dependencies.pool,
+            claim,
+            None,
+            dependencies.clock.now()?,
+        )
+        .await
         {
-            Ok(turn) => turn,
-            Err(error) => {
-                tracing::warn!(
-                    agent_session_id = %claim.session.id,
-                    error_code = ?error.code,
-                    "Unable to load a running agent turn"
-                );
-                return Ok(AdapterAttemptDisposition::Failed(
-                    prepared_turn_load_failure_code(error),
-                ));
+            Ok(completed) => {
+                publish_silent_completion(dependencies, completed);
+                Ok(AdapterAttemptDisposition::Completed)
             }
+            Err(_) => Ok(AdapterAttemptDisposition::Failed(
+                AgentFailureCode::Internal,
+            )),
         };
+    }
+    let delivery = match turn_context::load_prepared_delivery(
+        &dependencies.pool,
+        claim.session.id,
+        claim.job.id,
+    )
+    .await
+    {
+        Ok(turn) => turn,
+        Err(error) => {
+            tracing::warn!(
+                agent_session_id = %claim.session.id,
+                error_code = ?error.code,
+                "Unable to load a running agent turn"
+            );
+            return Ok(AdapterAttemptDisposition::Failed(
+                prepared_turn_load_failure_code(error),
+            ));
+        }
+    };
+    let requires_visible_reply = delivery.requires_visible_reply;
     let (sink, mut events) = AgentEventSink::channel();
     let sink_monitor = sink.monitor();
     let process_supervisor: Arc<dyn TurnProcessSupervisor> =
@@ -561,8 +724,30 @@ async fn invoke_adapter_attempt(
             inner: inner.clone(),
             worker,
         });
-    let expected_last_delivered_seq = turn.message_range.after_sequence;
-    let highest_delivered_seq = turn.highest_delivered_seq;
+    let expected_last_delivered_seq = claim.session.last_delivered_message_seq;
+    // Every message quoted to the provider is eligible for acknowledgement.
+    // Joined-session history is non-actionable but still reaches the provider,
+    // so it must advance the durable message cursor alongside current activity.
+    // Ignore messages at or below the established cursor: they need no second
+    // write and the guarded repository helper accepts only a later message.
+    let highest_delivered_message_seq = delivery
+        .historical_messages
+        .iter()
+        .map(|message| message.sequence)
+        .chain(
+            delivery
+                .delivered_activity
+                .iter()
+                .filter_map(|activity| match activity {
+                    crate::domain::PreparedDeliveryActivity::Message(message) => {
+                        Some(message.sequence)
+                    }
+                    crate::domain::PreparedDeliveryActivity::MemberJoined { .. }
+                    | crate::domain::PreparedDeliveryActivity::MemberLeft { .. } => None,
+                }),
+        )
+        .filter(|sequence| *sequence > expected_last_delivered_seq)
+        .max();
     // The receiver stays open until every adapter sender drops. This lets the
     // runtime commit ordered tool events that were already emitted when the
     // provider future resolves, while the prompt acknowledgement advances the
@@ -575,7 +760,7 @@ async fn invoke_adapter_attempt(
         let run_turn =
             dependencies
                 .adapter
-                .run_turn(&claim.session, turn, sink, process_supervisor);
+                .run_turn(&claim.session, delivery, sink, process_supervisor);
         tokio::pin!(run_turn);
         let sink_failure = sink_monitor.wait_for_failure();
         tokio::pin!(sink_failure);
@@ -633,8 +818,9 @@ async fn invoke_adapter_attempt(
                                 &dependencies.pool,
                                 &claim,
                                 expected_last_delivered_seq,
-                                highest_delivered_seq,
-                                Timestamp::now()?,
+                                highest_delivered_message_seq,
+                                claim.job.delivery_through_seq,
+                                dependencies.clock.now()?,
                             ).await {
                                 Ok(accepted) => {
                                     if let Some(accepted) = accepted {
@@ -774,12 +960,6 @@ async fn invoke_adapter_attempt(
         }
     };
 
-    if turn_result.final_text.trim().is_empty() {
-        terminate_active_worker_process(inner, worker).await;
-        return Ok(AdapterAttemptDisposition::Failed(
-            AgentFailureCode::OutputInvalid,
-        ));
-    }
     // A provider session ID becomes durable only when two independent
     // adapter outputs corroborate it exactly. This rejects an ID appearing in
     // only the event stream, only the result, or with a different value.
@@ -789,12 +969,46 @@ async fn invoke_adapter_attempt(
             AgentFailureCode::OutputInvalid,
         ));
     }
+    if matches!(&turn_result.outcome, TurnOutcome::NoReply) {
+        if requires_visible_reply {
+            return Ok(AdapterAttemptDisposition::Failed(
+                AgentFailureCode::OutputInvalid,
+            ));
+        }
+        return match repositories::complete_running_agent_turn_silently(
+            &dependencies.pool,
+            &claim,
+            turn_result.provider_session_id,
+            dependencies.clock.now()?,
+        )
+        .await
+        {
+            Ok(completed) => {
+                publish_silent_completion(dependencies, completed);
+                Ok(AdapterAttemptDisposition::Completed)
+            }
+            Err(_) => Ok(AdapterAttemptDisposition::Failed(
+                AgentFailureCode::Internal,
+            )),
+        };
+    }
+    let final_text = match turn_result.outcome {
+        TurnOutcome::VisibleText(text) => text,
+        TurnOutcome::NoReply => unreachable!("the no-reply outcome already returned"),
+    };
+    if final_text.trim().is_empty() {
+        terminate_active_worker_process(inner, worker).await;
+        return Ok(AdapterAttemptDisposition::Failed(
+            AgentFailureCode::OutputInvalid,
+        ));
+    }
+    let provider_session_id = turn_result.provider_session_id;
     match repositories::complete_running_agent_turn(
         &dependencies.pool,
         &claim,
-        turn_result.final_text,
-        turn_result.provider_session_id,
-        Timestamp::now()?,
+        final_text,
+        provider_session_id.clone(),
+        dependencies.clock.now()?,
     )
     .await
     {
@@ -821,9 +1035,51 @@ async fn invoke_adapter_attempt(
                 .emit_agent_session_updated(AgentSessionUpdatedEvent {
                     session: completed.session,
                 });
+            for delivery in completed.downstream_deliveries {
+                let _ = dependencies.frontend_event_emitter.emit_agent_job_updated(
+                    AgentJobUpdatedEvent {
+                        channel_id: delivery.session.channel_id,
+                        job: delivery.job,
+                    },
+                );
+                let _ = dependencies
+                    .frontend_event_emitter
+                    .emit_agent_session_updated(AgentSessionUpdatedEvent {
+                        session: delivery.session.clone(),
+                    });
+                notify_queued_delivery(inner, delivery.session.id);
+            }
             Ok(AdapterAttemptDisposition::Completed)
         }
         Err(error) => {
+            // The repository's conditional increment is the race-safe output
+            // ceiling. Losing only that race is a valid no-message turn, not
+            // a provider failure that should become retryable.
+            if matches!(
+                repositories::get_channel_delivery_state(
+                    &dependencies.pool,
+                    claim.session.channel_id
+                )
+                .await,
+                Ok((_, 10))
+            ) {
+                return match repositories::complete_running_agent_turn_silently(
+                    &dependencies.pool,
+                    claim,
+                    provider_session_id,
+                    dependencies.clock.now()?,
+                )
+                .await
+                {
+                    Ok(completed) => {
+                        publish_silent_completion(dependencies, completed);
+                        Ok(AdapterAttemptDisposition::Completed)
+                    }
+                    Err(_) => Ok(AdapterAttemptDisposition::Failed(
+                        AgentFailureCode::Internal,
+                    )),
+                };
+            }
             tracing::warn!(
                 agent_session_id = %claim.session.id,
                 error_code = ?error.code,
@@ -833,6 +1089,38 @@ async fn invoke_adapter_attempt(
                 AgentFailureCode::Internal,
             ))
         }
+    }
+}
+
+/// Publishes an already-committed silent terminal boundary.
+fn publish_silent_completion(
+    dependencies: &WorkerDependencies,
+    completed: repositories::CompletedSilentAgentTurn,
+) {
+    let _ = dependencies
+        .frontend_event_emitter
+        .emit_channel_event_created(ChannelEventCreatedEvent {
+            event: completed.turn_finished,
+        });
+    let _ = dependencies
+        .frontend_event_emitter
+        .emit_agent_job_updated(AgentJobUpdatedEvent {
+            channel_id: completed.session.channel_id,
+            job: completed.job,
+        });
+    let _ = dependencies
+        .frontend_event_emitter
+        .emit_agent_session_updated(AgentSessionUpdatedEvent {
+            session: completed.session,
+        });
+}
+
+/// Wakes a recipient only after its delivery job and queued session state have
+/// committed. The manager remains process-local; the database remains the
+/// sole source of queue ownership.
+fn notify_queued_delivery(inner: &Weak<RuntimeInner>, agent_session_id: AgentSessionId) {
+    if let Some(runtime) = inner.upgrade() {
+        RuntimeManager { inner: runtime }.notify_session_has_queued_job(agent_session_id);
     }
 }
 
@@ -894,7 +1182,7 @@ async fn persist_tool_lifecycle(
         &dependencies.pool,
         claim,
         lifecycle,
-        Timestamp::now()?,
+        dependencies.clock.now()?,
     )
     .await?;
     let _ = dependencies
@@ -913,7 +1201,7 @@ async fn persist_turn_failure(
         &dependencies.pool,
         claim,
         SanitizedFailure::new(failure_code),
-        Timestamp::now()?,
+        dependencies.clock.now()?,
     )
     .await?;
     let _ = dependencies
@@ -1196,17 +1484,17 @@ mod tests {
 
     use super::*;
     use crate::{
-        codex_adapter::{AgentError, TurnResult},
+        codex_adapter::{AgentError, TurnOutcome, TurnResult},
         domain::{
             AgentFailureCode, AgentJobId, AgentJobStatus, AgentSession, AgentSessionId,
             AgentSessionStatus, AgentUser, AgentUserId, Channel, ChannelEventId,
-            ChannelEventPayload, ChannelId, EventAuthorType, MessageEventPayload, Provider,
-            SanitizedFailure, ToolStartedEventPayload, TurnFailedEventPayload,
+            ChannelEventPayload, ChannelId, DeliveryReason, EventAuthorType, MessageEventPayload,
+            Provider, SanitizedFailure, ToolStartedEventPayload, TurnFailedEventPayload,
         },
         events::{ChannelEventCreatedEvent, FrontendEventEmission, FrontendEventEmitter},
         repositories::{
             self, AgentSessionTransition, CanonicalWorkingDirectory, NewAgentInvitation,
-            NewChannel, NewChannelEvent, NewQueuedAgentJob,
+            NewChannel, NewChannelEvent,
         },
     };
 
@@ -1243,6 +1531,67 @@ mod tests {
         ) -> FrontendEventEmission {
             self.session_updates.lock().unwrap().push(payload);
             FrontendEventEmission::Emitted
+        }
+    }
+
+    /// A test-owned UTC clock advanced only by a test's explicit wake steps.
+    ///
+    /// Delivery eligibility is durable UTC data rather than Tokio time. The
+    /// observation signal lets a test wait until a worker has reread it
+    /// without sleeping for a host-dependent interval.
+    struct ControlledRuntimeClock {
+        now: Mutex<Timestamp>,
+        observations: AtomicUsize,
+        observed: Notify,
+    }
+
+    impl ControlledRuntimeClock {
+        fn new(now: Timestamp) -> Self {
+            Self {
+                now: Mutex::new(now),
+                observations: AtomicUsize::new(0),
+                observed: Notify::new(),
+            }
+        }
+
+        fn current(&self) -> Timestamp {
+            self.now
+                .lock()
+                .expect("test clock lock should not be poisoned")
+                .clone()
+        }
+
+        fn advance(&self, duration: Duration) {
+            let duration =
+                chrono::Duration::from_std(duration).expect("test duration should fit in Chrono");
+            let mut now = self
+                .now
+                .lock()
+                .expect("test clock lock should not be poisoned");
+            *now = Timestamp::try_from(*now.as_datetime() + duration)
+                .expect("advanced test timestamp should remain persistable");
+        }
+
+        async fn wait_for_observations(&self, expected: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let notified = self.observed.notified();
+                    if self.observations.load(Ordering::SeqCst) >= expected {
+                        return;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("the worker should read the controlled clock");
+        }
+    }
+
+    impl RuntimeClock for ControlledRuntimeClock {
+        fn now(&self) -> AppResult<Timestamp> {
+            self.observations.fetch_add(1, Ordering::SeqCst);
+            self.observed.notify_waiters();
+            Ok(self.current())
         }
     }
 
@@ -1283,7 +1632,7 @@ mod tests {
         fn run_turn<'a>(
             &'a self,
             session: &'a AgentSession,
-            _turn: crate::domain::PreparedTurn,
+            _turn: crate::domain::PreparedDelivery,
             sink: AgentEventSink,
             _process_supervisor: Arc<dyn TurnProcessSupervisor>,
         ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
@@ -1321,7 +1670,7 @@ mod tests {
     #[derive(Clone, Debug)]
     struct ObservedAdapterCall {
         provider_session_id: Option<String>,
-        turn: crate::domain::PreparedTurn,
+        turn: crate::domain::PreparedDelivery,
     }
 
     struct ScriptedTurn {
@@ -1359,7 +1708,7 @@ mod tests {
         fn run_turn<'a>(
             &'a self,
             session: &'a AgentSession,
-            turn: crate::domain::PreparedTurn,
+            turn: crate::domain::PreparedDelivery,
             sink: AgentEventSink,
             _process_supervisor: Arc<dyn TurnProcessSupervisor>,
         ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
@@ -1405,7 +1754,7 @@ mod tests {
         fn run_turn<'a>(
             &'a self,
             _session: &'a AgentSession,
-            _turn: crate::domain::PreparedTurn,
+            _turn: crate::domain::PreparedDelivery,
             sink: AgentEventSink,
             process_supervisor: Arc<dyn TurnProcessSupervisor>,
         ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
@@ -1433,7 +1782,7 @@ mod tests {
         fn run_turn<'a>(
             &'a self,
             _session: &'a AgentSession,
-            _turn: crate::domain::PreparedTurn,
+            _turn: crate::domain::PreparedDelivery,
             sink: AgentEventSink,
             process_supervisor: Arc<dyn TurnProcessSupervisor>,
         ) -> Pin<Box<dyn Future<Output = Result<TurnResult, AgentError>> + Send + 'a>> {
@@ -1537,6 +1886,71 @@ mod tests {
             vec![AgentJobStatus::Starting, AgentJobStatus::Running]
         );
         assert_eq!(runtime.worker_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_wake_that_extends_a_quiet_window_never_starts_the_provider_early() {
+        let fixture = RuntimeFixture::new().await;
+        let (release_sender, release_receiver) = oneshot::channel();
+        let adapter = Arc::new(BlockingAdapter::new(HashMap::from([(
+            fixture.session.id,
+            release_receiver,
+        )])));
+        let clock = Arc::new(ControlledRuntimeClock::new(Timestamp::now().unwrap()));
+        let runtime = RuntimeManager::new_with_clock(
+            fixture.pool.clone(),
+            adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+            clock.clone(),
+        );
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+        let initial_deadline =
+            Timestamp::try_from(*clock.current().as_datetime() + chrono::Duration::seconds(30))
+                .unwrap();
+        sqlx::query("UPDATE agent_jobs SET eligible_at = ? WHERE id = ?")
+            .bind(initial_deadline.as_datetime())
+            .bind(job.id.to_string())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_worker_count(&runtime, 1).await;
+        clock.wait_for_observations(2).await;
+
+        // This mirrors a new activity transaction extending the quiet window
+        // and then sending its post-commit wake to the existing worker.
+        clock.advance(Duration::from_secs(10));
+        let extended_deadline =
+            Timestamp::try_from(*clock.current().as_datetime() + chrono::Duration::seconds(60))
+                .unwrap();
+        sqlx::query("UPDATE agent_jobs SET eligible_at = ? WHERE id = ?")
+            .bind(extended_deadline.as_datetime())
+            .bind(job.id.to_string())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        clock.wait_for_observations(4).await;
+
+        // Advance the durable clock past the original deadline, then wake the
+        // worker so it rereads SQLite. A worker that retained the old deadline
+        // would invoke the provider here. No host-time wait is involved.
+        clock.advance(Duration::from_secs(20));
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        clock.wait_for_observations(6).await;
+        assert!(
+            adapter.calls.lock().unwrap().is_empty(),
+            "the provider must wait for the extended durable deadline"
+        );
+
+        clock.advance(Duration::from_secs(40));
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        adapter.wait_for_calls(1).await;
+        release_sender
+            .send(())
+            .expect("the blocking adapter should still await release");
+        runtime.shutdown().await;
     }
 
     #[tokio::test]
@@ -1736,12 +2150,16 @@ mod tests {
             AgentJobStatus::Running
         );
         assert_eq!(
+            first.id, second.id,
+            "rapid activity coalesces into one queued delivery"
+        );
+        assert_eq!(
             repositories::get_agent_job(&fixture.pool, second.id)
                 .await
                 .unwrap()
                 .status,
-            AgentJobStatus::Queued,
-            "the second FIFO job cannot start while the first owns the durable slot"
+            AgentJobStatus::Running,
+            "the coalesced delivery owns the single session worker"
         );
         assert_eq!(adapter.calls.lock().unwrap().len(), 1);
     }
@@ -1796,9 +2214,9 @@ mod tests {
             Arc::new(RecordingEmitter::default()),
         );
         let job = fixture.queue_job(fixture.session.id, 1).await;
-        let later_job = fixture.queue_job(fixture.session.id, 2).await;
         first_runtime.notify_session_has_queued_job(fixture.session.id);
         first_adapter.wait_for_calls(1).await;
+        let later_job = fixture.queue_job(fixture.session.id, 2).await;
         drop(first_runtime);
         drop(release);
 
@@ -1863,7 +2281,7 @@ mod tests {
                 ],
                 result: Ok(TurnResult {
                     provider_session_id: Some("safe-provider-session".to_owned()),
-                    final_text: "Final answer".to_owned(),
+                    outcome: TurnOutcome::VisibleText("Final answer".to_owned()),
                 }),
                 finish_receiver: Some(finish_receiver),
             }]),
@@ -1918,8 +2336,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(session.status, AgentSessionStatus::Idle);
-        assert_eq!(session.last_delivered_seq, 1);
-        assert_eq!(session.last_completed_turn_seq, Some(job.trigger_event_seq));
+        assert_eq!(session.last_delivered_message_seq, 1);
+        assert_eq!(
+            session.last_completed_turn_seq,
+            Some(job.delivery_through_seq)
+        );
         assert_eq!(
             session.provider_session_id.as_deref(),
             Some("safe-provider-session")
@@ -1951,8 +2372,8 @@ mod tests {
         );
         assert!(matches!(
             &completed_events.events[3].payload,
-            ChannelEventPayload::Message(MessageEventPayload { text, target_agent_user_ids })
-                if text == "Final answer" && target_agent_user_ids.is_empty()
+            ChannelEventPayload::Message(MessageEventPayload { text, addressed_agent_user_ids })
+                if text == "Final answer" && addressed_agent_user_ids.is_empty()
         ));
         assert_eq!(
             emitter
@@ -1973,6 +2394,453 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn joined_history_acknowledgement_advances_the_message_cursor_through_quoted_history() {
+        let fixture = RuntimeFixture::new().await;
+        let historical_message = fixture
+            .append_local_message("Earlier context for the joining agent.")
+            .await;
+        let joining_agent = AgentUser {
+            id: AgentUserId::new(),
+            display_name: "Joining runtime agent".to_owned(),
+            provider: Provider::Codex,
+            model: "gpt-5.6-terra".to_owned(),
+            role_summary: "Verifies delivery acknowledgement boundaries.".to_owned(),
+            instructions: "Review the quoted context.".to_owned(),
+            created_at: Timestamp::now().unwrap(),
+        };
+        repositories::insert_agent_user(&fixture.pool, &joining_agent)
+            .await
+            .unwrap();
+        let joined = repositories::invite_agent_to_channel_with_joined_delivery(
+            &fixture.pool,
+            &NewAgentInvitation {
+                channel_id: fixture.channel.id,
+                agent_user_id: joining_agent.id,
+                agent_session_id: AgentSessionId::new(),
+                joined_at: Timestamp::now().unwrap(),
+            },
+            Timestamp::now().unwrap(),
+        )
+        .await
+        .unwrap();
+        let joined_job = joined
+            .activity
+            .jobs
+            .iter()
+            .find(|job| job.agent_session_id == joined.session.id)
+            .cloned()
+            .expect("joining session should receive a joined delivery");
+        let eligible_at = Timestamp::now().unwrap();
+        sqlx::query("UPDATE agent_jobs SET eligible_at = ? WHERE id = ?")
+            .bind(eligible_at.as_datetime())
+            .bind(joined_job.id.to_string())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            joined.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    outcome: TurnOutcome::NoReply,
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let emitter = Arc::new(RecordingEmitter::default());
+        let runtime = RuntimeManager::new(fixture.pool.clone(), adapter.clone(), emitter.clone());
+
+        runtime.notify_session_has_queued_job(joined.session.id);
+        wait_for_job_status(&fixture.pool, joined_job.id, AgentJobStatus::Completed).await;
+
+        let acknowledged = repositories::get_agent_session_by_id(&fixture.pool, joined.session.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            acknowledged.last_delivered_message_seq, historical_message.seq,
+            "history quoted to a joining provider advances the message cursor"
+        );
+        assert_eq!(
+            acknowledged.last_processed_activity_seq, joined.activity.event.seq,
+            "the membership high-water remains the independent activity cursor"
+        );
+        let observed_turn = adapter
+            .observed_calls
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("the joining delivery should invoke the adapter once");
+        assert_eq!(
+            observed_turn
+                .turn
+                .historical_messages
+                .iter()
+                .map(|message| message.sequence)
+                .collect::<Vec<_>>(),
+            vec![historical_message.seq]
+        );
+        assert!(observed_turn
+            .turn
+            .delivered_activity
+            .iter()
+            .all(|activity| {
+                !matches!(
+                    activity,
+                    crate::domain::PreparedDeliveryActivity::Message(_)
+                )
+            }));
+        let (_, autonomous_message_count) =
+            repositories::get_channel_delivery_state(&fixture.pool, fixture.channel.id)
+                .await
+                .unwrap();
+        assert_eq!(
+            autonomous_message_count, 0,
+            "an optional no-reply result must not consume an autonomous-message slot"
+        );
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            transcript
+                .events
+                .iter()
+                .all(|event| event.author_type != EventAuthorType::AgentUser),
+            "the private no-reply marker must not become a visible agent message"
+        );
+        assert_eq!(
+            emitter
+                .channel_events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|event| event.event.event_type())
+                .collect::<Vec<_>>(),
+            vec![crate::domain::ChannelEventType::TurnFinished],
+            "silent completion publishes only its compact terminal audit"
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn membership_only_acceptance_advances_only_the_activity_cursor() {
+        let fixture = RuntimeFixture::new().await;
+        let joining_session = fixture.create_second_session().await;
+        let activity = repositories::append_member_joined_activity(
+            &fixture.pool,
+            fixture.channel.id,
+            joining_session.agent_user_id,
+            joining_session.id,
+            Timestamp::now().unwrap(),
+        )
+        .await
+        .unwrap();
+        let job = activity
+            .jobs
+            .iter()
+            .find(|job| job.agent_session_id == fixture.session.id)
+            .cloned()
+            .expect("existing session should receive the membership delivery");
+        let eligible_at = Timestamp::now().unwrap();
+        sqlx::query("UPDATE agent_jobs SET eligible_at = ? WHERE id = ?")
+            .bind(eligible_at.as_datetime())
+            .bind(job.id.to_string())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    outcome: TurnOutcome::NoReply,
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Completed).await;
+
+        let accepted = repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted.last_delivered_message_seq, 0,
+            "membership activity must not fabricate a message delivery cursor"
+        );
+        assert_eq!(
+            accepted.last_processed_activity_seq, activity.event.seq,
+            "the accepted membership high-water advances the activity cursor"
+        );
+        let observed_turn = adapter
+            .observed_calls
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("the membership delivery should invoke the adapter once");
+        assert!(observed_turn.turn.historical_messages.is_empty());
+        assert!(matches!(
+            observed_turn.turn.delivered_activity.as_slice(),
+            [crate::domain::PreparedDeliveryActivity::MemberJoined { .. }]
+        ));
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn no_reply_marker_fails_when_addressed_activity_requires_a_visible_reply() {
+        let fixture = RuntimeFixture::new().await;
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    outcome: TurnOutcome::NoReply,
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let emitter = Arc::new(RecordingEmitter::default());
+        let runtime = RuntimeManager::new(fixture.pool.clone(), adapter, emitter.clone());
+        let job = fixture.queue_required_reply_job().await;
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Failed).await;
+
+        let failed_job = repositories::get_agent_job(&fixture.pool, job.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            failed_job.failure,
+            Some(SanitizedFailure::new(AgentFailureCode::OutputInvalid)),
+            "an explicitly addressed local message cannot be completed silently"
+        );
+        assert_eq!(
+            repositories::get_channel_delivery_state(&fixture.pool, fixture.channel.id)
+                .await
+                .unwrap(),
+            (0, 0),
+            "the rejected marker must not alter the agent-message ceiling"
+        );
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            transcript
+                .events
+                .iter()
+                .map(crate::domain::ChannelEvent::event_type)
+                .collect::<Vec<_>>(),
+            vec![
+                crate::domain::ChannelEventType::Message,
+                crate::domain::ChannelEventType::TurnFailed,
+            ],
+            "required work records a typed failure instead of disappearing"
+        );
+        assert!(
+            !format!("{:?}", transcript.events).contains(turn_context::NO_REPLY_MARKER),
+            "the marker must never enter durable channel history"
+        );
+        assert_eq!(
+            emitter
+                .channel_events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|event| event.event.event_type())
+                .collect::<Vec<_>>(),
+            vec![crate::domain::ChannelEventType::TurnFailed]
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ceiling_suppresses_visible_output_without_writing_text_or_downstream_activity() {
+        let fixture = RuntimeFixture::new().await;
+        let second_session = fixture.create_second_session().await;
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([ScriptedTurn {
+                events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
+                result: Ok(TurnResult {
+                    provider_session_id: None,
+                    outcome: TurnOutcome::VisibleText("This reply exceeds the ceiling.".to_owned()),
+                }),
+                finish_receiver: None,
+            }]),
+        )])));
+        let emitter = Arc::new(RecordingEmitter::default());
+        let runtime = RuntimeManager::new(fixture.pool.clone(), adapter, emitter.clone());
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+        let downstream_before =
+            repositories::get_oldest_queued_agent_job(&fixture.pool, second_session.id)
+                .await
+                .unwrap()
+                .expect("the local activity should already have queued the other recipient");
+
+        sqlx::query("UPDATE channels SET consecutive_agent_message_count = 10 WHERE id = ?")
+            .bind(fixture.channel.id.to_string())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Completed).await;
+
+        assert_eq!(
+            repositories::get_channel_delivery_state(&fixture.pool, fixture.channel.id)
+                .await
+                .unwrap(),
+            (0, 10),
+            "a cap-suppressed turn preserves the ceiling state"
+        );
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            transcript
+                .events
+                .iter()
+                .map(crate::domain::ChannelEvent::event_type)
+                .collect::<Vec<_>>(),
+            vec![
+                crate::domain::ChannelEventType::Message,
+                crate::domain::ChannelEventType::TurnFinished,
+            ],
+            "cap suppression writes only the compact terminal lifecycle event"
+        );
+        let downstream_after =
+            repositories::get_oldest_queued_agent_job(&fixture.pool, second_session.id)
+                .await
+                .unwrap()
+                .expect("the pre-existing recipient delivery should remain queued");
+        assert_eq!(
+            downstream_after.delivery_through_seq, downstream_before.delivery_through_seq,
+            "the suppressed output must not create or coalesce downstream delivery work"
+        );
+        assert!(emitter.outputs.lock().unwrap().is_empty());
+        assert_eq!(
+            emitter
+                .channel_events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|event| event.event.event_type())
+                .collect::<Vec<_>>(),
+            vec![crate::domain::ChannelEventType::TurnFinished],
+            "only the committed terminal audit is published"
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn already_acknowledged_delivery_completes_with_audit_without_invoking_an_adapter() {
+        let fixture = RuntimeFixture::new().await;
+        let job = fixture.queue_job(fixture.session.id, 1).await;
+        let session = repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
+            .await
+            .unwrap();
+        let acknowledged_at = Timestamp::now().unwrap();
+        let mut transaction = fixture.pool.begin().await.unwrap();
+        assert!(repositories::advance_agent_session_delivery_cursor(
+            &mut transaction,
+            session.id,
+            session.last_delivered_message_seq,
+            job.delivery_through_seq,
+            &acknowledged_at,
+        )
+        .await
+        .unwrap());
+        transaction.commit().await.unwrap();
+
+        let adapter = Arc::new(BlockingAdapter::new(HashMap::new()));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Completed).await;
+
+        assert!(
+            adapter.calls.lock().unwrap().is_empty(),
+            "a delivery at or below the activity cursor must not reach a provider"
+        );
+        let completed_session = repositories::get_agent_session_by_id(&fixture.pool, session.id)
+            .await
+            .unwrap();
+        assert_eq!(completed_session.status, AgentSessionStatus::Idle);
+        assert_eq!(
+            completed_session.last_completed_turn_seq,
+            Some(job.delivery_through_seq)
+        );
+        let transcript = repositories::list_channel_event_page(
+            &fixture.pool,
+            fixture.channel.id,
+            &crate::domain::EventPageRequest {
+                cursor: None,
+                direction: crate::domain::EventPageDirection::After,
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            transcript
+                .events
+                .iter()
+                .map(crate::domain::ChannelEvent::event_type)
+                .collect::<Vec<_>>(),
+            vec![
+                crate::domain::ChannelEventType::Message,
+                crate::domain::ChannelEventType::TurnFinished,
+            ],
+            "stale completion keeps the terminal lifecycle audit without a visible reply"
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn oversized_transient_adapter_text_is_not_forwarded_to_the_frontend() {
         let fixture = RuntimeFixture::new().await;
         let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
@@ -1987,7 +2855,7 @@ mod tests {
                 ],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "Safe final answer.".to_owned(),
+                    outcome: TurnOutcome::VisibleText("Safe final answer.".to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -2014,7 +2882,7 @@ mod tests {
                 }],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "must not complete".to_owned(),
+                    outcome: TurnOutcome::VisibleText("must not complete".to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -2070,7 +2938,7 @@ mod tests {
                 }],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "must not complete".to_owned(),
+                    outcome: TurnOutcome::VisibleText("must not complete".to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -2148,7 +3016,7 @@ mod tests {
                 ],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "final answer".to_owned(),
+                    outcome: TurnOutcome::VisibleText("final answer".to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -2208,7 +3076,7 @@ mod tests {
                 events: vec![AgentEvent::PromptAccepted],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: final_text.to_owned(),
+                    outcome: TurnOutcome::VisibleText(final_text.to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -2234,7 +3102,7 @@ mod tests {
             repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
                 .await
                 .unwrap()
-                .last_delivered_seq,
+                .last_delivered_message_seq,
             1,
             "a valid prompt acknowledgement may advance only the delivery cursor"
         );
@@ -2359,7 +3227,9 @@ mod tests {
                 events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "a deliberately delayed valid result".to_owned(),
+                    outcome: TurnOutcome::VisibleText(
+                        "a deliberately delayed valid result".to_owned(),
+                    ),
                 }),
                 finish_receiver: Some(release_receiver),
             }]),
@@ -2391,7 +3261,7 @@ mod tests {
                 events: vec![AgentEvent::TurnCompleted, AgentEvent::PromptAccepted],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "must not complete".to_owned(),
+                    outcome: TurnOutcome::VisibleText("must not complete".to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -2417,7 +3287,7 @@ mod tests {
             repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
                 .await
                 .unwrap()
-                .last_delivered_seq,
+                .last_delivered_message_seq,
             0
         );
         runtime.shutdown().await;
@@ -2533,7 +3403,7 @@ mod tests {
                 events: vec![AgentEvent::PromptAccepted, AgentEvent::TurnCompleted],
                 result: Ok(TurnResult {
                     provider_session_id: None,
-                    final_text: "valid final answer".to_owned(),
+                    outcome: TurnOutcome::VisibleText("valid final answer".to_owned()),
                 }),
                 finish_receiver: None,
             }]),
@@ -2607,7 +3477,7 @@ mod tests {
                     events,
                     result: Ok(TurnResult {
                         provider_session_id: result_provider_session_id.map(str::to_owned),
-                        final_text: final_text.to_owned(),
+                        outcome: TurnOutcome::VisibleText(final_text.to_owned()),
                     }),
                     finish_receiver: None,
                 }]),
@@ -2784,7 +3654,7 @@ mod tests {
                     ],
                     result: Ok(TurnResult {
                         provider_session_id: Some(replacement_provider_session_id.to_owned()),
-                        final_text: "fresh final response".to_owned(),
+                        outcome: TurnOutcome::VisibleText("fresh final response".to_owned()),
                     }),
                     finish_receiver: None,
                 },
@@ -2810,9 +3680,14 @@ mod tests {
         assert_eq!(
             observed_calls[0]
                 .turn
-                .messages
+                .delivered_activity
                 .iter()
-                .map(|message| message.text.as_str())
+                .filter_map(|activity| match activity {
+                    crate::domain::PreparedDeliveryActivity::Message(message) => {
+                        Some(message.text.as_str())
+                    }
+                    _ => None,
+                })
                 .collect::<Vec<_>>(),
             vec!["message 1"],
             "the original resume receives only its normal incremental context"
@@ -2820,19 +3695,34 @@ mod tests {
         assert_eq!(
             observed_calls[1]
                 .turn
-                .messages
+                .historical_messages
                 .iter()
                 .map(|message| message.text.as_str())
                 .collect::<Vec<_>>(),
-            vec!["durable history", "message 1"],
-            "the fresh provider receives the complete durable message transcript"
+            vec!["durable history"],
+            "the rebuilt provider receives prior transcript only as non-actionable history"
+        );
+        assert_eq!(
+            observed_calls[1]
+                .turn
+                .delivered_activity
+                .iter()
+                .filter_map(|activity| match activity {
+                    crate::domain::PreparedDeliveryActivity::Message(message) => {
+                        Some(message.text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec!["message 1"],
+            "only the claimed incremental range remains current activity after rebuild"
         );
 
         let session = repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
             .await
             .unwrap();
         assert_eq!(session.status, AgentSessionStatus::Idle);
-        assert_eq!(session.last_delivered_seq, job.trigger_event_seq);
+        assert_eq!(session.last_delivered_message_seq, job.delivery_through_seq);
         assert_eq!(
             session.provider_session_id.as_deref(),
             Some(replacement_provider_session_id),
@@ -2872,7 +3762,7 @@ mod tests {
             ChannelEventPayload::SessionRebuilt(payload)
                 if payload.agent_session_id == fixture.session.id
                     && payload.agent_job_id == job.id
-                    && payload.trigger_event_seq == job.trigger_event_seq
+                    && payload.delivery_through_seq == job.delivery_through_seq
         ));
         assert_eq!(
             emitter
@@ -2904,6 +3794,98 @@ mod tests {
             !format!("{:?}", transcript.events).contains("resume partial delta"),
             "a failed resume never turns its transient output into canonical history"
         );
+    }
+
+    #[tokio::test]
+    async fn rebuilt_history_address_does_not_reject_no_reply_for_current_unaddressed_activity() {
+        let fixture = RuntimeFixture::new().await;
+        let historical_address = repositories::append_channel_event_atomically(
+            &fixture.pool,
+            &NewChannelEvent {
+                id: ChannelEventId::new(),
+                channel_id: fixture.channel.id,
+                author_type: EventAuthorType::LocalUser,
+                author_agent_user_id: None,
+                payload: ChannelEventPayload::Message(MessageEventPayload {
+                    text: "Earlier addressed request".to_owned(),
+                    addressed_agent_user_ids: vec![fixture.session.agent_user_id],
+                }),
+                created_at: Timestamp::now().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        fixture
+            .set_saved_provider_session_and_cursor(
+                "missing-provider-session",
+                historical_address.seq,
+            )
+            .await;
+        let job = fixture.queue_job(fixture.session.id, u64::MAX).await;
+
+        let replacement_provider_session_id = "replacement-provider-session";
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([
+                ScriptedTurn {
+                    events: vec![
+                        AgentEvent::PromptAccepted,
+                        AgentEvent::TurnFailed {
+                            failure_code: AgentFailureCode::SessionUnavailable,
+                        },
+                    ],
+                    result: Err(AgentError::SessionUnavailable),
+                    finish_receiver: None,
+                },
+                ScriptedTurn {
+                    events: vec![
+                        AgentEvent::PromptAccepted,
+                        AgentEvent::SessionEstablished {
+                            provider_session_id: replacement_provider_session_id.to_owned(),
+                        },
+                        AgentEvent::TurnCompleted,
+                    ],
+                    result: Ok(TurnResult {
+                        provider_session_id: Some(replacement_provider_session_id.to_owned()),
+                        outcome: TurnOutcome::NoReply,
+                    }),
+                    finish_receiver: None,
+                },
+            ]),
+        )])));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Completed).await;
+
+        let observed_calls = adapter.observed_calls.lock().unwrap().clone();
+        assert_eq!(observed_calls.len(), 2);
+        assert_eq!(
+            observed_calls[1]
+                .turn
+                .historical_messages
+                .iter()
+                .map(|message| message.sequence)
+                .collect::<Vec<_>>(),
+            vec![historical_address.seq]
+        );
+        assert!(
+            !observed_calls[1].turn.requires_visible_reply,
+            "only the current unaddressed message is actionable after rebuild"
+        );
+        assert_eq!(
+            repositories::get_agent_job(&fixture.pool, job.id)
+                .await
+                .unwrap()
+                .failure,
+            None,
+            "the valid no-reply outcome must not become output_invalid"
+        );
+        runtime.shutdown().await;
     }
 
     #[tokio::test]
@@ -2995,7 +3977,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(session.status, AgentSessionStatus::Failed);
-        assert_eq!(session.last_delivered_seq, 0, "stdin was never accepted");
+        assert_eq!(
+            session.last_delivered_message_seq, 0,
+            "stdin was never accepted"
+        );
         let transcript = repositories::list_channel_event_page(
             &fixture.pool,
             fixture.channel.id,
@@ -3053,11 +4038,15 @@ mod tests {
             &[fixture.session.id]
         );
         assert_eq!(
+            first.id, second.id,
+            "rapid activity coalesces before dispatch"
+        );
+        assert_eq!(
             repositories::get_agent_job(&fixture.pool, second.id)
                 .await
                 .unwrap()
                 .status,
-            AgentJobStatus::Queued
+            AgentJobStatus::Failed
         );
         assert_eq!(
             repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
@@ -3118,7 +4107,7 @@ mod tests {
             loop {
                 if repositories::get_agent_session_by_id(pool, session_id)
                     .await
-                    .is_ok_and(|session| session.last_delivered_seq == cursor)
+                    .is_ok_and(|session| session.last_delivered_message_seq == cursor)
                 {
                     return;
                 }
@@ -3166,6 +4155,7 @@ mod tests {
             WorkerEntry {
                 owner: worker,
                 wake_generation: 0,
+                wake_notifier: Arc::new(Notify::new()),
                 task: None,
             },
         );
@@ -3207,6 +4197,7 @@ mod tests {
                 display_name: "Runtime agent".to_owned(),
                 provider: Provider::Codex,
                 model: "gpt-5.6-terra".to_owned(),
+                role_summary: "Runtime test agent".to_owned(),
                 instructions: "Run tests.".to_owned(),
                 created_at: Timestamp::now().unwrap(),
             };
@@ -3242,6 +4233,7 @@ mod tests {
                 display_name: "Parallel agent".to_owned(),
                 provider: Provider::Codex,
                 model: "gpt-5.6-terra".to_owned(),
+                role_summary: "Parallel runtime test agent".to_owned(),
                 instructions: "Run tests.".to_owned(),
                 created_at: Timestamp::now().unwrap(),
             };
@@ -3272,7 +4264,7 @@ mod tests {
                     author_agent_user_id: None,
                     payload: ChannelEventPayload::Message(MessageEventPayload {
                         text: text.to_owned(),
-                        target_agent_user_ids: Vec::new(),
+                        addressed_agent_user_ids: Vec::new(),
                     }),
                     created_at: Timestamp::now().unwrap(),
                 },
@@ -3313,7 +4305,7 @@ mod tests {
                     payload: ChannelEventPayload::TurnFailed(TurnFailedEventPayload {
                         agent_session_id: self.session.id,
                         agent_job_id: AgentJobId::new(),
-                        trigger_event_seq: 1,
+                        delivery_through_seq: 1,
                         failure: SanitizedFailure::new(AgentFailureCode::ProcessFailed),
                     }),
                     created_at: Timestamp::now().unwrap(),
@@ -3326,7 +4318,7 @@ mod tests {
         async fn set_saved_provider_session_and_cursor(
             &self,
             provider_session_id: &str,
-            last_delivered_seq: u64,
+            last_delivered_message_seq: u64,
         ) {
             let session = repositories::get_agent_session_by_id(&self.pool, self.session.id)
                 .await
@@ -3346,12 +4338,12 @@ mod tests {
             )
             .await
             .unwrap());
-            if last_delivered_seq != 0 {
+            if last_delivered_message_seq != 0 {
                 assert!(repositories::advance_agent_session_delivery_cursor(
                     &mut transaction,
                     session.id,
-                    session.last_delivered_seq,
-                    last_delivered_seq,
+                    session.last_delivered_message_seq,
+                    last_delivered_message_seq,
                     &updated_at,
                 )
                 .await
@@ -3363,10 +4355,25 @@ mod tests {
         async fn queue_job(
             &self,
             session_id: AgentSessionId,
-            trigger_sequence: u64,
+            _trigger_sequence: u64,
+        ) -> crate::domain::AgentJob {
+            self.queue_job_with_addressed_agents(session_id, Vec::new())
+                .await
+        }
+
+        async fn queue_required_reply_job(&self) -> crate::domain::AgentJob {
+            self.queue_job_with_addressed_agents(self.session.id, vec![self.session.agent_user_id])
+                .await
+        }
+
+        async fn queue_job_with_addressed_agents(
+            &self,
+            session_id: AgentSessionId,
+            addressed_agent_user_ids: Vec<AgentUserId>,
         ) -> crate::domain::AgentJob {
             let mut transaction = self.pool.begin().await.unwrap();
             let sequence = self.next_sequence.fetch_add(1, Ordering::SeqCst) as u64;
+            let created_at = Timestamp::now().unwrap();
             let event = repositories::append_channel_event(
                 &mut transaction,
                 &NewChannelEvent {
@@ -3376,26 +4383,38 @@ mod tests {
                     author_agent_user_id: None,
                     payload: ChannelEventPayload::Message(MessageEventPayload {
                         text: format!("message {sequence}"),
-                        target_agent_user_ids: Vec::new(),
+                        addressed_agent_user_ids,
                     }),
-                    created_at: Timestamp::now().unwrap(),
+                    created_at: created_at.clone(),
                 },
             )
             .await
             .unwrap();
-            let job = repositories::insert_queued_agent_job(
+            let jobs = repositories::append_activity_and_coalesce_deliveries(
                 &mut transaction,
-                &NewQueuedAgentJob {
-                    id: AgentJobId::new(),
-                    agent_session_id: session_id,
-                    trigger_event_seq: trigger_sequence.min(event.seq),
-                    created_at: Timestamp::now().unwrap(),
-                },
+                &event,
+                DeliveryReason::Messages,
+                &created_at,
+                None,
+                None,
             )
             .await
             .unwrap();
+            let delivery = jobs
+                .into_iter()
+                .find(|delivery| delivery.job.agent_session_id == session_id)
+                .unwrap();
+            sqlx::query("UPDATE agent_jobs SET eligible_at = ? WHERE id = ?")
+                .bind(created_at.as_datetime())
+                .bind(delivery.job.id.to_string())
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
             transaction.commit().await.unwrap();
-            job
+            crate::domain::AgentJob {
+                eligible_at: created_at,
+                ..delivery.job
+            }
         }
     }
 }

@@ -25,13 +25,16 @@ and session are still `running`, one immediate SQLite transaction:
 1. appends a system `session_rebuilt` event containing the session, job, and
    trigger sequence;
 2. clears `provider_session_id`; and
-3. resets `last_delivered_seq` to zero while retaining the running job,
-   attempt count, and session ownership.
+3. resets `last_delivered_message_seq` to zero while retaining the pre-claim
+   activity cursor, running job, attempt count, and session ownership.
 
-The cursor reset matters when the failed `resume` attempt already accepted its
-stdin prompt. A new Codex conversation has none of the old provider context,
-so its replacement prompt must load the complete durable transcript rather
-than the old session's incremental tail.
+Resetting the message cursor matters when the failed `resume` attempt already
+accepted its stdin prompt. A new Codex conversation has none of the old
+provider context, so its replacement prompt receives the complete durable
+message transcript. The retained activity boundary keeps messages before the
+claimed delivery in non-actionable history, while activity from that boundary
+through the job high-water remains the current delivery and retains its reply
+obligation.
 
 After the transaction commits, Swack emits the rebuild event and updated
 session, reloads the prepared turn from the durable rows, and invokes the

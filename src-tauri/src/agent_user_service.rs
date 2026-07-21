@@ -14,6 +14,8 @@ use crate::{
 /// Bound immutable fields before they reach SQLite or a rendered provider prompt.
 pub(crate) const MAX_AGENT_USER_DISPLAY_NAME_LENGTH: usize = 160;
 pub(crate) const MAX_AGENT_USER_MODEL_LENGTH: usize = 256;
+/// Maximum UTF-8 byte length for a public agent coordination role.
+pub(crate) const MAX_AGENT_USER_ROLE_SUMMARY_LENGTH: usize = 160;
 pub(crate) const MAX_AGENT_USER_INSTRUCTIONS_LENGTH: usize = 32_000;
 
 const SUPPORTED_AGENT_USER_MODELS: [&str; 3] = ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"];
@@ -54,7 +56,12 @@ impl<'a> AgentUserService<'a> {
 
         repositories::insert_agent_user(self.pool, &agent_user).await?;
 
-        Ok(CreateAgentUserResponse { agent_user })
+        // The create command shares the same public boundary as listing. Keep
+        // persona instructions in the persisted private record and return only
+        // a safe summary to the desktop UI.
+        Ok(CreateAgentUserResponse {
+            agent_user: (&agent_user).into(),
+        })
     }
 
     /// Lists all immutable agent users without requiring Codex availability.
@@ -93,6 +100,7 @@ impl<'a> AgentUserService<'a> {
 struct NewAgentUser {
     display_name: String,
     model: String,
+    role_summary: String,
     instructions: String,
 }
 
@@ -109,6 +117,11 @@ impl NewAgentUser {
                 MAX_AGENT_USER_MODEL_LENGTH,
                 "The agent user model is invalid.",
             )?,
+            role_summary: normalize_required_text(
+                request.role_summary,
+                MAX_AGENT_USER_ROLE_SUMMARY_LENGTH,
+                "The agent user role summary is invalid.",
+            )?,
             instructions: normalize_required_text(
                 request.instructions,
                 MAX_AGENT_USER_INSTRUCTIONS_LENGTH,
@@ -123,6 +136,7 @@ impl NewAgentUser {
             display_name: self.display_name,
             provider: Provider::Codex,
             model: validate_model_identifier(&self.model)?,
+            role_summary: self.role_summary,
             instructions: self.instructions,
             created_at: Timestamp::now()?,
         })
@@ -151,16 +165,33 @@ fn normalize_required_text(
 /// normalized representation here makes legacy or manually altered durable
 /// rows fail safely instead of reaching prompt rendering.
 pub(crate) fn validate_durable_agent_user(agent_user: &AgentUser) -> AppResult<()> {
-    validate_normalized_required_text(
-        &agent_user.display_name,
-        MAX_AGENT_USER_DISPLAY_NAME_LENGTH,
-        "The agent user display name is invalid.",
-    )?;
+    validate_durable_public_agent_summary(&agent_user.display_name, &agent_user.role_summary)?;
     validate_model_identifier(&agent_user.model)?;
     validate_normalized_required_text(
         &agent_user.instructions,
         MAX_AGENT_USER_INSTRUCTIONS_LENGTH,
         "The agent user instructions are invalid.",
+    )
+}
+
+/// Revalidates the public profile fields quoted in participant directories.
+///
+/// Participant rows are normally created from a fully validated immutable
+/// profile. Rechecking just the public fields keeps legacy or manually edited
+/// rows from adding unbounded dynamic text to a prepared provider prompt.
+pub(crate) fn validate_durable_public_agent_summary(
+    display_name: &str,
+    role_summary: &str,
+) -> AppResult<()> {
+    validate_normalized_required_text(
+        display_name,
+        MAX_AGENT_USER_DISPLAY_NAME_LENGTH,
+        "The agent user display name is invalid.",
+    )?;
+    validate_normalized_required_text(
+        role_summary,
+        MAX_AGENT_USER_ROLE_SUMMARY_LENGTH,
+        "The agent user role summary is invalid.",
     )
 }
 
@@ -205,15 +236,28 @@ fn validate_normalized_required_text(
 mod tests {
     use std::path::PathBuf;
 
+    use sqlx::SqlitePool;
     use tempfile::TempDir;
 
     use super::*;
-    use crate::domain::AppErrorCode;
+    use crate::{
+        app_state::AppState,
+        channel_service::ChannelService,
+        domain::{
+            AgentJobStatus, AgentSession, AgentSessionStatus, AppErrorCode, ChannelEventPayload,
+            CodexAvailability, CreateChannelRequest, CreateDirectMessageRequest,
+            GetAgentSessionRequest, InviteAgentToChannelRequest,
+        },
+    };
 
     #[tokio::test]
     async fn invalid_agent_user_values_return_validation_without_writing() {
         let (_temporary_directory, pool) = open_test_database().await;
         let service = AgentUserService::new(&pool);
+
+        let mut blank_role_summary =
+            valid_request("Review agent", "gpt-5.6-terra", "Review the changes.");
+        blank_role_summary.role_summary = " \n\u{2003}\t ".to_owned();
 
         for request in [
             valid_request("   ", "gpt-5.6-terra", "Review the changes."),
@@ -221,6 +265,7 @@ mod tests {
             valid_request("Review agent", "--unsafe-model", "Review the changes."),
             valid_request("Review agent", "gpt-5\n-codex", "Review the changes."),
             valid_request("Review agent", "gpt-5.6-terra", " \n\u{2003}\t "),
+            blank_role_summary,
         ] {
             let error = service
                 .create_agent_user(request)
@@ -267,6 +312,15 @@ mod tests {
                 ),
                 "The agent user instructions are invalid.",
             ),
+            (
+                valid_request_with_role(
+                    "Review agent",
+                    "gpt-5.6-terra",
+                    "Review the changes.",
+                    &"🦀".repeat(41),
+                ),
+                "The agent user role summary is invalid.",
+            ),
         ] {
             assert_eq!(
                 service
@@ -281,6 +335,21 @@ mod tests {
             .await
             .expect("the rejected profiles must not be stored")
             .is_empty());
+
+        let max_length_role = service
+            .create_agent_user(valid_request_with_role(
+                "Review agent",
+                "gpt-5.6-terra",
+                "Review the changes.",
+                &"🦀".repeat(40),
+            ))
+            .await
+            .expect("a role summary exactly 160 UTF-8 bytes long should persist")
+            .agent_user;
+        assert_eq!(
+            max_length_role.role_summary.len(),
+            MAX_AGENT_USER_ROLE_SUMMARY_LENGTH
+        );
     }
 
     #[tokio::test]
@@ -340,16 +409,19 @@ mod tests {
             .await
             .expect("a supported profile should be created")
             .agent_user;
+        let valid_private_profile = repositories::get_agent_user(&pool, valid_profile.id)
+            .await
+            .expect("the private profile should remain available to backend workflows");
 
         for model in SUPPORTED_AGENT_USER_MODELS {
-            let mut supported_profile = valid_profile.clone();
+            let mut supported_profile = valid_private_profile.clone();
             supported_profile.model = model.to_owned();
             validate_durable_agent_user(&supported_profile)
                 .expect("durable profiles must accept every supported model value");
         }
 
         for model in ["gpt-5-codex", "gpt-5.6-terra-preview", "custom-model"] {
-            let mut unsupported_profile = valid_profile.clone();
+            let mut unsupported_profile = valid_private_profile.clone();
             unsupported_profile.model = model.to_owned();
             assert_eq!(
                 validate_durable_agent_user(&unsupported_profile)
@@ -364,16 +436,32 @@ mod tests {
         let (_temporary_directory, pool) = open_test_database().await;
         let service = AgentUserService::new(&pool);
 
+        let mut request = valid_request(
+            "Review agent",
+            "gpt-5.6-terra",
+            "Review the requested changes.",
+        );
+        request.role_summary = "  Security-focused reviewer  ".to_owned();
         let created = service
-            .create_agent_user(valid_request(
-                "Review agent",
-                "gpt-5.6-terra",
-                "Review the requested changes.",
-            ))
+            .create_agent_user(request)
             .await
             .expect("creating an immutable persona must not require Codex availability")
             .agent_user;
         assert_eq!(created.model, "gpt-5.6-terra");
+        assert_eq!(created.role_summary, "Security-focused reviewer");
+        let public_response =
+            serde_json::to_value(&created).expect("the create response summary should serialize");
+        assert!(
+            public_response.get("instructions").is_none(),
+            "private instructions must not cross the create-command boundary"
+        );
+        assert_eq!(
+            repositories::get_agent_user(&pool, created.id)
+                .await
+                .expect("backend workflows should retain private instructions")
+                .instructions,
+            "Review the requested changes."
+        );
         assert_eq!(
             service
                 .list_agent_users(ListAgentUsersRequest {})
@@ -424,12 +512,189 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deactivation_publishes_committed_leave_activity_and_wakes_only_remaining_members() {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = temporary_directory.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("test workspace should be created");
+        let profile_service = AgentUserService::new(&pool);
+        let leaving_agent = profile_service
+            .create_agent_user(valid_request(
+                "Leaving agent",
+                "gpt-5.6-terra",
+                "Handle the assigned work.",
+            ))
+            .await
+            .expect("leaving profile should create")
+            .agent_user;
+        let remaining_agent = profile_service
+            .create_agent_user(valid_request(
+                "Remaining agent",
+                "gpt-5.6-terra",
+                "Coordinate with the channel.",
+            ))
+            .await
+            .expect("remaining profile should create")
+            .agent_user;
+        let channel_service = ChannelService::new(&pool);
+        let app_state = available_app_state();
+        let channel = channel_service
+            .create_channel(
+                &app_state,
+                CreateChannelRequest {
+                    name: "Project".to_owned(),
+                    working_directory: Some(workspace.to_string_lossy().into_owned()),
+                },
+            )
+            .await
+            .expect("workspace channel should create")
+            .channel;
+        let remaining_invitation = channel_service
+            .invite_agent_to_channel(
+                &app_state,
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: remaining_agent.id,
+                },
+            )
+            .await
+            .expect("remaining agent should join the workspace channel");
+        let leaving_invitation = channel_service
+            .invite_agent_to_channel(
+                &app_state,
+                InviteAgentToChannelRequest {
+                    channel_id: channel.id,
+                    agent_user_id: leaving_agent.id,
+                },
+            )
+            .await
+            .expect("leaving agent should join the workspace channel");
+        let direct_message = channel_service
+            .create_direct_message(
+                &app_state,
+                CreateDirectMessageRequest {
+                    agent_user_id: leaving_agent.id,
+                    working_directory: Some(workspace.to_string_lossy().into_owned()),
+                },
+            )
+            .await
+            .expect("leaving agent direct message should create")
+            .direct_message;
+        let direct_session = channel_service
+            .get_agent_session(GetAgentSessionRequest {
+                channel_id: direct_message.channel.channel.id,
+                agent_user_id: leaving_agent.id,
+            })
+            .await
+            .expect("direct-message session should be readable")
+            .session;
+
+        // Complete the target agent's bootstrap deliveries before testing its
+        // departure effects in isolation from those earlier queued turns.
+        complete_queued_delivery_for_test(&pool, &leaving_invitation.session).await;
+        complete_queued_delivery_for_test(&pool, &direct_session).await;
+
+        let service = AgentUserService::new(&pool);
+        let outcome = service
+            .delete_agent_user(DeleteAgentUserRequest {
+                agent_user_id: leaving_agent.id,
+            })
+            .await
+            .expect("inactive agent should deactivate");
+        assert_eq!(outcome.response.agent_user_id, leaving_agent.id);
+
+        let workspace_leave_event = repositories::list_channel_event_page(
+            &pool,
+            channel.id,
+            &crate::domain::EventPageRequest::default(),
+        )
+        .await
+        .expect("workspace transcript should be readable after deactivation")
+        .events
+        .into_iter()
+        .find(|event| {
+            matches!(
+                event.payload,
+                ChannelEventPayload::MemberLeft(ref payload) if payload.agent_user_id == leaving_agent.id
+            )
+        })
+        .expect("workspace deactivation should append member-left activity");
+        let direct_message_leave_event = repositories::list_channel_event_page(
+            &pool,
+            direct_message.channel.channel.id,
+            &crate::domain::EventPageRequest::default(),
+        )
+        .await
+        .expect("direct-message transcript should be readable after deactivation")
+        .events
+        .into_iter()
+        .find(|event| {
+            matches!(
+                event.payload,
+                ChannelEventPayload::MemberLeft(ref payload) if payload.agent_user_id == leaving_agent.id
+            )
+        })
+        .expect("direct-message deactivation should append member-left activity");
+        let remaining_job =
+            repositories::list_queued_agent_jobs(&pool, remaining_invitation.session.id)
+                .await
+                .expect("remaining agent delivery should be readable")
+                .into_iter()
+                .next()
+                .expect("only the remaining workspace member should receive roster work");
+
+        assert_eq!(
+            remaining_job.delivery_through_seq,
+            workspace_leave_event.seq
+        );
+        assert!(remaining_job
+            .delivery_reasons
+            .contains(crate::domain::DeliveryReason::MembershipChanged));
+        assert!(
+            repositories::list_channel_member_summaries(&pool, channel.id)
+                .await
+                .expect("workspace member directory should be readable")
+                .iter()
+                .all(|member| member.agent_user.id != leaving_agent.id),
+            "the deactivated profile must not remain in active workspace membership reads"
+        );
+        assert!(
+            repositories::list_channel_member_summaries(&pool, direct_message.channel.channel.id)
+                .await
+                .expect("direct-message member directory should be readable")
+                .is_empty(),
+            "the direct-message leave has no remaining recipient"
+        );
+
+        assert_eq!(outcome.deactivation.events.len(), 2);
+        assert!(outcome
+            .deactivation
+            .events
+            .iter()
+            .any(|event| *event == workspace_leave_event));
+        assert!(outcome
+            .deactivation
+            .events
+            .iter()
+            .any(|event| *event == direct_message_leave_event));
+        assert_eq!(
+            outcome.deactivation.deliveries.len(),
+            1,
+            "only the remaining workspace session has durable delivery work"
+        );
+        assert_eq!(outcome.deactivation.deliveries[0].job, remaining_job);
+        assert_eq!(
+            outcome.deactivation.deliveries[0].session.id,
+            remaining_invitation.session.id
+        );
+    }
+
+    #[tokio::test]
     async fn created_agent_users_survive_reopening_and_list_in_stable_order() {
         let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
         let database_path = temporary_directory.path().join("agent-users.sqlite3");
         let pool = crate::database::open_test_database(&database_path)
             .await
-            .expect("migrated temporary database should open");
+            .expect("temporary database should bootstrap");
         let service = AgentUserService::new(&pool);
 
         let first = service
@@ -454,8 +719,18 @@ mod tests {
         assert_eq!(first.provider, Provider::Codex);
         assert_eq!(first.display_name, "Review  agent");
         assert_eq!(first.model, "gpt-5.6-terra");
+        assert!(
+            serde_json::to_value(&first)
+                .expect("public response summary should serialize")
+                .get("instructions")
+                .is_none(),
+            "the frontend-facing create response must omit persona instructions"
+        );
         assert_eq!(
-            first.instructions,
+            repositories::get_agent_user(&pool, first.id)
+                .await
+                .expect("backend workflows should retain the private profile")
+                .instructions,
             "Review the first change.\n\nKeep interior formatting."
         );
         assert_ne!(first.id, second.id, "the service assigns a fresh UUID");
@@ -463,7 +738,7 @@ mod tests {
         pool.close().await;
         let reopened_pool = crate::database::open_test_database(&database_path)
             .await
-            .expect("migrated database should reopen");
+            .expect("current database should reopen");
         let reopened_service = AgentUserService::new(&reopened_pool);
 
         let first_list = reopened_service
@@ -477,13 +752,24 @@ mod tests {
             .expect("list order should remain deterministic")
             .agent_users;
 
-        let mut expected = vec![first, second];
-        expected.sort_by(|left, right| {
+        let mut private_profiles = vec![
+            repositories::get_agent_user(&reopened_pool, first.id)
+                .await
+                .expect("first private profile should remain readable"),
+            repositories::get_agent_user(&reopened_pool, second.id)
+                .await
+                .expect("second private profile should remain readable"),
+        ];
+        private_profiles.sort_by(|left, right| {
             left.created_at
                 .as_datetime()
                 .cmp(right.created_at.as_datetime())
                 .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
         });
+        let expected = private_profiles
+            .iter()
+            .map(crate::domain::AgentUserSummary::from)
+            .collect::<Vec<_>>();
 
         assert_eq!(first_list, expected);
         assert_eq!(second_list, first_list);
@@ -495,9 +781,24 @@ mod tests {
         model: &str,
         instructions: &str,
     ) -> CreateAgentUserRequest {
+        valid_request_with_role(
+            display_name,
+            model,
+            instructions,
+            "Pragmatic implementation partner",
+        )
+    }
+
+    fn valid_request_with_role(
+        display_name: &str,
+        model: &str,
+        instructions: &str,
+        role_summary: &str,
+    ) -> CreateAgentUserRequest {
         CreateAgentUserRequest {
             display_name: display_name.to_owned(),
             model: model.to_owned(),
+            role_summary: role_summary.to_owned(),
             instructions: instructions.to_owned(),
         }
     }
@@ -507,8 +808,59 @@ mod tests {
         let database_path: PathBuf = temporary_directory.path().join("agent-users.sqlite3");
         let pool = crate::database::open_test_database(&database_path)
             .await
-            .expect("migrated temporary database should open");
+            .expect("temporary database should bootstrap");
 
         (temporary_directory, pool)
+    }
+
+    fn available_app_state() -> AppState {
+        AppState::with_availability_for_testing(CodexAvailability::Available {
+            version: "codex-cli 1.0.0".to_owned(),
+        })
+    }
+
+    async fn complete_queued_delivery_for_test(pool: &SqlitePool, session: &AgentSession) {
+        let job = repositories::list_queued_agent_jobs(pool, session.id)
+            .await
+            .expect("joined delivery should be readable")
+            .into_iter()
+            .next()
+            .expect("joined delivery should be queued");
+        let completed_at = Timestamp::now().expect("completion timestamp should persist");
+        let mut transaction = pool
+            .begin()
+            .await
+            .expect("completion transaction should begin");
+        assert!(repositories::transition_agent_job(
+            &mut transaction,
+            job.id,
+            &repositories::AgentJobTransition {
+                expected_status: AgentJobStatus::Queued,
+                next_status: AgentJobStatus::Completed,
+                attempt_count: job.attempt_count,
+                failure: None,
+                started_at: Some(completed_at.clone()),
+                finished_at: Some(completed_at.clone()),
+            },
+        )
+        .await
+        .expect("joined job should complete"));
+        assert!(repositories::transition_agent_session(
+            &mut transaction,
+            session.id,
+            &repositories::AgentSessionTransition {
+                expected_status: AgentSessionStatus::Queued,
+                next_status: AgentSessionStatus::Idle,
+                provider_session_id: session.provider_session_id.clone(),
+                last_completed_turn_seq: session.last_completed_turn_seq,
+                updated_at: completed_at,
+            },
+        )
+        .await
+        .expect("joined session should become idle"));
+        transaction
+            .commit()
+            .await
+            .expect("joined completion should commit");
     }
 }

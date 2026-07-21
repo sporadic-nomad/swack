@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ChevronDown, House, Plus } from "@lucide/svelte";
   import type {
-    AgentUser,
+    AgentUserSummary,
     ChannelSummary,
     DeleteConfirmationDiagnosticStage,
     DirectMessageSummary
@@ -12,7 +12,7 @@
     channels: ChannelSummary[];
     unreadMessageCounts: Record<string, number>;
     directMessages: DirectMessageSummary[];
-    agentUsers: AgentUser[];
+    agentUsers: AgentUserSummary[];
     selectedChannelId: string | null;
     isLoadingWorkspace: boolean;
     codexAvailable: boolean;

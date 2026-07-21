@@ -14,8 +14,8 @@ decisions that should remain discoverable across implementation work.
   the Swack application and its planned multi-agent backend.
 * [Backend test database helper](./backend-test-database.md) - Location and
   isolation rules for SQLite helpers used by Rust backend tests.
-* [Embedded SQLite migrations](./database-migrations.md) - Ordering and
-  embedding rules for the durable SQLite migration sequence.
+* [First-run SQLite schema bootstrap](./database-bootstrap.md) - Creation and
+  clean-start rules for the durable SQLite database.
 * [SQLite repository layer](./repository-layer.md) - SQL ownership and the
   durable agent, channel, and invitation repository contract.
 * [Durable direct messages](./direct-messages.md) - One private,
@@ -29,6 +29,9 @@ decisions that should remain discoverable across implementation work.
   location and diagnostic content boundaries.
 * [Prepared-turn context and prompt boundaries](./prepared-turn-context.md) -
   Provider-neutral context assembly and fixed prompt authority boundaries.
+* [Asynchronous agent chat delivery](./asynchronous-agent-chat.md) -
+  Coalesced all-participant delivery, one-time session prompts, addressing,
+  public roles, and autonomous-chat limits.
 * [Codex adapter process boundary](./codex-adapter-process-boundary.md) -
   Verified executable ownership, fixed V1 process arguments, and stdin-only
   prompt delivery.

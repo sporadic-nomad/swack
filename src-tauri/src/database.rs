@@ -1,34 +1,39 @@
-//! SQLite connection configuration and embedded migration execution.
+//! SQLite connection configuration and first-run schema bootstrap.
 
 use std::{
-    borrow::Cow,
     fmt::Display,
+    fs::OpenOptions,
+    io,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use sqlx::{
-    migrate::Migrator,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
     SqlitePool,
 };
 use tauri::{AppHandle, Manager};
+use tokio::time::{sleep, Instant};
 
 use crate::{
     domain::{AppError, AppResult},
     repositories,
 };
 
+/// Normal application database filename. Removing it is a deliberate manual
+/// reset performed outside Swack before the next launch.
 const DATABASE_FILE_NAME: &str = "swack.sqlite3";
 const GENERAL_CODEX_WORKING_DIRECTORY_NAME: &str = "general-codex";
 /// Stable app-data subdirectory for generated workspace channel contexts.
 pub const GENERATED_CHANNEL_WORKING_DIRECTORY_ROOT_NAME: &str = "channel-contexts";
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-const OPTIONAL_DIRECT_MESSAGE_WORKING_DIRECTORY_MIGRATION_VERSION: i64 = 6;
+/// Bounded wait for another process that has just reserved a missing database
+/// path to commit the complete first-run schema.
+const FIRST_RUN_SCHEMA_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const FIRST_RUN_SCHEMA_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const ASYNCHRONOUS_AGENT_CHAT_SCHEMA: &str = include_str!("../schema/asynchronous-agent-chat.sql");
 
-static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
-
-/// The durable database made available after migrations and startup recovery.
+/// The durable database made available after first-run bootstrap and recovery.
 ///
 /// Startup recovery runs before the pool is managed by Tauri, so its committed
 /// records travel with the initialized pool. The application can then publish
@@ -44,7 +49,11 @@ pub struct InitializedDatabase {
 /// Opens Swack's durable database in Tauri's application-data directory.
 ///
 /// The production database path is deliberately fixed here rather than accepted
-/// from a command or other UI-facing input.
+/// from a command or other UI-facing input. If the database file is absent,
+/// this function creates the current schema. Any existing file is assumed to
+/// already contain that schema. A concurrent launch may briefly wait for the
+/// first creator to commit that schema; startup never changes, renames, or
+/// deletes a database.
 pub async fn open_app_database(app: &AppHandle) -> AppResult<InitializedDatabase> {
     let app_data_directory = app
         .path()
@@ -54,6 +63,16 @@ pub async fn open_app_database(app: &AppHandle) -> AppResult<InitializedDatabase
     std::fs::create_dir_all(&app_data_directory)
         .map_err(|error| database_initialization_error("creating app-data directory", error))?;
 
+    open_app_database_in_directory(&app_data_directory).await
+}
+
+/// Opens the fixed application database beneath a test-controlled app-data directory.
+///
+/// Production reaches this helper only through [`open_app_database`]. Keeping
+/// it private ensures the UI cannot choose a database path.
+async fn open_app_database_in_directory(
+    app_data_directory: &Path,
+) -> AppResult<InitializedDatabase> {
     open_database_at(&app_data_directory.join(DATABASE_FILE_NAME)).await
 }
 
@@ -71,7 +90,7 @@ pub fn generated_channel_working_directory_root(app: &AppHandle) -> AppResult<Pa
         .map_err(|_| AppError::internal())
 }
 
-/// Opens a database at a test-controlled temporary path using production migrations.
+/// Opens a database at a test-controlled temporary path using first-run bootstrap.
 ///
 /// This exists for Rust test support only. Production startup must use
 /// [`open_app_database`] so it cannot read a UI-provided database path.
@@ -90,28 +109,47 @@ pub async fn open_test_database_with_startup_recovery(
     open_database_at(database_path).await
 }
 
-/// Runs the migrations embedded in this binary against an already configured pool.
-pub async fn run_migrations(pool: &SqlitePool) -> AppResult<()> {
-    if !optional_direct_message_working_directory_migration_is_applied(pool).await? {
-        transactional_migrations_before_optional_direct_message_working_directory()
-            .run(pool)
-            .await
-            .map_err(|error| {
-                database_initialization_error("running transactional database migrations", error)
-            })?;
-        apply_optional_direct_message_working_directory_migration(pool).await?;
+/// Reserves a missing database path so only its creator bootstraps the schema.
+///
+/// `create_new` is atomic. A concurrent process that creates the file first
+/// is treated as opening an existing current database instead of receiving a
+/// second schema script. This helper intentionally performs no cleanup: a
+/// database reset is always a manual operation outside application startup.
+fn reserve_database_path(database_path: &Path) -> AppResult<DatabasePathState> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(database_path)
+    {
+        Ok(_) => Ok(DatabasePathState::Created),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Ok(DatabasePathState::Existing)
+        }
+        Err(error) => Err(database_initialization_error(
+            "reserving the local database path",
+            error,
+        )),
     }
+}
 
-    MIGRATOR.run(pool).await.map_err(|error| {
-        database_initialization_error("validating embedded database migrations", error)
-    })
+/// Whether this startup created the database file and must install its schema.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DatabasePathState {
+    Created,
+    Existing,
 }
 
 async fn open_database_at(database_path: &Path) -> AppResult<InitializedDatabase> {
     let general_codex_working_directory = prepare_general_codex_working_directory(database_path)?;
+    let database_path_state = reserve_database_path(database_path)?;
     let pool = open_database_pool(database_path).await?;
 
-    run_migrations(&pool).await?;
+    if database_path_state == DatabasePathState::Created {
+        bootstrap_new_database(&pool).await?;
+    } else {
+        wait_for_first_run_schema(&pool).await?;
+    }
+
     let startup_recovery = repositories::recover_interrupted_jobs_on_startup(&pool)
         .await
         .map_err(|error| database_initialization_error("recovering interrupted jobs", error))?;
@@ -120,6 +158,66 @@ async fn open_database_at(database_path: &Path) -> AppResult<InitializedDatabase
         pool,
         startup_recovery,
         general_codex_working_directory,
+    })
+}
+
+/// Waits for the only concurrent first-run state: a just-created empty file.
+///
+/// The process that wins [`reserve_database_path`] executes the source schema
+/// in one transaction. A second process therefore observes either the full
+/// schema or an empty database, never a partial schema. It polls only for the
+/// required table's presence and does not apply, compare, or record a schema
+/// revision. If the creator fails, the bounded wait returns an initialization
+/// error; the operator must manually remove the unusable database before
+/// retrying.
+async fn wait_for_first_run_schema(pool: &SqlitePool) -> AppResult<()> {
+    let deadline = Instant::now() + FIRST_RUN_SCHEMA_WAIT_TIMEOUT;
+
+    loop {
+        let schema_ready = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(\
+                 SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_jobs'\
+             )",
+        )
+        .fetch_one(pool)
+        .await
+        .map_err(|error| {
+            database_initialization_error("checking first-run database schema", error)
+        })?;
+
+        if schema_ready == 1 {
+            return Ok(());
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(database_initialization_error(
+                "waiting for concurrent first-run database bootstrap",
+                "the schema was not committed before the startup timeout",
+            ));
+        }
+
+        sleep(FIRST_RUN_SCHEMA_POLL_INTERVAL.min(remaining)).await;
+    }
+}
+
+/// Installs the complete current schema in the newly reserved database file.
+///
+/// The source schema is executed in one transaction, so a successful first
+/// run exposes every table, trigger, and index together. It is never run for
+/// an existing database file.
+async fn bootstrap_new_database(pool: &SqlitePool) -> AppResult<()> {
+    let mut transaction = pool.begin().await.map_err(|error| {
+        database_initialization_error("starting first-run database bootstrap", error)
+    })?;
+    sqlx::raw_sql(ASYNCHRONOUS_AGENT_CHAT_SCHEMA)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| {
+            database_initialization_error("creating the first-run database schema", error)
+        })?;
+    transaction.commit().await.map_err(|error| {
+        database_initialization_error("committing the first-run database schema", error)
     })
 }
 
@@ -148,14 +246,11 @@ fn prepare_general_codex_working_directory(database_path: &Path) -> AppResult<Pa
     Ok(canonical_directory)
 }
 
-/// Opens a connection pool with the production SQLite pragma configuration.
-///
-/// Migrations are intentionally separate so tests can build a populated V5
-/// database before exercising an upgrade.
+/// Opens a pool with the SQLite configuration used by every database caller.
 async fn open_database_pool(database_path: &Path) -> AppResult<SqlitePool> {
     let options = SqliteConnectOptions::new()
         .filename(database_path)
-        .create_if_missing(true)
+        .create_if_missing(false)
         .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal)
         .busy_timeout(SQLITE_BUSY_TIMEOUT);
@@ -182,112 +277,6 @@ async fn open_database_pool(database_path: &Path) -> AppResult<SqlitePool> {
     Ok(pool)
 }
 
-/// Builds the normal SQLx migrator without migration 0006.
-///
-/// SQLx 0.8.6's SQLite driver always starts a transaction for a migration,
-/// ignoring a migration's `no_tx` flag. Migration 0006 must temporarily turn
-/// foreign keys off while it rebuilds their parent table, so it runs through a
-/// dedicated single-connection path below instead.
-fn transactional_migrations_before_optional_direct_message_working_directory() -> Migrator {
-    Migrator {
-        migrations: Cow::Owned(
-            MIGRATOR
-                .iter()
-                .filter(|migration| {
-                    migration.version < OPTIONAL_DIRECT_MESSAGE_WORKING_DIRECTORY_MIGRATION_VERSION
-                })
-                .cloned()
-                .collect(),
-        ),
-        ..Migrator::DEFAULT
-    }
-}
-
-/// Returns whether the V6 migration has a successful SQLx migration record.
-async fn optional_direct_message_working_directory_migration_is_applied(
-    pool: &SqlitePool,
-) -> AppResult<bool> {
-    let migrations_table_exists: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
-    )
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| database_initialization_error("checking database migration state", error))?;
-    if migrations_table_exists.is_none() {
-        return Ok(false);
-    }
-
-    let applied_version: Option<i64> = sqlx::query_scalar(
-        "SELECT version FROM _sqlx_migrations WHERE version = ? AND success = TRUE",
-    )
-    .bind(OPTIONAL_DIRECT_MESSAGE_WORKING_DIRECTORY_MIGRATION_VERSION)
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| database_initialization_error("checking database migration state", error))?;
-
-    Ok(applied_version.is_some())
-}
-
-/// Applies V6 outside a transaction, then records the normal SQLx checksum.
-///
-/// The migration's `PRAGMA foreign_keys = OFF` is connection-local and SQLite
-/// ignores it when a transaction is open. Running this script directly on one
-/// pool connection lets the table rebuild preserve populated child tables.
-async fn apply_optional_direct_message_working_directory_migration(
-    pool: &SqlitePool,
-) -> AppResult<()> {
-    let migration = MIGRATOR
-        .iter()
-        .find(|migration| {
-            migration.version == OPTIONAL_DIRECT_MESSAGE_WORKING_DIRECTORY_MIGRATION_VERSION
-        })
-        .ok_or_else(|| {
-            database_initialization_error(
-                "locating optional direct-message working-directory migration",
-                "embedded migration 0006 is missing",
-            )
-        })?;
-    let mut connection = pool.acquire().await.map_err(|error| {
-        database_initialization_error("acquiring database migration connection", error)
-    })?;
-    let started_at = Instant::now();
-
-    if let Err(error) = sqlx::query(&migration.sql).execute(&mut *connection).await {
-        // Do not return a connection with foreign-key enforcement disabled if
-        // the non-transactional rebuild itself fails.
-        let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
-        let _ = sqlx::query("PRAGMA foreign_keys = ON")
-            .execute(&mut *connection)
-            .await;
-        return Err(database_initialization_error(
-            "rebuilding channels for optional direct-message working directories",
-            error,
-        ));
-    }
-
-    let elapsed = started_at.elapsed();
-    #[allow(clippy::cast_possible_truncation)]
-    let execution_time = elapsed.as_nanos() as i64;
-    sqlx::query(
-        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
-         VALUES (?, ?, TRUE, ?, ?)",
-    )
-    .bind(migration.version)
-    .bind(&*migration.description)
-    .bind(&*migration.checksum)
-    .bind(execution_time)
-    .execute(&mut *connection)
-    .await
-    .map_err(|error| {
-        database_initialization_error(
-            "recording optional direct-message working-directory migration",
-            error,
-        )
-    })?;
-
-    Ok(())
-}
-
 fn database_initialization_error(stage: &'static str, error: impl Display) -> AppError {
     tracing::error!(stage, error = %error, "Local database initialization failed");
     AppError::database_initialization()
@@ -299,135 +288,118 @@ mod tests {
 
     use super::*;
 
-    const CHANNEL_ID: &str = "00000000-0000-4000-8000-000000000001";
-    const AGENT_USER_ID: &str = "00000000-0000-4000-8000-000000000002";
-    const AGENT_SESSION_ID: &str = "00000000-0000-4000-8000-000000000003";
-    const CHANNEL_EVENT_ID: &str = "00000000-0000-4000-8000-000000000004";
-    const TIMESTAMP: &str = "2026-07-20T00:00:00+00:00";
-
     #[tokio::test]
-    async fn optional_direct_message_context_migrates_a_populated_v5_database() {
+    async fn first_open_bootstraps_the_current_schema() {
         let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
-        let pool = open_database_pool(&temporary_directory.path().join("v5.sqlite3"))
+        let app_data_directory = temporary_directory.path();
+        let database_path = app_data_directory.join(DATABASE_FILE_NAME);
+
+        let initialized = open_app_database_in_directory(app_data_directory)
             .await
-            .expect("test pool should open");
-        transactional_migrations_before_optional_direct_message_working_directory()
-            .run(&pool)
+            .expect("a missing database should bootstrap the current schema");
+        assert!(initialized.startup_recovery.is_empty());
+        assert!(
+            database_path.is_file(),
+            "first startup should create the database file"
+        );
+        assert_eq!(
+            query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agent_jobs'",
+            )
+            .fetch_one(&initialized.pool)
             .await
-            .expect("V5 migrations should apply");
-
-        insert_populated_v5_direct_message(&pool).await;
-
-        run_migrations(&pool)
-            .await
-            .expect("a populated V5 database should upgrade to V6");
-
-        let working_directory: Option<String> =
-            query_scalar("SELECT working_directory FROM channels WHERE id = ?")
-                .bind(CHANNEL_ID)
-                .fetch_one(&pool)
-                .await
-                .expect("channel should remain readable after rebuild");
-        assert_eq!(working_directory.as_deref(), Some("/projects/swack"));
-
-        for table in [
-            "channel_agent_members",
-            "agent_sessions",
-            "channel_events",
-            "direct_messages",
-        ] {
-            let count: i64 = query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-                .fetch_one(&pool)
-                .await
-                .expect("child records should remain readable after rebuild");
-            assert_eq!(count, 1, "the {table} row should survive the rebuild");
-        }
-
-        let foreign_key_violations: Vec<String> =
-            query_scalar("SELECT \"table\" FROM pragma_foreign_key_check")
-                .fetch_all(&pool)
-                .await
-                .expect("foreign-key check should run");
-        assert!(foreign_key_violations.is_empty());
-
-        let foreign_keys_enabled: i64 = query_scalar("PRAGMA foreign_keys")
-            .fetch_one(&pool)
-            .await
-            .expect("foreign-key setting should remain readable");
-        assert_eq!(foreign_keys_enabled, 1);
-
-        run_migrations(&pool)
-            .await
-            .expect("the recorded V6 migration should remain idempotent");
+            .expect("the current schema should be queryable"),
+            1,
+            "the first-run schema should include the delivery table"
+        );
+        initialized.pool.close().await;
     }
 
-    async fn insert_populated_v5_direct_message(pool: &SqlitePool) {
-        query(
-            "INSERT INTO channels (id, name, working_directory, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(CHANNEL_ID)
-        .bind("Direct message")
-        .bind("/projects/swack")
-        .bind(TIMESTAMP)
-        .bind(TIMESTAMP)
-        .execute(pool)
-        .await
-        .expect("V5 channel should insert");
-        query(
-            "INSERT INTO agent_users (id, display_name, provider, model, instructions, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(AGENT_USER_ID)
-        .bind("Review agent")
-        .bind("codex")
-        .bind("gpt-5.6-terra")
-        .bind("Review requested work.")
-        .bind(TIMESTAMP)
-        .execute(pool)
-        .await
-        .expect("V5 agent should insert");
-        query(
-            "INSERT INTO channel_agent_members (channel_id, agent_user_id, joined_at) \
-             VALUES (?, ?, ?)",
-        )
-        .bind(CHANNEL_ID)
-        .bind(AGENT_USER_ID)
-        .bind(TIMESTAMP)
-        .execute(pool)
-        .await
-        .expect("V5 membership should insert");
-        query(
-            "INSERT INTO agent_sessions ( \
-                 id, channel_id, agent_user_id, provider_session_id, status, \
-                 last_delivered_seq, last_completed_turn_seq, created_at, updated_at \
-             ) VALUES (?, ?, ?, NULL, 'idle', 0, NULL, ?, ?)",
-        )
-        .bind(AGENT_SESSION_ID)
-        .bind(CHANNEL_ID)
-        .bind(AGENT_USER_ID)
-        .bind(TIMESTAMP)
-        .bind(TIMESTAMP)
-        .execute(pool)
-        .await
-        .expect("V5 session should insert");
-        query(
-            "INSERT INTO channel_events ( \
-                 id, channel_id, seq, author_type, author_agent_user_id, body_json, created_at \
-             ) VALUES (?, ?, 1, 'local_user', NULL, ?, ?)",
-        )
-        .bind(CHANNEL_EVENT_ID)
-        .bind(CHANNEL_ID)
-        .bind("{\"type\":\"message\",\"text\":\"hello\",\"target_agent_user_ids\":[]}")
-        .bind(TIMESTAMP)
-        .execute(pool)
-        .await
-        .expect("V5 event should insert");
-        query("INSERT INTO direct_messages (channel_id, agent_user_id) VALUES (?, ?)")
-            .bind(CHANNEL_ID)
-            .bind(AGENT_USER_ID)
-            .execute(pool)
+    #[tokio::test]
+    async fn reopening_an_existing_database_never_replays_the_schema() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
+        let app_data_directory = temporary_directory.path();
+
+        let first_initialized = open_app_database_in_directory(app_data_directory)
             .await
-            .expect("V5 direct-message mapping should insert");
+            .expect("the first database startup should succeed");
+        query("CREATE TABLE application_sentinel (value TEXT NOT NULL)")
+            .execute(&first_initialized.pool)
+            .await
+            .expect("a current database should accept test data");
+        query("INSERT INTO application_sentinel (value) VALUES ('preserve me')")
+            .execute(&first_initialized.pool)
+            .await
+            .expect("test data should insert");
+        first_initialized.pool.close().await;
+
+        let second_initialized = open_app_database_in_directory(app_data_directory)
+            .await
+            .expect("an existing current database should reopen without bootstrap");
+        assert!(second_initialized.startup_recovery.is_empty());
+        assert_eq!(
+            query_scalar::<_, String>("SELECT value FROM application_sentinel")
+                .fetch_one(&second_initialized.pool)
+                .await
+                .expect("startup must retain existing database data"),
+            "preserve me"
+        );
+        second_initialized.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_run_waits_for_the_reserved_database_schema() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
+        let app_data_directory = temporary_directory.path();
+        let database_path = app_data_directory.join(DATABASE_FILE_NAME);
+
+        assert_eq!(
+            reserve_database_path(&database_path).expect("database path should reserve"),
+            DatabasePathState::Created,
+            "the test should emulate the small gap between reservation and bootstrap"
+        );
+
+        let (waiting_startup, ()) =
+            tokio::join!(open_app_database_in_directory(app_data_directory), async {
+                sleep(FIRST_RUN_SCHEMA_POLL_INTERVAL * 2).await;
+                let creator_pool = open_database_pool(&database_path)
+                    .await
+                    .expect("the first creator should open its reserved database");
+                bootstrap_new_database(&creator_pool)
+                    .await
+                    .expect("the first creator should install the current schema");
+                creator_pool.close().await;
+            });
+
+        let initialized =
+            waiting_startup.expect("a concurrent startup should wait for the first-run schema");
+        assert!(initialized.startup_recovery.is_empty());
+        assert_eq!(
+            query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agent_jobs'",
+            )
+            .fetch_one(&initialized.pool)
+            .await
+            .expect("the concurrent startup should receive the complete schema"),
+            1
+        );
+        initialized.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_queries_the_bootstrapped_delivery_schema() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
+        let pool = open_test_database(&temporary_directory.path().join("test.sqlite3"))
+            .await
+            .expect("the test database should bootstrap");
+
+        assert!(
+            repositories::list_jobs_requiring_startup_recovery(&pool)
+                .await
+                .expect("recovery should query the current delivery schema")
+                .is_empty(),
+            "a fresh database has no active delivery to recover"
+        );
+        pool.close().await;
     }
 }

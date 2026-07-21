@@ -22,7 +22,9 @@ discarding history.
 - A profile with queued, starting, or running turns can still be deleted. The
   deletion transaction changes every such job to `interrupted`, records its
   system `turn_interrupted` event, marks its affected session `failed`, and
-  deactivates the profile together.
+  deactivates the profile together. It also records `member_left` activity for
+  every affected channel and queues roster-refresh delivery for remaining
+  active participants.
 - Once the transaction commits, the command stops and reaps the affected
   in-memory workers and provider processes before it notifies the frontend of
   the committed interruption records.

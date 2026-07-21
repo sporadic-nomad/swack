@@ -10,7 +10,7 @@
     query: string;
   };
 
-  type ResolvedMention = {
+  type ResolvedAddress = {
     start: number;
     end: number;
     agentUserId: string;
@@ -28,7 +28,7 @@
     directMessageAgentUserId: string | null;
     canDispatch: boolean;
     codexAvailable: boolean;
-    onSend: (text: string, targetAgentUserIds: string[]) => Promise<boolean>;
+    onSend: (text: string, addressedAgentUserIds: string[]) => Promise<boolean>;
   };
 
   let {
@@ -51,19 +51,22 @@
   let showEmojiPicker = $state(false);
 
   const quickEmojis = ["🙂", "👍", "🎯", "💡", "✅", "👀"];
+  // Only an explicit suggestion selection creates an address. The visible
+  // draft remains plain text, so it must never be used to infer an agent ID.
+  let resolvedAddresses = $state<ResolvedAddress[]>([]);
 
   let canSend = $derived(canDispatch && (!isDirectMessage || Boolean(directMessageAgentUserId)));
-  let activeMention = $derived(isDirectMessage ? null : findMentionTrigger(draft, draftCursor));
+  let activeMention = $derived(isDirectMessage ? null : findMentionTrigger(draft, draftCursor, resolvedAddresses));
   let mentionSuggestions = $derived(
     activeMention
       ? activeMembers
-        .filter(({ agent_user }) => agent_user.display_name.toLocaleLowerCase().includes(activeMention.query.toLocaleLowerCase()))
+        .filter((member) => displayNameForMention(member).length > 0
+          && member.agent_user.display_name.toLocaleLowerCase().includes(activeMention.query.toLocaleLowerCase()))
         .slice(0, 6)
       : []
   );
-  let resolvedMentions = $derived(isDirectMessage ? [] : resolvedMentionsIn(draft));
-  let highlightedDraftSegments = $derived(draftSegments(draft, resolvedMentions));
-  let hasResolvedMentions = $derived(resolvedMentions.length > 0);
+  let highlightedDraftSegments = $derived(draftSegments(draft, isDirectMessage ? [] : resolvedAddresses));
+  let hasResolvedAddresses = $derived(!isDirectMessage && resolvedAddresses.length > 0);
 
   function isMentionBoundary(character: string): boolean {
     return !character || !/[\p{L}\p{N}_]/u.test(character);
@@ -73,79 +76,87 @@
     return member.agent_user.display_name.trim();
   }
 
-  function membersByLongestName(): ChannelMemberSummary[] {
-    return [...activeMembers]
-      .filter((member) => displayNameForMention(member).length > 0)
-      .sort((left, right) => displayNameForMention(right).length - displayNameForMention(left).length);
-  }
-
-  function memberForMentionAt(text: string, mentionStart: number): ChannelMemberSummary | null {
-    const normalizedText = text.toLocaleLowerCase();
-    return membersByLongestName().find((member) => {
-      const mentionName = displayNameForMention(member).toLocaleLowerCase();
-      const mentionEnd = mentionStart + mentionName.length + 1;
-      return normalizedText.startsWith(mentionName, mentionStart + 1)
-        && isMentionBoundary(normalizedText[mentionEnd] ?? "");
-    }) ?? null;
-  }
-
-  function findMentionTrigger(text: string, cursor: number): MentionTrigger | null {
+  function findMentionTrigger(
+    text: string,
+    cursor: number,
+    addresses: ResolvedAddress[]
+  ): MentionTrigger | null {
     const textBeforeCursor = text.slice(0, cursor);
     const mentionStart = textBeforeCursor.lastIndexOf("@");
     if (mentionStart < 0 || !isMentionBoundary(textBeforeCursor[mentionStart - 1] ?? "")) return null;
 
-    // A completed mention remains in the draft after a separator or additional
-    // prose. It is no longer an active query, so the empty-state menu must not
-    // appear beneath an already-resolved channel member.
-    const completedMember = memberForMentionAt(text, mentionStart);
-    if (completedMember) {
-      const mentionEnd = mentionStart + displayNameForMention(completedMember).length + 1;
-      if (mentionEnd <= cursor) return null;
-    }
+    // A selected suggestion is already an explicit address. Do not reopen its
+    // menu merely because the user moves the caret through its visible text.
+    if (addresses.some(({ start }) => start === mentionStart)) return null;
 
     const query = textBeforeCursor.slice(mentionStart + 1);
     if (query.includes("\n") || query.includes("@")) return null;
     return { start: mentionStart, end: cursor, query };
   }
 
-  function resolvedMentionsIn(text: string): ResolvedMention[] {
-    const mentions: ResolvedMention[] = [];
-    let mentionStart = text.indexOf("@");
-
-    while (mentionStart >= 0) {
-      if (isMentionBoundary(text[mentionStart - 1] ?? "")) {
-        const member = memberForMentionAt(text, mentionStart);
-        if (member) {
-          const mentionEnd = mentionStart + displayNameForMention(member).length + 1;
-          mentions.push({ start: mentionStart, end: mentionEnd, agentUserId: member.agent_user.id });
-          mentionStart = text.indexOf("@", mentionEnd);
-          continue;
-        }
-      }
-      mentionStart = text.indexOf("@", mentionStart + 1);
-    }
-
-    return mentions;
-  }
-
-  function draftSegments(text: string, mentions: ResolvedMention[]): DraftSegment[] {
-    if (mentions.length === 0) return [{ text, isMention: false }];
+  function draftSegments(text: string, addresses: ResolvedAddress[]): DraftSegment[] {
+    if (addresses.length === 0) return [{ text, isMention: false }];
 
     const segments: DraftSegment[] = [];
     let previousEnd = 0;
-    for (const mention of mentions) {
-      if (mention.start > previousEnd) segments.push({ text: text.slice(previousEnd, mention.start), isMention: false });
-      segments.push({ text: text.slice(mention.start, mention.end), isMention: true });
-      previousEnd = mention.end;
+    for (const address of addresses) {
+      if (address.start > previousEnd) segments.push({ text: text.slice(previousEnd, address.start), isMention: false });
+      segments.push({ text: text.slice(address.start, address.end), isMention: true });
+      previousEnd = address.end;
     }
     if (previousEnd < text.length) segments.push({ text: text.slice(previousEnd), isMention: false });
     return segments;
   }
 
-  function targetAgentUserIdsForMessage(text: string): string[] {
-    // The backend receives resolved IDs and deliberately never parses message
-    // text itself. Preserve first appearance and omit duplicate mentions.
-    return [...new Set(resolvedMentionsIn(text).map(({ agentUserId }) => agentUserId))];
+  function sortAddresses(addresses: ResolvedAddress[]): ResolvedAddress[] {
+    return [...addresses].sort((left, right) => left.start - right.start || left.end - right.end);
+  }
+
+  function adjustedAddressesForDraft(nextDraft: string): ResolvedAddress[] {
+    // Transform known address ranges through one text edit. Any edit that
+    // touches a selected token invalidates it instead of guessing an ID from
+    // the resulting display-name text.
+    let sharedPrefixLength = 0;
+    while (
+      sharedPrefixLength < draft.length
+      && sharedPrefixLength < nextDraft.length
+      && draft[sharedPrefixLength] === nextDraft[sharedPrefixLength]
+    ) {
+      sharedPrefixLength += 1;
+    }
+
+    let previousSuffixStart = draft.length;
+    let nextSuffixStart = nextDraft.length;
+    while (
+      previousSuffixStart > sharedPrefixLength
+      && nextSuffixStart > sharedPrefixLength
+      && draft[previousSuffixStart - 1] === nextDraft[nextSuffixStart - 1]
+    ) {
+      previousSuffixStart -= 1;
+      nextSuffixStart -= 1;
+    }
+
+    const offset = nextSuffixStart - previousSuffixStart;
+    return resolvedAddresses.flatMap((address) => {
+      if (previousSuffixStart <= address.start) {
+        return [{ ...address, start: address.start + offset, end: address.end + offset }];
+      }
+      if (sharedPrefixLength >= address.end) return [address];
+      return [];
+    });
+  }
+
+  function handleDraftInput(textarea: HTMLTextAreaElement) {
+    const nextDraft = textarea.value;
+    resolvedAddresses = adjustedAddressesForDraft(nextDraft);
+    draft = nextDraft;
+    updateDraftCursor(textarea);
+  }
+
+  function addressedAgentUserIdsForMessage(): string[] {
+    // Preserve selected-address order and omit duplicates. Manually typed
+    // lookalikes remain text-only, including ambiguous display names.
+    return [...new Set(sortAddresses(resolvedAddresses).map(({ agentUserId }) => agentUserId))];
   }
 
   function updateDraftCursor(textarea: HTMLTextAreaElement) {
@@ -192,7 +203,12 @@
     const suffix = draft.slice(mention.end);
     const separator = suffix.startsWith(" ") || suffix.startsWith("\n") ? "" : " ";
     const nextCursor = mention.start + mentionText.length + separator.length;
-    draft = `${draft.slice(0, mention.start)}${mentionText}${separator}${suffix}`;
+    const nextDraft = `${draft.slice(0, mention.start)}${mentionText}${separator}${suffix}`;
+    resolvedAddresses = sortAddresses([
+      ...adjustedAddressesForDraft(nextDraft),
+      { start: mention.start, end: mention.start + mentionText.length, agentUserId: member.agent_user.id }
+    ]);
+    draft = nextDraft;
     draftCursor = nextCursor;
     mentionSelectionIndex = 0;
 
@@ -210,14 +226,15 @@
     const text = submittedDraft.trim();
     if (!text || !canSend) return;
 
-    const targetAgentUserIds = isDirectMessage && directMessageAgentUserId
+    const addressedAgentUserIds = isDirectMessage && directMessageAgentUserId
       ? [directMessageAgentUserId]
-      : targetAgentUserIdsForMessage(text);
-    const shouldClearDraft = await onSend(text, targetAgentUserIds);
+      : addressedAgentUserIdsForMessage();
+    const shouldClearDraft = await onSend(text, addressedAgentUserIds);
     if (shouldClearDraft && draft === submittedDraft) {
       draft = "";
       draftCursor = 0;
       composerScrollTop = 0;
+      resolvedAddresses = [];
       await tick();
       composerTextarea?.scrollTo({ top: 0 });
     }
@@ -269,7 +286,7 @@
         <span title="Rich-text editing is unavailable in this V1 prototype"><button class="format-action format-strikethrough" aria-label="Strikethrough is unavailable" disabled>S</button></span>
       </div>
       <div class="composer-input-layer">
-        {#if hasResolvedMentions}
+        {#if hasResolvedAddresses}
           <!-- The textarea remains the accessible editor; this layer only paints resolved tokens. -->
           <div class="composer-text-layer" aria-hidden="true" style:transform={`translateY(-${composerScrollTop}px)`}>
             {#each highlightedDraftSegments as segment, index (`${index}-${segment.text}`)}
@@ -279,11 +296,11 @@
         {/if}
         <textarea
           bind:this={composerTextarea}
-          bind:value={draft}
+          value={draft}
           class="composer-input"
-          class:mention-overlay={hasResolvedMentions}
+          class:mention-overlay={hasResolvedAddresses}
           onkeydown={handleKeydown}
-          oninput={(event) => updateDraftCursor(event.currentTarget)}
+          oninput={(event) => handleDraftInput(event.currentTarget)}
           onselect={(event) => updateDraftCursor(event.currentTarget)}
           onscroll={(event) => updateComposerScroll(event.currentTarget)}
           onfocus={() => showEmojiPicker = false}

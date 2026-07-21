@@ -37,36 +37,41 @@ The initial commands use empty, unknown-field-rejecting request objects:
   check; it does not accept an executable path or arguments and does not alter
   durable records.
 
-## Immutable agent-user commands
+## Agent-user commands
 
-The V1 agent-user command surface has three operations:
+The agent-user command surface has three operations:
 
-- `create_agent_user` accepts only `display_name`, `model`, and
-  `instructions`. It removes surrounding Unicode whitespace, preserves all
+- `create_agent_user` accepts only `display_name`, `model`, `role_summary`,
+  and `instructions`. It removes surrounding Unicode whitespace, preserves all
   interior text, validates that each value remains nonblank, and accepts the
   model only when it is exactly `gpt-5.6-luna`, `gpt-5.6-terra`, or
   `gpt-5.6-sol`. Rust then assigns the UUID, UTC creation timestamp, and fixed
   `codex` provider. This immutable-profile write is intentionally allowed while
   Codex is unavailable: it does not start Codex or create a channel membership,
-  session, job, or frontend event. V1 bounds display names to 160 UTF-8 bytes,
-  model identifiers to 256 bytes, and instructions to 32 KiB before either
-  persistence or prompt rendering. Unsupported or malformed models return the
-  existing safe `validation` error and do not write a row.
-- `list_agent_users` accepts an empty request and returns persisted agent users
-  in creation-time order with UUID tie-breaking. It remains available while
-  Codex is unavailable because it is read-only.
-- `delete_agent_user` accepts an agent-user UUID and deactivates that profile
+  session, job, or frontend event. V1 bounds display names and public role
+  summaries to 160 UTF-8 bytes, model identifiers to 256 bytes, and
+  instructions to 32 KiB before either persistence or prompt rendering.
+  Unsupported or malformed models return the existing safe `validation` error
+  and do not write a row. The short `role_summary` is the public
+  coordination-oriented value included in channel participant summaries;
+  detailed `instructions` are omitted from every frontend-facing create or
+  list response and reserved for that agent's provider-session setup.
+- `list_agent_users` accepts an empty request and returns public summaries in
+  creation-time order with UUID tie-breaking. It remains available while Codex
+  is unavailable because it is read-only.
+- `delete_agent_user` accepts an agent-user ID and deactivates that profile
   without rewriting its history. It remains available while Codex is
   unavailable. In one immediate SQLite transaction it converts every queued,
   starting, or running turn for that agent to `interrupted`, records the
-  corresponding system events, marks affected sessions `failed`, and hides the
-  profile from active reads. After commit, the command cancels and reaps the
-  matching workers and provider processes, then best-effort emits the committed
-  event, job, and session envelopes.
+  corresponding system events, marks affected sessions `failed`, appends
+  `member_left` records, and queues roster-refresh deliveries for remaining
+  participants. After commit, the command cancels and reaps matching workers
+  and provider processes, then best-effort emits the committed event, job, and
+  session envelopes and wakes those recipient sessions.
 
-All three requests reject unknown fields, so the frontend cannot inject
-provider, timestamps, or other server-owned profile data. V1 intentionally
-exposes no agent-user edit command.
+All requests reject unknown fields, so the frontend cannot inject provider,
+identity, timestamp, or other server-owned profile data. Profiles have no edit
+command.
 
 ## Channel commands
 
@@ -96,16 +101,20 @@ The V1 channel command surface has exactly these operations:
   channel has no shared local-user read state; the command reads only the
   canonical SQLite transcript and remains available while Codex is unavailable.
 - `invite_agent_to_channel` accepts typed channel and agent-user UUIDs. It
-  atomically creates the membership and one idle agent session, rejects unknown
-  IDs and duplicate invitations through stable errors, and requires Codex
-  availability before writing. It does not start Codex.
+  atomically creates the membership and session, a `member_joined` event, the
+  joining session's queued bootstrap delivery, and roster-refresh deliveries
+  for active existing members. It rejects unknown IDs and duplicate invitations
+  through stable errors and requires Codex availability before writing. The
+  service emits and wakes only after commit; it does not start Codex in the
+  command handler.
 - `create_direct_message` accepts an agent-user UUID and an optional existing
   absolute working directory. It atomically creates the agent's one private
-  channel, matching membership, and idle session, or returns that agent's
-  existing direct message. A missing directory represents a general
-  conversation and causes Codex to run without `--cd` from Swack's neutral
-  app-data directory. It requires Codex availability before writing and does
-  not start Codex.
+  channel, matching membership and session, `member_joined` event, and queued
+  joined/bootstrap delivery, or returns that agent's existing direct message.
+  A missing directory represents a general conversation and uses Swack's
+  neutral app-data directory as the child process working directory. It
+  requires Codex availability before writing; the service wakes its recipient
+  only after commit and does not start Codex in the command handler.
 
 The offline write exceptions are limited to immutable profile persistence,
 agent deletion, and workspace-channel deletion. Channel creation,
@@ -119,28 +128,29 @@ desktop user's configured full access, so choosing a channel directory does not
 confine what the agent can read or change. Workspace channels always receive a
 directory—either selected by the user or generated in Swack's application-data
 directory; direct messages may omit one. V1 intentionally has no channel
-rename or direct-message deletion.
+rename or direct-message deletion command.
 
 ## Message-post command
 
 `post_channel_message` accepts only a typed `channel_id`, `text`, and explicit
-`target_agent_user_ids`. The frontend resolves composer `@Display name`
+`addressed_agent_user_ids`. The frontend resolves composer `@Display name`
 mentions into that ID list before dispatch; the service treats the typed list
 as authoritative and never parses message text. It checks Codex availability
 before any other validation. The service removes surrounding Unicode whitespace
 from text, preserves interior text, and rejects an empty result. Duplicate
-target IDs are rejected rather than silently normalized, so the audit record
+addressed IDs are rejected rather than silently normalized, so the audit record
 always reflects the accepted request exactly.
 
-In one SQLite transaction it validates the channel and every target invitation,
-appends a `local_user` `message` event containing the typed target-ID list, and
-inserts one `queued` job for every target's session. An empty target list is a
-valid human-only message and creates no job. Unknown or non-invited targets
-roll back the whole request; the service never infers targets from message
+In one SQLite transaction it validates the channel and every addressed
+invitation, appends a `local_user` `message` event containing the typed
+addressed-ID list, and coalesces delivery for every active channel session.
+An empty addressed list is valid and creates no reply obligation, but does not
+narrow that channel-wide delivery snapshot. Unknown or non-invited addresses
+roll back the whole request; the service never infers addresses from message
 text or enqueues work in response to an agent message.
 
-When the channel is a direct message, the target list must contain exactly its
-mapped agent user. This prevents human-only and wrong-agent direct-message
+When the channel is a direct message, the addressed list must contain exactly
+its mapped agent user. This prevents human-only and wrong-agent direct-message
 writes even when the frontend is malformed.
 
 After that transaction commits, the channel service's post-commit collector
@@ -155,8 +165,20 @@ before reading SQLite, so unavailable Codex leaves durable jobs and sessions
 unchanged. A job can be retried only when its durable state is `failed` or
 `interrupted`; all other states return the stable conflict error. Retry reuses
 the same row, increments `attempt_count`, clears its safe failure and lifecycle
-timestamps, preserves its trigger and FIFO order, and returns it and its
-session as `queued`.
+timestamps, preserves its delivery high-water, causes, deadline, and FIFO
+order, and returns it and its session as `queued`.
+
+The current schema permits only one queued job for a session. If a failed or
+interrupted job already has a queued follow-up from activity received during
+its earlier run, requeueing the older job returns the same safe conflict error.
+The service does not let the follow-up run past the failed session. This known
+queue-model limitation is tracked by T36.
+
+The returned job exposes its `delivery_through_seq`, `delivery_reasons`,
+optional `bootstrap_history_through_seq`, and `eligible_at` deadline. The
+returned session exposes both `last_delivered_message_seq` and
+`last_processed_activity_seq`; clients must not expect the removed
+`trigger_event_seq` field.
 
 After that transaction commits, the channel service's post-commit collector
 best-effort emits the job and session update envelopes and notifies only the
@@ -170,10 +192,14 @@ so the UI can render private conversations without duplicating their backing
 channels in workspace navigation.
 
 `list_channel_events` accepts a channel ID and a keyset page request. It
-returns canonical persisted events plus invited-member summaries containing the
-trusted agent identity and session summary needed to render author information.
-It never returns transient `agent-output` deltas or reconstructs identities
-from event payloads. The page's `cursor` is an event sequence, not an offset:
+returns canonical persisted events, active invited-member summaries containing
+the trusted agent identity and session summary needed for controls, and a
+separate public historical-agent directory. The historical directory retains
+the immutable display name and role for deactivated agents so saved authors and
+resolved `@` mentions remain readable without treating those agents as active
+participants. Neither directory exposes persona instructions. The command
+never returns transient `agent-output` deltas or reconstructs identities from
+event payloads. The page's `cursor` is an event sequence, not an offset:
 
 - The default `before` direction returns newest-first events strictly before a
   supplied cursor; with no cursor it starts at the latest event.
@@ -191,6 +217,9 @@ stable `not_found` error. It remains available while Codex is unavailable.
 one invitation and returns its durable session state. This pairing prevents a
 global agent identity from being resolved in the wrong channel. It too is a
 read-only SQLite command and remains available when Codex is unavailable.
+Its session DTO includes the distinct message-delivery and activity-processing
+cursors so clients can reconcile membership-only activity without treating it
+as a chat message.
 
 # Live events
 
@@ -228,8 +257,17 @@ merge the canonical SQLite results by sequence/ID, and discard every prior
 - [Launch-scoped Codex availability](./codex-availability.md) - Fixed CLI
   discovery and the recheck state managed by the initial commands.
 - [SQLite repository layer](./repository-layer.md) - Atomic channel invitation
-  and idle-session persistence semantics.
+  and coalesced-delivery persistence semantics.
 - [Durable direct messages](./direct-messages.md) - Private one-agent channel
   creation and forced target semantics.
 - [Backend implementation plan](../BACKEND_IMPLEMENTATION_PLAN.md) - V1
   command responsibilities and event semantics.
+
+## Asynchronous delivery notifications
+
+Post, invite, direct-message creation, retry, and agent deactivation delegate
+to services that collect durable event, job, and session changes. Commands do
+not issue SQL or make lifecycle decisions. After the owning transaction
+commits, services emit canonical reconciliation records and deduplicate worker
+wakes by recipient session. Runtime terminal work follows the same order:
+commit, publish, then wake true downstream recipients.
