@@ -1,6 +1,6 @@
 # T42 — Run full validation and desktop smoke test
 
-**Status:** blocked
+**Status:** in progress
 **Depends on:** T34–T41
 
 ## Goal
@@ -44,11 +44,13 @@ validated channel directory as their process cwd. The automated ceiling tests
 prove exactly one concurrent tenth output commits, the eleventh is suppressed,
 and a local post resets the ceiling atomically with its delivery snapshot.
 
-## Blocked note
+## Progress note
 
-2026-07-21 — T42 remains blocked because T36 is blocked. Its unresolved
-retry-with-follow-up queue-model conflict means the full implementation does
-not yet meet the dependency condition for final acceptance, even though the
-available automated checks and packaged-app build pass. After an explicit
-queue-model decision resolves T36, rerun this validation from a clean
-dependency install and repeat the isolated two-agent desktop smoke scenario.
+2026-07-21 — T36 is complete: retry now resumes a queued coalesced follow-up
+instead of deadlocking behind the one queued-job slot. The regression patch
+passes `npm run check`, `npm test -- --run` (42 tests), `npm run build`,
+`cargo fmt --manifest-path src-tauri/Cargo.toml -- --check`, `cargo check
+--manifest-path src-tauri/Cargo.toml`, and `cargo test --manifest-path
+src-tauri/Cargo.toml` (178 library tests and 15 database integration tests).
+The packaged desktop smoke scenario still needs to be repeated for this
+updated queue and rebuild behavior before final acceptance.

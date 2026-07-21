@@ -1825,13 +1825,16 @@ async fn get_agent_job_in_transaction(
     decode_agent_job(&row)
 }
 
-/// Requeues one failed or interrupted job without changing its original FIFO key.
+/// Requeues failed or interrupted work, or resumes its queued successor.
 ///
 /// This is the repository half of deliberate retry. The caller must have
 /// already gated Codex availability. SQLite's immediate transaction serializes
-/// retries with lifecycle workers, returns a stable conflict for every
-/// non-retryable job status, and retains `created_at` and
-/// `delivery_through_seq` unchanged.
+/// retries with lifecycle workers and returns a stable conflict for every
+/// non-retryable job status. When activity created the one allowed queued
+/// follow-up while this job was running, that later coalesced delivery already
+/// covers the failed range. Retrying then keeps the failed audit row terminal,
+/// increments the successor attempt count, and returns the session to queued
+/// instead of attempting a second queued insert.
 pub async fn retry_agent_job(
     pool: &SqlitePool,
     agent_job_id: AgentJobId,
@@ -1856,20 +1859,66 @@ pub async fn retry_agent_job(
         .attempt_count
         .checked_add(1)
         .ok_or_else(AppError::internal)?;
-    let changed = sqlx::query(
-        "UPDATE agent_jobs \
-         SET status = 'queued', attempt_count = ?, failure_json = NULL, \
-             started_at = NULL, finished_at = NULL \
-         WHERE id = ? AND status IN ('failed', 'interrupted')",
+    let queued_follow_up = sqlx::query(
+        "SELECT id, agent_session_id, delivery_through_seq, delivery_reasons, bootstrap_history_through_seq, eligible_at, status, attempt_count, failure_json, \
+                started_at, finished_at, created_at \
+         FROM agent_jobs \
+         WHERE agent_session_id = ? AND status = 'queued'",
     )
-    .bind(i64::from(attempt_count))
-    .bind(job.id.to_string())
-    .execute(&mut *transaction)
+    .bind(session.id.to_string())
+    .fetch_optional(&mut *transaction)
     .await
     .map_err(AppError::from)?;
-    if changed.rows_affected() != 1 {
-        return Err(AppError::conflict());
-    }
+
+    let queued_job = if let Some(row) = queued_follow_up {
+        let follow_up = decode_agent_job(&row)?;
+        let changed = sqlx::query(
+            "UPDATE agent_jobs \
+             SET attempt_count = ? \
+             WHERE id = ? AND status = 'queued'",
+        )
+        .bind(i64::from(attempt_count))
+        .bind(follow_up.id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+        if changed.rows_affected() != 1 {
+            return Err(AppError::conflict());
+        }
+        AgentJob {
+            attempt_count,
+            ..follow_up
+        }
+    } else {
+        let changed = sqlx::query(
+            "UPDATE agent_jobs \
+             SET status = 'queued', attempt_count = ?, failure_json = NULL, \
+                 started_at = NULL, finished_at = NULL \
+             WHERE id = ? AND status IN ('failed', 'interrupted')",
+        )
+        .bind(i64::from(attempt_count))
+        .bind(job.id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+        if changed.rows_affected() != 1 {
+            return Err(AppError::conflict());
+        }
+        AgentJob {
+            id: job.id,
+            agent_session_id: job.agent_session_id,
+            delivery_through_seq: job.delivery_through_seq,
+            delivery_reasons: job.delivery_reasons,
+            bootstrap_history_through_seq: job.bootstrap_history_through_seq,
+            eligible_at: job.eligible_at,
+            status: AgentJobStatus::Queued,
+            attempt_count,
+            failure: None,
+            started_at: None,
+            finished_at: None,
+            created_at: job.created_at,
+        }
+    };
 
     sqlx::query(
         "UPDATE agent_sessions \
@@ -1882,20 +1931,6 @@ pub async fn retry_agent_job(
     .await
     .map_err(AppError::from)?;
 
-    let queued_job = AgentJob {
-        id: job.id,
-        agent_session_id: job.agent_session_id,
-        delivery_through_seq: job.delivery_through_seq,
-        delivery_reasons: job.delivery_reasons,
-        bootstrap_history_through_seq: job.bootstrap_history_through_seq,
-        eligible_at: job.eligible_at,
-        status: AgentJobStatus::Queued,
-        attempt_count,
-        failure: None,
-        started_at: None,
-        finished_at: None,
-        created_at: job.created_at,
-    };
     let queued_session = AgentSession {
         status: AgentSessionStatus::Queued,
         updated_at: retried_at,
@@ -2268,11 +2303,11 @@ pub async fn append_running_agent_tool_lifecycle(
 /// Rebuilds only the unavailable provider context for one authorized running turn.
 ///
 /// The job remains `running`, so this is not a retry and cannot replay an
-/// interrupted job. The durable provider-session ID and delivery cursor are
-/// cleared together with a compact audit event. Resetting the cursor is
-/// essential when the failed resume had already accepted stdin: a new provider
-/// conversation must receive the complete final-message transcript rather
-/// than the old provider session's incremental tail.
+/// interrupted job. The durable provider-session ID and message cursor are
+/// cleared together with a compact audit event. The activity cursor returns to
+/// the value captured before this claimed turn, preserving the boundary between
+/// non-actionable transcript history and the current delivery even when the
+/// failed resume had already accepted stdin.
 pub async fn rebuild_running_agent_session(
     pool: &SqlitePool,
     claim: &ClaimedAgentJob,
@@ -2323,9 +2358,10 @@ pub async fn rebuild_running_agent_session(
     }
     let cursor_reset = sqlx::query(
         "UPDATE agent_sessions \
-         SET last_delivered_message_seq = 0, last_processed_activity_seq = 0 \
+         SET last_delivered_message_seq = 0, last_processed_activity_seq = ? \
          WHERE id = ? AND status = 'running'",
     )
+    .bind(u64_to_i64(claim.session.last_processed_activity_seq)?)
     .bind(session.id.to_string())
     .execute(&mut *transaction)
     .await
@@ -2337,7 +2373,7 @@ pub async fn rebuild_running_agent_session(
     let rebuilt_session = AgentSession {
         provider_session_id: None,
         last_delivered_message_seq: 0,
-        last_processed_activity_seq: 0,
+        last_processed_activity_seq: claim.session.last_processed_activity_seq,
         updated_at: rebuilt_at,
         ..session
     };
@@ -5215,7 +5251,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_reuses_its_original_fifo_row_before_newer_follow_up_work() {
+    async fn retry_reuses_its_original_fifo_row_when_no_follow_up_is_queued() {
         let (_temporary_directory, pool) = open_repository_test_database().await;
         let (channel, _agent, session) = create_invited_session(&pool).await;
         let first_message = append_channel_event_atomically(
@@ -5319,6 +5355,78 @@ mod tests {
                 .expect("retry preserves delivery counters"),
             (0, 0)
         );
+    }
+
+    #[tokio::test]
+    async fn retry_resumes_a_queued_follow_up_after_the_predecessor_fails() {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let (channel, _agent, session) = create_invited_session(&pool).await;
+        let first_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "First durable request.", 3),
+        )
+        .await
+        .expect("first message should persist");
+        let first_job = insert_queued_job(&pool, session.id, first_message.seq, 4).await;
+        let running = mark_claimed_agent_job_running(
+            &pool,
+            claim_oldest_queued_agent_job(&pool, session.id, timestamp(4))
+                .await
+                .expect("first job claim should succeed")
+                .expect("first job should be eligible"),
+            timestamp(5),
+        )
+        .await
+        .expect("first job should transition to running")
+        .expect("the running claim should remain current");
+        let follow_up_message = append_channel_event_atomically(
+            &pool,
+            &local_message_event(channel.id, "Follow-up activity.", 6),
+        )
+        .await
+        .expect("follow-up message should persist");
+        let follow_up = insert_queued_job(&pool, session.id, follow_up_message.seq, 6).await;
+
+        let failed = fail_running_agent_turn(
+            &pool,
+            &running,
+            SanitizedFailure::new(AgentFailureCode::ProcessFailed),
+            timestamp(7),
+        )
+        .await
+        .expect("the first job should fail durably");
+        assert_eq!(failed.session.status, AgentSessionStatus::Failed);
+
+        let (retried_job, retried_session) = retry_agent_job(&pool, first_job.id, timestamp(8))
+            .await
+            .expect("retry should resume the coalesced follow-up");
+        assert_eq!(retried_job.id, follow_up.id);
+        assert_eq!(retried_job.delivery_through_seq, follow_up_message.seq);
+        assert_eq!(retried_job.attempt_count, first_job.attempt_count + 1);
+        assert_eq!(retried_session.status, AgentSessionStatus::Queued);
+        assert_eq!(
+            get_agent_job(&pool, first_job.id)
+                .await
+                .expect("failed predecessor should remain auditable")
+                .status,
+            AgentJobStatus::Failed
+        );
+        assert_eq!(
+            list_queued_agent_jobs(&pool, session.id)
+                .await
+                .expect("exactly one follow-up should remain queued")
+                .iter()
+                .map(|job| job.id)
+                .collect::<Vec<_>>(),
+            vec![follow_up.id]
+        );
+
+        let claim = claim_oldest_queued_agent_job(&pool, session.id, timestamp(8))
+            .await
+            .expect("resumed follow-up should claim")
+            .expect("the queued follow-up should be dispatchable");
+        assert_eq!(claim.job.id, follow_up.id);
+        assert_eq!(claim.job.attempt_count, first_job.attempt_count + 1);
     }
 
     #[tokio::test]
@@ -5797,7 +5905,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rebuilding_a_running_session_clears_only_provider_context_and_audits_it() {
+    async fn rebuilding_a_running_session_preserves_the_prior_activity_boundary_and_audits_it() {
         let (_temporary_directory, pool) = open_repository_test_database().await;
         let (channel, _agent, session) = create_invited_session(&pool).await;
         let history = append_channel_event_atomically(
@@ -5875,8 +5983,8 @@ mod tests {
             "a fresh provider cannot inherit an acknowledged resume cursor"
         );
         assert_eq!(
-            rebuilt.session.last_processed_activity_seq, 0,
-            "a fresh provider cannot inherit an acknowledged activity cursor"
+            rebuilt.session.last_processed_activity_seq, history.seq,
+            "the rebuilt provider retains the pre-claim activity boundary"
         );
         assert!(matches!(
             rebuilt.event.payload,
@@ -5892,7 +6000,7 @@ mod tests {
         assert_eq!(durable_session.status, AgentSessionStatus::Running);
         assert_eq!(durable_session.provider_session_id, None);
         assert_eq!(durable_session.last_delivered_message_seq, 0);
-        assert_eq!(durable_session.last_processed_activity_seq, 0);
+        assert_eq!(durable_session.last_processed_activity_seq, history.seq);
         assert_eq!(
             list_prepared_turn_context_messages(
                 &pool,

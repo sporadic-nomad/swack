@@ -150,7 +150,7 @@
     : []
   );
   let visibleJobs = $derived(
-    Object.values({ ...jobsFromTranscript(transcript), ...knownJobs })
+    Object.values({ ...knownJobs, ...jobsFromTranscript(transcript) })
       .filter((job) => activeMembers.some(({ agent_session_id }) => agent_session_id === job.agentSessionId))
       .sort((left, right) => right.deliveryThroughSeq - left.deliveryThroughSeq)
   );
@@ -227,6 +227,25 @@
       if (job) jobs[job.id] = job;
     }
     return jobs;
+  }
+
+  function reconcileKnownJobs(events: ChannelEvent[], currentSessions: Record<string, AgentSession>) {
+    const canonicalJobs = jobsFromTranscript(events);
+    // Keep transient queued/running notifications only while the session is
+    // active and no durable lifecycle entry supersedes them. A full transcript
+    // read is canonical, so a missed terminal event cannot leave a cached job
+    // spinning indefinitely.
+    const retainedJobs = Object.fromEntries(
+      Object.entries(knownJobs).filter(([jobId, job]) => {
+        const session = currentSessions[job.agentSessionId];
+        if (!session || jobId in canonicalJobs) return false;
+        if (job.status === "queued") return session.status === "queued" || session.status === "running";
+        if (job.status === "starting") return session.status === "starting";
+        if (job.status === "running") return session.status === "running";
+        return true;
+      })
+    );
+    knownJobs = { ...retainedJobs, ...canonicalJobs };
   }
 
   function canRetryJob(job: JobDisplay): boolean {
@@ -337,16 +356,19 @@
 
       if (generation !== transcriptLoadGeneration || channelId !== selectedChannelId) return;
 
-      transcript = append
+      const canonicalTranscript = append
         ? mergeTranscriptEvents(transcript, response.page.events)
         : mergeTranscriptEvents([], response.page.events);
+      transcript = canonicalTranscript;
       transcriptMembers = response.members;
       // The backend directory includes deactivated profiles. The active-member
       // fallback only protects an already-open development WebView during a
       // code reload; every current backend response supplies the full list.
       historicalAgentUsers = response.historical_agent_users
         ?? response.members.map(({ agent_user }) => agent_user);
-      sessions = Object.fromEntries(sessionResponses.map(({ session }) => [session.id, session]));
+      const canonicalSessions = Object.fromEntries(sessionResponses.map(({ session }) => [session.id, session]));
+      sessions = canonicalSessions;
+      if (!append) reconcileKnownJobs(canonicalTranscript, canonicalSessions);
       // Apply the saved message and remove its streaming predecessor in the
       // same Svelte update, rather than briefly leaving a blank transcript.
       // An older-page request cannot contain the final message at the newest

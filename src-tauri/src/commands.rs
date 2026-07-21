@@ -216,11 +216,12 @@ pub async fn post_channel_message(
         .await
 }
 
-/// Deliberately requeues a failed or interrupted job through the post-commit service boundary.
+/// Deliberately retries a failed or interrupted delivery through the post-commit service boundary.
 ///
 /// The service gates Codex availability before it accesses SQLite. Once the
-/// same durable job row is queued again, the service emits its committed job
-/// and session state and wakes only that session's runtime worker.
+/// resulting queued delivery is committed, the service emits its job and
+/// session state and wakes only that session's runtime worker. A coalesced
+/// queued successor may be resumed when it already covers the failed range.
 #[tauri::command]
 pub async fn retry_agent_job(
     request: RetryAgentJobRequest,

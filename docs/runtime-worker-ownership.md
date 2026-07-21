@@ -69,14 +69,14 @@ shutdown.
 
 Workers claim only when a delivery's durable `eligible_at` deadline has passed.
 Before then a worker waits for that deadline or a newer wake generation and
-rereads SQLite. Queued work behind a failed session remains retry-only and
-does not keep a worker alive.
+rereads SQLite. Queued work behind a failed session remains durable until an
+explicit retry returns that session to `queued`.
 
-There is currently one queued-job slot per session. If a running job fails
-after activity has already filled that follow-up slot, retrying the failed row
-conflicts with the slot instead of reordering the queue. This durable
-queue-model limitation is tracked by T36; workers must not bypass it by
-claiming the queued follow-up from a failed session.
+There is one queued-job slot per session. When a running job fails after
+activity has filled that slot, retry resumes the queued follow-up because its
+high-water already covers the failed delivery. The failed predecessor remains a
+terminal audit record, and the worker is woken only after the retry transaction
+commits the successor and session state.
 
 Visible output commits the message, ceiling increment, terminal state, and
 downstream deliveries together. The runtime publishes committed records and

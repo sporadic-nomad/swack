@@ -3684,6 +3684,16 @@ mod tests {
         assert_eq!(
             observed_calls[1]
                 .turn
+                .historical_messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["durable history"],
+            "the rebuilt provider receives prior transcript only as non-actionable history"
+        );
+        assert_eq!(
+            observed_calls[1]
+                .turn
                 .delivered_activity
                 .iter()
                 .filter_map(|activity| match activity {
@@ -3693,8 +3703,8 @@ mod tests {
                     _ => None,
                 })
                 .collect::<Vec<_>>(),
-            vec!["durable history", "message 1"],
-            "the fresh provider receives the complete durable message transcript"
+            vec!["message 1"],
+            "only the claimed incremental range remains current activity after rebuild"
         );
 
         let session = repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
@@ -3773,6 +3783,98 @@ mod tests {
             !format!("{:?}", transcript.events).contains("resume partial delta"),
             "a failed resume never turns its transient output into canonical history"
         );
+    }
+
+    #[tokio::test]
+    async fn rebuilt_history_address_does_not_reject_no_reply_for_current_unaddressed_activity() {
+        let fixture = RuntimeFixture::new().await;
+        let historical_address = repositories::append_channel_event_atomically(
+            &fixture.pool,
+            &NewChannelEvent {
+                id: ChannelEventId::new(),
+                channel_id: fixture.channel.id,
+                author_type: EventAuthorType::LocalUser,
+                author_agent_user_id: None,
+                payload: ChannelEventPayload::Message(MessageEventPayload {
+                    text: "Earlier addressed request".to_owned(),
+                    addressed_agent_user_ids: vec![fixture.session.agent_user_id],
+                }),
+                created_at: Timestamp::now().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        fixture
+            .set_saved_provider_session_and_cursor(
+                "missing-provider-session",
+                historical_address.seq,
+            )
+            .await;
+        let job = fixture.queue_job(fixture.session.id, u64::MAX).await;
+
+        let replacement_provider_session_id = "replacement-provider-session";
+        let adapter = Arc::new(ScriptedAdapter::new(HashMap::from([(
+            fixture.session.id,
+            VecDeque::from([
+                ScriptedTurn {
+                    events: vec![
+                        AgentEvent::PromptAccepted,
+                        AgentEvent::TurnFailed {
+                            failure_code: AgentFailureCode::SessionUnavailable,
+                        },
+                    ],
+                    result: Err(AgentError::SessionUnavailable),
+                    finish_receiver: None,
+                },
+                ScriptedTurn {
+                    events: vec![
+                        AgentEvent::PromptAccepted,
+                        AgentEvent::SessionEstablished {
+                            provider_session_id: replacement_provider_session_id.to_owned(),
+                        },
+                        AgentEvent::TurnCompleted,
+                    ],
+                    result: Ok(TurnResult {
+                        provider_session_id: Some(replacement_provider_session_id.to_owned()),
+                        outcome: TurnOutcome::NoReply,
+                    }),
+                    finish_receiver: None,
+                },
+            ]),
+        )])));
+        let runtime = RuntimeManager::new(
+            fixture.pool.clone(),
+            adapter.clone(),
+            Arc::new(RecordingEmitter::default()),
+        );
+
+        runtime.notify_session_has_queued_job(fixture.session.id);
+        wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Completed).await;
+
+        let observed_calls = adapter.observed_calls.lock().unwrap().clone();
+        assert_eq!(observed_calls.len(), 2);
+        assert_eq!(
+            observed_calls[1]
+                .turn
+                .historical_messages
+                .iter()
+                .map(|message| message.sequence)
+                .collect::<Vec<_>>(),
+            vec![historical_address.seq]
+        );
+        assert!(
+            !observed_calls[1].turn.requires_visible_reply,
+            "only the current unaddressed message is actionable after rebuild"
+        );
+        assert_eq!(
+            repositories::get_agent_job(&fixture.pool, job.id)
+                .await
+                .unwrap()
+                .failure,
+            None,
+            "the valid no-reply outcome must not become output_invalid"
+        );
+        runtime.shutdown().await;
     }
 
     #[tokio::test]

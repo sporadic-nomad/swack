@@ -74,11 +74,11 @@ A successful turn commits all of the following together:
 A process, parse, provider, or runtime failure instead commits one system
 `turn_failed` event and a fixed `SanitizedFailure`, then marks the job and
 session `failed`. Later jobs remain durable `queued` rows but cannot be claimed
-until an explicit retry requeues the failed or interrupted job. A queued
-follow-up can coexist with its failed predecessor, but the current one-queued-
-job-per-session schema rejects retrying that predecessor while the follow-up
-exists. That T36 queue-model limitation leaves the follow-up retry-only rather
-than allowing it to overtake the failure.
+until an explicit retry. If a queued follow-up already exists, it covers the
+failed delivery range and newer activity, so retry keeps the failed predecessor
+as its terminal audit and reactivates that successor with the next attempt
+count. This preserves the one-queued-job-per-session invariant without
+deadlocking the session.
 
 If Codex exits unsuccessfully before stdout contains a `turn.completed` record,
 the adapter records the finite `process_failed` category after checking the
@@ -94,9 +94,10 @@ noncanonical). An intentionally unset direct-message context is valid. The
 failure contains no transcript excerpt or provider diagnostic.
 
 A missing saved provider session is not a terminal job failure. While an
-authorized job is still running, Swack records `session_rebuilt`, clears only
-the provider session and delivery cursor, and invokes a fresh provider turn
-from message-only durable history. The replacement provider ID reaches this
+authorized job is still running, Swack records `session_rebuilt`, clears the
+provider session and message cursor, retains the pre-claim activity boundary,
+and invokes a fresh provider turn from message-only durable history. The
+replacement provider ID reaches this
 same terminal-success transaction only after that fresh turn succeeds.
 
 ## Related concepts

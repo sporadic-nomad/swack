@@ -35,10 +35,14 @@ delivery. A visible reply is required only for a current message that addresses
 the receiving agent, or for a current local-user message in that agent's
 direct-message channel.
 
-If a saved provider session is rebuilt, the runtime clears this cursor before
-loading the replacement turn. The ordinary message-only query then produces
-the complete canonical transcript for the fresh provider conversation; it
-still excludes the rebuild audit and every tool, failure, and system event.
+If a saved provider session is rebuilt, the runtime resets its message cursor
+but retains the activity cursor captured before the claimed turn. The fresh
+provider receives earlier final messages as non-actionable history and only
+the claimed range after that boundary as current activity. This preserves the
+complete canonical transcript without allowing an old address or direct-message
+post to create a reply obligation for unrelated current membership work. The
+message-only queries still exclude the rebuild audit and every tool, failure,
+and system event.
 
 Before rendering, each historical and current section asks SQLite for at most
 1,025 ascending candidates: 1,024 rows plus one overflow row. SQLite measures

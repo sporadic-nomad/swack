@@ -166,13 +166,16 @@ the requested channel rather than disabling a newly selected channel.
 
 The member panel shows durable session state and recent job state. Live job
 notifications update the in-memory status immediately, while transcript
-lifecycle events provide a compact historical fallback. A retry control is
+lifecycle events provide a compact historical fallback. Each full canonical
+transcript reload prunes inactive cached jobs and replaces a cached lifecycle
+state with its durable transcript equivalent, so a missed terminal notification
+cannot leave a job displayed as queued or running. A retry control is
 shown only when the job is `failed` or `interrupted` **and** its durable session
 is `failed`; this prevents the UI from offering retries for queued, starting,
-running, or completed jobs. A retry can still return the safe conflict error
-when that session already has a queued follow-up delivery; that current durable
-queue limitation is surfaced as the route-owned retry error. A successful retry
-replaces the remembered job and session states with the command response,
+running, or completed jobs. If a follow-up was queued while a predecessor
+failed, retry resumes that coalesced successor and returns it in the command
+response. A successful retry replaces the remembered job and session states
+with the command response,
 clears that session's transient output, and reconciles the canonical
 transcript. Terminal lifecycle/job events discard only their session's
 transient partial output after their scheduled canonical transcript

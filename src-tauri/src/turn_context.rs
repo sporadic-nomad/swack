@@ -83,11 +83,27 @@ pub async fn load_prepared_delivery(
     let is_direct_message = repositories::is_direct_message_channel(pool, channel.id).await?;
     let agent_user = repositories::get_agent_user(pool, session.agent_user_id).await?;
     validate_durable_prepared_turn_fields(&channel, is_direct_message, &agent_user)?;
-    let historical_messages = match job.bootstrap_history_through_seq {
-        Some(through_sequence) => repositories::list_prepared_delivery_history_messages(
+    // A rebuilt provider has no saved context, but it retains a nonzero
+    // activity cursor while its message cursor restarts at zero. Its earlier
+    // transcript must be quoted as history, not current work. A provider-less
+    // session with an ordinary message cursor is not a rebuild and must retain
+    // normal incremental-delivery semantics.
+    let rebuilt_history_boundary = session.provider_session_id.is_none()
+        && session.last_delivered_message_seq == 0
+        && session.last_processed_activity_seq > 0;
+    let activity_after_sequence = session
+        .last_processed_activity_seq
+        .max(job.bootstrap_history_through_seq.unwrap_or(0));
+    let history_through_sequence = if rebuilt_history_boundary {
+        activity_after_sequence
+    } else {
+        job.bootstrap_history_through_seq.unwrap_or(0)
+    };
+    let historical_messages = if history_through_sequence > 0 {
+        repositories::list_prepared_delivery_history_messages(
             pool,
             channel.id,
-            through_sequence,
+            history_through_sequence,
             MAX_MESSAGE_TEXT_LENGTH,
             MAX_PREPARED_TURN_MESSAGE_BYTES,
             MAX_PREPARED_TURN_MESSAGES,
@@ -95,16 +111,13 @@ pub async fn load_prepared_delivery(
         .await?
         .into_iter()
         .map(prepared_message_from_event)
-        .collect::<AppResult<Vec<_>>>()?,
-        None => Vec::new(),
+        .collect::<AppResult<Vec<_>>>()?
+    } else {
+        Vec::new()
     };
-    // A joined delivery quotes all pre-join messages as non-actionable history.
-    // They must not also be presented as new activity while the session cursor
-    // is still zero, otherwise a historical address could falsely require a
-    // reply. Once acknowledged, the activity cursor supersedes this boundary.
-    let activity_after_sequence = session
-        .last_processed_activity_seq
-        .max(job.bootstrap_history_through_seq.unwrap_or(0));
+    // The history boundary must not also appear as current activity. In
+    // particular, a rebuilt provider sees an older addressed message only in
+    // history, so it cannot make unrelated membership work require a reply.
     let delivered_activity = repositories::list_prepared_delivery_activity_events(
         pool,
         channel.id,
@@ -987,6 +1000,97 @@ mod tests {
                 .iter()
                 .all(|activity| activity.sequence() < beyond_high_water.seq),
             "post-claim activity cannot enter the prepared provider input"
+        );
+    }
+
+    #[tokio::test]
+    async fn loader_keeps_rebuilt_history_non_actionable_before_current_membership_work() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should open");
+        let pool =
+            crate::database::open_test_database(&temporary_directory.path().join("turns.sqlite3"))
+                .await
+                .expect("test database should open");
+        let (channel, agent, session) =
+            create_invited_session(&pool, temporary_directory.path()).await;
+        let historical_address = append_message_with_addresses(
+            &pool,
+            channel.id,
+            EventAuthorType::LocalUser,
+            None,
+            "Earlier @Reviewer request",
+            vec![agent.id],
+            4,
+        )
+        .await;
+        let current_membership = append_membership_activity(
+            &pool,
+            channel.id,
+            ChannelEventPayload::MemberJoined(crate::domain::MemberJoinedEventPayload {
+                agent_user_id: agent.id,
+            }),
+            5,
+        )
+        .await;
+        let mut transaction = pool.begin().await.expect("transaction should begin");
+        assert!(advance_agent_session_delivery_cursor(
+            &mut transaction,
+            session.id,
+            0,
+            historical_address.seq,
+            &timestamp(6),
+        )
+        .await
+        .expect("prior activity cursor should advance"));
+        transaction
+            .commit()
+            .await
+            .expect("prior activity cursor should commit");
+        let job = create_running_delivery(
+            &pool,
+            session.id,
+            current_membership.seq,
+            DeliveryReasons::single(DeliveryReason::MembershipChanged),
+            None,
+        )
+        .await;
+        // This is the durable cursor shape left by a provider-session rebuild:
+        // message delivery restarts from zero while current activity starts
+        // after the pre-claim cursor.
+        sqlx::query(
+            "UPDATE agent_sessions SET last_delivered_message_seq = 0 \
+             WHERE id = ? AND status = 'running'",
+        )
+        .bind(session.id.to_string())
+        .execute(&pool)
+        .await
+        .expect("rebuilt message cursor should reset");
+
+        let delivery = load_prepared_delivery(&pool, session.id, job.id)
+            .await
+            .expect("rebuilt delivery should load");
+        assert_eq!(
+            delivery
+                .historical_messages
+                .iter()
+                .map(|message| message.sequence)
+                .collect::<Vec<_>>(),
+            vec![historical_address.seq]
+        );
+        assert_eq!(
+            delivery.delivered_activity_range.after_sequence,
+            historical_address.seq
+        );
+        assert_eq!(
+            delivery
+                .delivered_activity
+                .iter()
+                .map(PreparedDeliveryActivity::sequence)
+                .collect::<Vec<_>>(),
+            vec![current_membership.seq]
+        );
+        assert!(
+            !delivery.requires_visible_reply,
+            "an old address cannot make current unaddressed membership work reject no-reply"
         );
     }
 

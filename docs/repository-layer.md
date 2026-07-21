@@ -89,18 +89,13 @@ and mark its session `failed`. It deliberately leaves queued jobs untouched
 and never dispatches them.
 
 Explicit retry also uses an immediate transaction. Only a `failed` or
-`interrupted` job can become `queued`; the same durable row retains its
-`created_at` FIFO key and delivery high-water, increments its attempt count,
-and clears failure/start/finish fields. Its session is returned to `queued` in
-the same commit. All other job states return the stable conflict error.
-
-The schema permits at most one queued job per session. Consequently, if new
-activity created a queued follow-up while the older job was running and that
-older job later fails, retrying the older row currently returns the stable
-conflict instead of restoring it ahead of the follow-up. The queued follow-up
-remains durable but retry-only because the session is failed. This is the
-current queue-model limitation recorded by T36; resolving it needs an explicit
-model change rather than a repository workaround.
+`interrupted` job can be retried. With no queued successor, the same durable
+row retains its `created_at` FIFO key and delivery high-water, increments its
+attempt count, clears failure/start/finish fields, and returns its session to
+`queued`. If new activity already created the one allowed queued follow-up,
+that successor covers the failed range; retry increments its attempt count and
+returns it with the session to `queued`, while retaining the predecessor as a
+terminal audit. All other job states return the stable conflict error.
 
 Posting a local-user message starts a SQLite immediate write transaction before
 it validates the channel and every explicit target agent against

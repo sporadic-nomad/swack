@@ -1,6 +1,6 @@
 # T36 — Cover delivery repository invariants
 
-**Status:** blocked
+**Status:** complete
 **Depends on:** T10–T16
 
 ## Goal
@@ -13,23 +13,21 @@ Prove durable coalescing, cursor, terminal, and recovery behavior.
   joined history boundary, prepared-delivery bounds, and stale completion.
 - Test message/activity cursor acceptance, required no-reply rejection, and
   conditional ten-message ceiling races.
-- Test retry FIFO, startup recovery, and both-cursor/provider-ID rebuild reset.
+- Test retry FIFO, queued-follow-up recovery, startup recovery, and
+  provider-session rebuild cursor boundaries.
 
 ## Acceptance criteria
 
 - Tests use explicit timestamps/deadlines rather than timing sleeps.
 - Each result asserts durable jobs, sessions, channel events, and counters.
 
-## Blocked note
+## Completion note
 
-2026-07-21 — Focused repository coverage now verifies quiet-window coalescing,
-activity during a running delivery, joined-history boundaries, prepared-query
-bounds, message/activity cursors, stale terminal guards, ceiling races,
-supported retry row retention, startup recovery, and provider-session rebuild
-resets. The remaining retry-with-follow-up invariant is blocked by a durable
-model conflict: a failed job can coexist with the single queued follow-up job
-created while it was running, but the partial unique index permits only one
-`queued` job per session. Retrying the failed row therefore returns the stable
-conflict error instead of retaining the original row ahead of the follow-up.
-Resolving this requires an explicit queue-model decision; this test task does
-not change that model.
+2026-07-21 — Focused repository and runtime coverage now verifies quiet-window
+coalescing, activity during a running delivery, joined and rebuild-history
+boundaries, prepared-query bounds, message/activity cursors, stale terminal
+guards, ceiling races, startup recovery, and retry behavior with and without a
+queued successor. Retrying a failed predecessor resumes its coalesced queued
+follow-up, while preserving the predecessor's terminal audit. A rebuilt
+provider sees pre-claim activity as non-actionable history, so an old address
+cannot reject a valid no-reply result for current unaddressed work.

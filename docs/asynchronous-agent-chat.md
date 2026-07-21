@@ -126,11 +126,11 @@ delay a delivery, but it must not lose it or run it before the recorded
 deadline. The existing per-session execution guarantee remains: only one
 delivery can be `starting` or `running` for a session at a time.
 
-The current schema also permits only one queued delivery per session. If work
-arrives during a running turn and that turn then fails, the queued follow-up
-remains durable, but retrying the failed earlier row conflicts with the queued
-slot. The failed session therefore remains retry-only until this queue-model
-limitation (T36) is resolved deliberately.
+The schema permits only one queued delivery per session. If work arrives during
+a running turn and that turn then fails, the queued follow-up already covers
+the failed range plus the newer activity. Retrying the failed turn therefore
+keeps its failure audit durable, returns the session to `queued`, and resumes
+that coalesced successor rather than creating a second queued row.
 
 The job model represents a coalesced pending delivery rather than one mandatory
 provider invocation per targeted message. A job that has

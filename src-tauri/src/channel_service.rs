@@ -525,12 +525,13 @@ impl<'a> ChannelService<'a> {
         })
     }
 
-    /// Deliberately requeues one previously failed or interrupted job.
+    /// Deliberately retries one previously failed or interrupted delivery.
     ///
     /// Availability is checked before reading or changing SQLite, so an
     /// unavailable Codex installation leaves the durable failed/interrupted
-    /// row untouched. The repository preserves the row's trigger sequence and
-    /// creation timestamp, which keeps the retry in its original FIFO slot.
+    /// row untouched. When a later queued delivery already coalesces the failed
+    /// job's range, retry resumes that successor instead of conflicting with
+    /// the single queued-job slot.
     pub async fn retry_agent_job(
         &self,
         app_state: &AppState,

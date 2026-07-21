@@ -54,13 +54,13 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
 | [T33](./tasks/33-reconcile-quiet-window-job-state-in-page.md) | Reconcile quiet-window job state in the page | complete | T08, T21, T26 |
 | [T34](./tasks/34-cover-current-schema-invariants.md) | Cover current-schema invariants | complete | T01–T03 |
 | [T35](./tasks/35-cover-agent-domain-and-recipient-invariants.md) | Cover agent, domain, and recipient invariants | complete | T04–T09, T14 |
-| [T36](./tasks/36-cover-delivery-repository-invariants.md) | Cover delivery repository invariants | blocked | T10–T16 |
+| [T36](./tasks/36-cover-delivery-repository-invariants.md) | Cover delivery repository invariants | complete | T10–T16 |
 | [T37](./tasks/37-cover-channel-service-invariants.md) | Cover channel-service invariants | complete | T17–T22 |
 | [T38](./tasks/38-cover-runtime-invariants.md) | Cover runtime invariants | complete | T23–T26 |
 | [T39](./tasks/39-cover-prompt-and-adapter-invariants.md) | Cover prompt and adapter invariants | complete | T27–T29 |
 | [T40](./tasks/40-cover-svelte-invariants.md) | Cover Svelte invariants | complete | T30–T33 |
 | [T41](./tasks/41-update-durable-wiki-concepts.md) | Update durable wiki concepts | complete | T34–T40 |
-| [T42](./tasks/42-run-full-validation-and-desktop-smoke-test.md) | Run full validation and desktop smoke test | blocked | T34–T41 |
+| [T42](./tasks/42-run-full-validation-and-desktop-smoke-test.md) | Run full validation and desktop smoke test | in progress | T34–T41 |
 
 ## Implementation notes
 
@@ -74,8 +74,13 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
   transactional, terminal output fans out only after commit, and the durable
   wiki now reflects the asynchronous-chat contract. Full frontend, Rust, and
   packaged-desktop validation has passed; resumed Codex turns use the process
-  working directory because `exec resume` does not accept `--cd`. T42 remains
-  blocked on T36's unresolved retry-with-follow-up queue-model conflict.
+  working directory because `exec resume` does not accept `--cd`.
+- 2026-07-21 — T36 is complete. Rebuilds preserve the pre-claim activity
+  boundary while restarting message delivery for a fresh provider, queued
+  follow-ups resume when retry unblocks a failed session, and canonical
+  transcript lifecycle events supersede cached frontend job state. Automated
+  frontend and Rust validation passes; T42 remains in progress until the
+  packaged desktop smoke scenario is repeated for these regressions.
 
 ## Milestones
 
@@ -85,4 +90,4 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
 | Durable delivery engine | T09–T16 complete | complete |
 | Services and runtime | T17–T26 complete | complete |
 | Prompt and UI | T27–T33 complete | complete |
-| Verification and documentation | T34–T42 complete | blocked (T36, T42) |
+| Verification and documentation | T34–T42 complete | in progress (T42) |

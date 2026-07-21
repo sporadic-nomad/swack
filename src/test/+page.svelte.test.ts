@@ -236,6 +236,48 @@ describe("the workspace route", () => {
       expect(screen.getByTestId("job-statuses").textContent).toContain("job-1:completed");
     });
   });
+
+  it("lets a canonical terminal lifecycle event replace a missed live terminal update", async () => {
+    let onFrontendEvent: ((event: FrontendEvent) => void) | undefined;
+    const reconciliation = deferred<{
+      page: { events: Array<typeof userMessage | typeof turnFinished>; next_cursor: null; has_more: false };
+      members: typeof channel.members;
+    }>();
+
+    clientMocks.getCodexAvailability.mockResolvedValue({ availability: { state: "available", version: "1.0.0" } });
+    clientMocks.listChannels.mockResolvedValue({ channels: [channel], direct_messages: [] });
+    clientMocks.listAgentUsers.mockResolvedValue({ agent_users: [agent] });
+    clientMocks.listChannelEvents
+      .mockResolvedValueOnce({ page: { events: [userMessage], next_cursor: null, has_more: false }, members: channel.members })
+      .mockReturnValueOnce(reconciliation.promise);
+    clientMocks.getAgentSession.mockResolvedValue({ session });
+    clientMocks.listenToFrontendEvents.mockImplementation((listener: (event: FrontendEvent) => void) => {
+      onFrontendEvent = listener;
+      return Promise.resolve(() => {});
+    });
+
+    render(Page);
+    await waitFor(() => expect(clientMocks.listChannelEvents).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(onFrontendEvent).toBeDefined());
+
+    onFrontendEvent?.({
+      name: "agent-job-updated",
+      payload: { channel_id: channel.channel.id, job: queuedJob }
+    });
+    await waitFor(() => expect(screen.getByTestId("job-statuses").textContent).toContain("job-1:queued"));
+
+    // The terminal notification is deliberately absent. The next canonical
+    // transcript read must still replace the cached queued lifecycle state.
+    await waitFor(() => expect(clientMocks.listChannelEvents).toHaveBeenCalledTimes(2));
+    reconciliation.resolve({
+      page: { events: [userMessage, turnFinished], next_cursor: null, has_more: false },
+      members: channel.members
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("job-statuses").textContent).toContain("job-1:completed");
+    });
+  });
 });
 
 const agent = {
