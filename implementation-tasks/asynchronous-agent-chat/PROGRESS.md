@@ -60,7 +60,7 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
 | [T39](./tasks/39-cover-prompt-and-adapter-invariants.md) | Cover prompt and adapter invariants | complete | T27–T29 |
 | [T40](./tasks/40-cover-svelte-invariants.md) | Cover Svelte invariants | complete | T30–T33 |
 | [T41](./tasks/41-update-durable-wiki-concepts.md) | Update durable wiki concepts | complete | T34–T40 |
-| [T42](./tasks/42-run-full-validation-and-desktop-smoke-test.md) | Run full validation and desktop smoke test | complete | T34–T41 |
+| [T42](./tasks/42-run-full-validation-and-desktop-smoke-test.md) | Run full validation and desktop smoke test | blocked | T34–T41 |
 
 ## Implementation notes
 
@@ -69,12 +69,13 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
   normal `swack.sqlite3` and creates the complete current schema only
   when that file is absent. Database deletion is manual while Swack is stopped;
   startup does not alter an existing database or its sidecars.
-- 2026-07-21 — T13–T42 are implemented. Deliveries are coalesced and
+- 2026-07-21 — T13–T41 are implemented. Deliveries are coalesced and
   deadline-gated, joined/direct-message/deactivation membership activity is
   transactional, terminal output fans out only after commit, and the durable
   wiki now reflects the asynchronous-chat contract. Full frontend, Rust, and
   packaged-desktop validation has passed; resumed Codex turns use the process
-  working directory because `exec resume` does not accept `--cd`.
+  working directory because `exec resume` does not accept `--cd`. T42 remains
+  blocked on T36's unresolved retry-with-follow-up queue-model conflict.
 
 ## Milestones
 
@@ -84,4 +85,4 @@ Source: [ASYNCHRONOUS_AGENT_CHAT_IMPLEMENTATION_PLAN.md](../../ASYNCHRONOUS_AGEN
 | Durable delivery engine | T09–T16 complete | complete |
 | Services and runtime | T17–T26 complete | complete |
 | Prompt and UI | T27–T33 complete | complete |
-| Verification and documentation | T34–T42 complete | complete |
+| Verification and documentation | T34–T42 complete | blocked (T36, T42) |
