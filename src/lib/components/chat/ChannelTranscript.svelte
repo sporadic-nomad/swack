@@ -1,6 +1,5 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { ChevronDown } from "@lucide/svelte";
   import type {
     AgentUserSummary,
     AppError,
@@ -166,7 +165,6 @@
   <div class="day-divider">
     <span class="day-divider-pill">
       {dateDividerLabel}
-      <ChevronDown aria-hidden="true" />
     </span>
   </div>
 
