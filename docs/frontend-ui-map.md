@@ -3,7 +3,7 @@ type: Guide
 title: Frontend UI map
 description: A navigation guide to the Swack Svelte chat UI, its component boundaries, and the safe path for common changes.
 tags: [frontend, svelte, ui, agents]
-timestamp: 2026-07-20T00:00:00Z
+timestamp: 2026-07-21T00:00:00Z
 ---
 
 # Purpose
@@ -26,7 +26,7 @@ from local rendering and interaction concerns.
 | Component | Owns | Receives from the route |
 | --- | --- | --- |
 | `ChatSidebar.svelte` | Workspace and direct-message navigation, Home welcome reset, unread agent-message badges, accessible channel and agent creation entries, workspace-channel and agent context menus, a keyboard-operable desktop resize control, and compact-width navigation layout. | Channel/direct-message/agent summaries, device-local unread counts, the local sidebar width, and selection/create-channel/create-agent/direct-message/delete-agent/delete-channel/resize callbacks. |
-| `ChannelHeader.svelte` | Conversation title, availability indicator, channel invitation, and panel controls. | Selected-channel summary, direct-message identity, availability snapshot, and callbacks. |
+| `ChannelHeader.svelte` | Conversation title, availability indicator, channel invitation, direct-message working-context folder picker, and panel controls. | Selected-channel summary, direct-message identity, availability snapshot, and callbacks. |
 | `ChannelTranscript.svelte` | Rendering canonical chat messages, already-validated live output, and transient agent-working indicators while omitting runtime lifecycle records; it scrolls to the bottom after a successful local post. | Read-only transcript and activity data plus load/recheck callbacks and a one-shot local-post scroll request. |
 | `MessageComposer.svelte` | Draft text, mention-menu selection, keyboard navigation, resolved-mention highlighting, and mention-to-agent-ID resolution. | Invited members, direct-message forced target, dispatch state, and one typed submit callback. |
 | `MembersPanel.svelte` | Session/job presentation and retry affordance rendering. | Member/session/job data and a retry callback. |
@@ -35,14 +35,15 @@ from local rendering and interaction concerns.
 | `CreateChannelDialog.svelte` | Local channel name and Codex working-context fields, including a native folder picker, plus native dialog synchronization. | Availability, route-owned creation/error state, and typed close/create callbacks. |
 | `DeleteChannelDialog.svelte` | Focused irreversible-deletion confirmation for one workspace channel. | Bound channel summary, route-owned deletion/error state, and typed close/delete callbacks. |
 | `DeleteAgentDialog.svelte` | Focused deactivation confirmation for one agent profile; deletion interrupts any active turns. | Bound agent profile, route-owned deletion/error state, and typed close/delete callbacks. |
-| `DirectMessageDialog.svelte` | Initial direct-message working-context input and native dialog synchronization. | Selected agent, availability, route-owned creation/error state, and typed close/create callbacks. |
 | `InviteAgentDialog.svelte` | Name-filtered invitations for the one workspace channel that opened it, plus native dialog synchronization. | Bound channel summary, availability, safe errors, available agents, and typed invite callbacks. |
 | `chat-ui.ts` / `chat-types.ts` | Stable avatar helpers and UI-specific job projection. | Shared by components; neither accesses Tauri. |
 
 # Data-flow rules
 
 1. Keep all `tauriClient` calls in `+page.svelte`. Components must receive
-   typed values and callbacks instead of importing raw Tauri APIs.
+   typed values and callbacks instead of importing raw Tauri command APIs.
+   A focused component may import the native dialog plugin for its own folder
+   picker lifecycle.
 2. Treat command responses as canonical. Frontend events notify the route to
    reconcile state; they do not form a replacement event log.
 3. Keep `agent-output` transient. It must never be inserted into the durable
@@ -83,7 +84,9 @@ An action's availability behavior is part of its command contract. In
 particular, `CreateAgentDialog` shows an advisory but remains enabled when
 Codex is unavailable because `create_agent_user` persists only an immutable
 profile; channel creation, direct-message creation, and invitations remain
-unavailable in that state.
+unavailable in that state. The direct-message header's working-context picker
+is also available offline because it only changes saved configuration and does
+not wake or interrupt a provider process.
 
 Workspace-channel deletion is an exception to availability-gated writes: it
 removes only local durable data, so it remains available offline. The sidebar

@@ -20,6 +20,7 @@ use crate::{
         LogDeleteConfirmationDiagnosticRequest, PostChannelMessageRequest,
         PostChannelMessageResponse, RecheckCodexAvailabilityRequest,
         RecheckCodexAvailabilityResponse, RetryAgentJobRequest, RetryAgentJobResponse,
+        SetDirectMessageWorkingDirectoryRequest, SetDirectMessageWorkingDirectoryResponse,
     },
     events::{
         emit_agent_job_updated_after_commit, emit_agent_session_updated_after_commit,
@@ -204,6 +205,17 @@ pub async fn create_direct_message(
         .await
 }
 
+/// Replaces the optional Codex working context of one direct message.
+#[tauri::command]
+pub async fn set_direct_message_working_directory(
+    request: SetDirectMessageWorkingDirectoryRequest,
+    database: State<'_, SqlitePool>,
+) -> CommandResult<SetDirectMessageWorkingDirectoryResponse> {
+    ChannelService::new(database.inner())
+        .set_direct_message_working_directory(request)
+        .await
+}
+
 /// Lists durable channels with their invited-agent summaries.
 #[tauri::command]
 pub async fn list_channels(
@@ -310,6 +322,7 @@ mod tests {
         ListAgentUsersRequest, ListChannelEventsRequest, ListChannelsRequest,
         LogDeleteConfirmationDiagnosticRequest, PostChannelMessageRequest,
         RecheckCodexAvailabilityRequest, RetryAgentJobRequest, RetryAgentJobResponse,
+        SetDirectMessageWorkingDirectoryRequest,
     };
 
     #[test]
@@ -468,6 +481,27 @@ mod tests {
             "channel_id": "00000000-0000-4000-8000-000000000001"
         }))
         .is_err());
+        assert!(
+            serde_json::from_value::<SetDirectMessageWorkingDirectoryRequest>(json!({
+                "channel_id": "00000000-0000-4000-8000-000000000001",
+                "working_directory": "/projects/alpha"
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<SetDirectMessageWorkingDirectoryRequest>(json!({
+                "channel_id": "00000000-0000-4000-8000-000000000001"
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<SetDirectMessageWorkingDirectoryRequest>(json!({
+                "channel_id": "00000000-0000-4000-8000-000000000001",
+                "working_directory": "/projects/alpha",
+                "agent_user_id": "00000000-0000-4000-8000-000000000002"
+            }))
+            .is_err()
+        );
         assert!(serde_json::from_value::<CreateChannelRequest>(json!({
             "name": "Project alpha",
             "working_directory": "/projects/alpha",

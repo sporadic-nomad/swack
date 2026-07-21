@@ -80,13 +80,15 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .channel-title h1 span { color: #6a6770; font-size: 21px; font-weight: 400; }
 .channel-title p { overflow: hidden; margin: 0; color: #77737e; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .header-actions { display: flex; flex: none; align-items: center; gap: 8px; color: #77737d; }
-.invite-control, .delete-channel-control, .availability-ready { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 5px; padding: 0; }
+.invite-control, .delete-channel-control, .direct-message-working-directory-control, .availability-ready { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 5px; padding: 0; }
 .invite-control { color: #5c4568; background: transparent; }
 .invite-control:hover { color: #403d47; background: #f3f1f5; }
 .delete-channel-control { color: #9b4a4f; background: transparent; }
 .delete-channel-control:hover { color: #7d3439; background: #fff1f1; }
-.invite-control:focus-visible, .delete-channel-control:focus-visible, .member-stack:focus-visible, .icon-button:focus-visible { outline: 2px solid #766082; outline-offset: 2px; }
-.invite-control svg, .delete-channel-control svg { width: 21px; height: 21px; stroke-width: 1.9; }
+.direct-message-working-directory-control { color: #5c4568; background: transparent; }
+.direct-message-working-directory-control:hover:not(:disabled) { color: #403d47; background: #f3f1f5; }
+.invite-control:focus-visible, .delete-channel-control:focus-visible, .direct-message-working-directory-control:focus-visible, .member-stack:focus-visible, .icon-button:focus-visible { outline: 2px solid #766082; outline-offset: 2px; }
+.invite-control svg, .delete-channel-control svg, .direct-message-working-directory-control svg { width: 21px; height: 21px; stroke-width: 1.9; }
 .availability-control { border-radius: 5px; padding: 5px 7px; color: #936133; background: #fff4e6; font-size: 11px; font-weight: 700; white-space: nowrap; }
 .availability-control:hover { background: #ffe7cb; }
 .availability-ready { color: #3b7f4f; background: transparent; }
@@ -111,8 +113,8 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 /* Native dialogs move into the browser's top layer when `showModal()` runs.
    Give them explicit viewport positioning: relative positioning can leave a
    top-layer dialog at its former document position in desktop webviews. */
-.invite-agent-dialog, .create-agent-dialog, .create-channel-dialog, .delete-agent-dialog, .delete-channel-dialog, .direct-message-dialog { position: fixed; inset: 50% auto auto 50%; width: min(480px, calc(100vw - 40px)); max-height: calc(100dvh - 48px); margin: 0; overflow: auto; border: 1px solid #e4dce8; border-radius: 10px; padding: 20px; transform: translate(-50%, -50%); color: #24232b; background: #fcfbfd; box-shadow: 0 18px 60px rgba(31, 18, 41, .26); }
-.invite-agent-dialog::backdrop, .create-agent-dialog::backdrop, .create-channel-dialog::backdrop, .delete-agent-dialog::backdrop, .delete-channel-dialog::backdrop, .direct-message-dialog::backdrop { background: rgba(34, 21, 43, .48); }
+.invite-agent-dialog, .create-agent-dialog, .create-channel-dialog, .delete-agent-dialog, .delete-channel-dialog { position: fixed; inset: 50% auto auto 50%; width: min(480px, calc(100vw - 40px)); max-height: calc(100dvh - 48px); margin: 0; overflow: auto; border: 1px solid #e4dce8; border-radius: 10px; padding: 20px; transform: translate(-50%, -50%); color: #24232b; background: #fcfbfd; box-shadow: 0 18px 60px rgba(31, 18, 41, .26); }
+.invite-agent-dialog::backdrop, .create-agent-dialog::backdrop, .create-channel-dialog::backdrop, .delete-agent-dialog::backdrop, .delete-channel-dialog::backdrop { background: rgba(34, 21, 43, .48); }
 .delete-confirmation-backdrop { position: fixed; z-index: 20; inset: 0; background: rgba(34, 21, 43, .48); }
 .create-agent-form, .create-channel-form { position: relative; }
 .create-agent-advisory { margin: 0; border: 1px solid #f0d4b4; border-radius: 5px; padding: 7px 8px; color: #815932; background: #fff8ee; font-size: 11px; line-height: 1.4; }
@@ -135,18 +137,18 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .setup-form input:disabled, .setup-form select:disabled, .form-textarea:disabled { cursor: not-allowed; color: #98929c; background: #f7f5f8; }
 .working-directory-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 7px; }
 .working-directory-control input { min-width: 0; }
-.directory-picker { border: 1px solid #d5ccd9; border-radius: 5px; padding: 7px 9px; color: #5a4863; background: #f8f5fa; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.directory-picker { min-height: 38px; border: 1px solid #d5ccd9; border-radius: 6px; padding: 8px 12px; color: #5a4863; background: #f8f5fa; font-size: 12px; font-weight: 700; white-space: nowrap; }
 .directory-picker:hover:not(:disabled) { border-color: #b9a5c4; background: #f0e9f4; }
 .directory-picker:focus-visible { outline: 2px solid rgba(111,72,135,.35); outline-offset: 1px; }
 .directory-picker:disabled { cursor: not-allowed; color: #98929c; background: #f7f5f8; }
 .form-textarea { min-height: 72px; height: 72px; resize: vertical; }
 .form-error { margin: 0; color: #a23d43; font-size: 11px; line-height: 1.4; }
-.form-submit { justify-self: start; border-radius: 5px; padding: 6px 9px; color: #fff; background: #4a895c; font-size: 11px; font-weight: 700; }
+.form-submit { justify-self: start; min-height: 40px; border-radius: 6px; padding: 9px 14px; color: #fff; background: #4a895c; font-size: 13px; font-weight: 700; }
 .form-submit:hover:not(:disabled) { background: #39764c; }
 .form-submit:disabled { cursor: default; opacity: .55; }
 .delete-channel-warning { margin: 0; color: #7d3439; font-size: 11px; line-height: 1.45; }
 .delete-channel-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
-.delete-channel-cancel, .delete-channel-submit { border-radius: 5px; padding: 6px 9px; font-size: 11px; font-weight: 700; }
+.delete-channel-cancel, .delete-channel-submit { min-height: 40px; border-radius: 6px; padding: 9px 14px; font-size: 13px; font-weight: 700; }
 .delete-channel-cancel { color: #5f5864; background: #eeeaf0; }
 .delete-channel-submit { color: #fff; background: #a44349; }
 .delete-channel-submit:hover:not(:disabled) { background: #89363b; }
@@ -258,4 +260,4 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 
 /* Responsive layout for all chat regions. */
 @media (max-width: 1000px) { .app-shell, .app-shell.members-open { grid-template-columns: 225px minmax(0, 1fr); }.sidebar-resize-handle { display: none; }.members-panel { position: absolute; z-index: 4; right: 0; top: 0; width: 268px; box-shadow: -8px 0 28px rgba(33,20,42,.12); }.messages-area { padding-right: 34px; padding-left: 34px; }.day-divider { margin-right: -34px; margin-left: -34px; } }
-@media (max-width: 680px) { .app-shell, .app-shell.members-open { grid-template-columns: 64px minmax(0, 1fr); }.sidebar { padding: 15px 8px; }.workspace-heading { justify-content: center; padding: 0 0 17px; }.workspace-button > span:not(.workspace-mark), .workspace-button svg, .nav-item { display: none; }.primary-nav { display: block; }.sidebar-divider { margin: 0 -8px 16px; }.section-heading { justify-content: center; padding: 0 0 6px; }.section-title { font-size: 0; }.section-title svg { width: 15px; height: 15px; }.add-channel-control, .add-agent-control { display: grid; flex: none; width: 26px; height: 26px; }.channel, .dm { justify-content: center; padding: 5px; font-size: 0; }.channel .hash { font-size: 20px; }.unread, .presence { display: none; }.direct-section { padding-top: 4px; }.prototype-note { display: none; }.profile-row { padding-top: 9px; }.profile-button { justify-content: center; padding: 6px 0; }.profile-copy, .profile-button svg { display: none; }.welcome-screen { padding: 24px 18px; }.welcome-card h1 { font-size: 24px; }.welcome-actions { display: grid; }.welcome-action { width: 100%; }.channel-header { min-height: 68px; padding: 0 17px; }.channel-title p, .header-rule, .icon-button:nth-of-type(n+2) { display: none; }.channel-title h1 { font-size: 15px; }.messages-area { padding: 30px 19px 15px; }.day-divider { margin: 0 -19px 19px; }.welcome-block h2 { font-size: 19px; }.invite-agent-dialog, .create-agent-dialog, .create-channel-dialog, .delete-agent-dialog, .delete-channel-dialog, .direct-message-dialog { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); padding: 14px; }.composer-wrap { padding: 8px 14px 12px; }.composer-format-toolbar { padding-left: 7px; }.composer-format-toolbar > span:nth-child(n+5) { display: none; }.member-stack .mini-avatar:not(:first-child) { display: none; }.members-panel { position: fixed; width: calc(100vw - 64px); } }
+@media (max-width: 680px) { .app-shell, .app-shell.members-open { grid-template-columns: 64px minmax(0, 1fr); }.sidebar { padding: 15px 8px; }.workspace-heading { justify-content: center; padding: 0 0 17px; }.workspace-button > span:not(.workspace-mark), .workspace-button svg, .nav-item { display: none; }.primary-nav { display: block; }.sidebar-divider { margin: 0 -8px 16px; }.section-heading { justify-content: center; padding: 0 0 6px; }.section-title { font-size: 0; }.section-title svg { width: 15px; height: 15px; }.add-channel-control, .add-agent-control { display: grid; flex: none; width: 26px; height: 26px; }.channel, .dm { justify-content: center; padding: 5px; font-size: 0; }.channel .hash { font-size: 20px; }.unread, .presence { display: none; }.direct-section { padding-top: 4px; }.prototype-note { display: none; }.profile-row { padding-top: 9px; }.profile-button { justify-content: center; padding: 6px 0; }.profile-copy, .profile-button svg { display: none; }.welcome-screen { padding: 24px 18px; }.welcome-card h1 { font-size: 24px; }.welcome-actions { display: grid; }.welcome-action { width: 100%; }.channel-header { min-height: 68px; padding: 0 17px; }.channel-title p, .header-rule, .icon-button:nth-of-type(n+2) { display: none; }.channel-title h1 { font-size: 15px; }.messages-area { padding: 30px 19px 15px; }.day-divider { margin: 0 -19px 19px; }.welcome-block h2 { font-size: 19px; }.invite-agent-dialog, .create-agent-dialog, .create-channel-dialog, .delete-agent-dialog, .delete-channel-dialog { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); padding: 14px; }.composer-wrap { padding: 8px 14px 12px; }.composer-format-toolbar { padding-left: 7px; }.composer-format-toolbar > span:nth-child(n+5) { display: none; }.member-stack .mini-avatar:not(:first-child) { display: none; }.members-panel { position: fixed; width: calc(100vw - 64px); } }

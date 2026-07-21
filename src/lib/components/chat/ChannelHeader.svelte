@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { CircleCheckBig, Ellipsis, Info, Trash2, UserPlus } from "@lucide/svelte";
+  import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
+  import { CircleCheckBig, Ellipsis, FolderOpen, Info, Trash2, UserPlus } from "@lucide/svelte";
   import type { ChannelMemberSummary, ChannelSummary, CodexAvailability } from "$lib/tauri-client";
   import { colorFor, initials } from "./chat-ui";
 
@@ -12,6 +13,7 @@
     isRechecking: boolean;
     onOpenInvite: () => void;
     onOpenDelete: () => void;
+    onSetDirectMessageWorkingDirectory: (channelId: string, workingDirectory: string) => Promise<boolean>;
     onRecheckAvailability: () => void;
     onToggleMembers: () => void;
   };
@@ -25,12 +27,36 @@
     isRechecking,
     onOpenInvite,
     onOpenDelete,
+    onSetDirectMessageWorkingDirectory,
     onRecheckAvailability,
     onToggleMembers
   }: Props = $props();
 
-  // Header controls emit intent through callbacks; this component has no
-  // channel, availability, or panel state of its own.
+  // Header controls emit intent through callbacks; only the native picker
+  // lifecycle is local so a repeated click cannot open concurrent pickers.
+  let isPickingWorkingDirectory = $state(false);
+
+  async function chooseDirectMessageWorkingDirectory() {
+    if (!selectedChannel || !isDirectMessage || isPickingWorkingDirectory) return;
+
+    const channelId = selectedChannel.channel.id;
+    const hasWorkingDirectory = Boolean(selectedChannel.channel.working_directory);
+    isPickingWorkingDirectory = true;
+    try {
+      const selectedDirectory = await openNativeDialog({
+        directory: true,
+        multiple: false,
+        title: hasWorkingDirectory
+          ? "Change direct message working directory"
+          : "Choose direct message working directory"
+      });
+      if (typeof selectedDirectory === "string") {
+        await onSetDirectMessageWorkingDirectory(channelId, selectedDirectory);
+      }
+    } finally {
+      isPickingWorkingDirectory = false;
+    }
+  }
 </script>
 
 <header class="channel-header">
@@ -69,6 +95,22 @@
         title="Delete channel"
       >
         <Trash2 aria-hidden="true" />
+      </button>
+    {/if}
+    {#if selectedChannel && isDirectMessage}
+      <button
+        type="button"
+        class="direct-message-working-directory-control"
+        onclick={() => void chooseDirectMessageWorkingDirectory()}
+        disabled={isPickingWorkingDirectory}
+        aria-label={selectedChannel.channel.working_directory
+          ? "Change direct message working directory"
+          : "Choose direct message working directory"}
+        title={selectedChannel.channel.working_directory
+          ? "Change Codex working directory"
+          : "Choose Codex working directory"}
+      >
+        <FolderOpen aria-hidden="true" />
       </button>
     {/if}
     {#if availability?.state === "unavailable"}

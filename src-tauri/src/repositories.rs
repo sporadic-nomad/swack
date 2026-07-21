@@ -738,6 +738,59 @@ pub async fn get_channel(pool: &SqlitePool, channel_id: ChannelId) -> AppResult<
     decode_channel(&row)
 }
 
+/// Replaces the optional working context of one direct-message channel.
+///
+/// Workspace channels are deliberately excluded so their generated-or-selected
+/// working directory remains immutable after creation. The service supplies a
+/// canonical path when a context is selected; `None` restores a general chat.
+pub async fn update_direct_message_working_directory(
+    pool: &SqlitePool,
+    channel_id: ChannelId,
+    working_directory: Option<CanonicalWorkingDirectory>,
+    updated_at: Timestamp,
+) -> AppResult<Channel> {
+    let mut transaction = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(AppError::from)?;
+
+    let row = sqlx::query(
+        "SELECT id AS channel_id, name AS channel_name, \
+                working_directory AS channel_working_directory, \
+                created_at AS channel_created_at, updated_at AS channel_updated_at \
+         FROM channels \
+         WHERE id = ? \
+         AND EXISTS ( \
+             SELECT 1 FROM direct_messages WHERE direct_messages.channel_id = channels.id \
+         )",
+    )
+    .bind(channel_id.to_string())
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(AppError::from)?
+    .ok_or_else(AppError::not_found)?;
+    let current_channel = decode_channel(&row)?;
+
+    sqlx::query("UPDATE channels SET working_directory = ?, updated_at = ? WHERE id = ?")
+        .bind(
+            working_directory
+                .as_ref()
+                .map(CanonicalWorkingDirectory::as_str),
+        )
+        .bind(updated_at.as_datetime())
+        .bind(channel_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+
+    transaction.commit().await.map_err(AppError::from)?;
+    Ok(Channel {
+        working_directory: working_directory.map(|directory| directory.as_str().to_owned()),
+        updated_at,
+        ..current_channel
+    })
+}
+
 /// Returns the sessions that belong to one workspace channel.
 ///
 /// This validates the workspace-channel boundary before a caller cancels its

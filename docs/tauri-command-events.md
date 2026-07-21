@@ -3,7 +3,7 @@ type: Decision
 title: Typed Tauri commands and live-event delivery
 description: Swack exposes typed commands with stable errors and emits durable state only after commit while treating agent text deltas as transient.
 tags: [backend, tauri, commands, events]
-timestamp: 2026-07-20T00:00:00Z
+timestamp: 2026-07-21T00:00:00Z
 ---
 
 # Decision
@@ -115,12 +115,18 @@ The V1 channel command surface has exactly these operations:
   neutral app-data directory as the child process working directory. It
   requires Codex availability before writing; the service wakes its recipient
   only after commit and does not start Codex in the command handler.
+- `set_direct_message_working_directory` accepts a direct-message channel UUID
+  and an optional existing absolute working directory. It verifies and stores
+  the canonical path (or clears the context for a general conversation) in one
+  immediate transaction and returns the updated channel. Workspace channels
+  are rejected. This configuration write remains available while Codex is
+  unavailable, emits no event, and does not wake or interrupt a runtime worker.
 
 The offline write exceptions are limited to immutable profile persistence,
-agent deletion, and workspace-channel deletion. Channel creation,
-direct-message creation, invitation, message posting, and job retry retain
-their Codex-availability gates because they create or operate runnable channel
-state.
+agent deletion, workspace-channel deletion, and direct-message working-context
+updates. Channel creation, direct-message creation, invitation, message
+posting, and job retry retain their Codex-availability gates because they
+create or operate runnable channel state.
 
 The frontend must describe a selected working directory as **Codex's working
 context, not a sandbox or security boundary**. Codex is launched with the

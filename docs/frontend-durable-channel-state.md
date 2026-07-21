@@ -3,7 +3,7 @@ type: Decision
 title: Durable frontend channel state
 description: The Svelte channel UI reads canonical Tauri command data, reconciles durable notifications, and keeps live agent output transient.
 tags: [frontend, svelte, tauri, channels, events]
-timestamp: 2026-07-20T00:00:00Z
+timestamp: 2026-07-21T00:00:00Z
 ---
 
 # Decision
@@ -158,16 +158,21 @@ only after that transaction commits. Channel creation deliberately does not
 include invitation fields.
 
 Selecting an agent in the **Direct messages** sidebar either opens its existing
-private conversation or opens a focused setup dialog. The initial setup may
-collect an existing absolute directory for Codex's working context, but the
-user may leave it empty for a general conversation; it never implicitly reuses
-another conversation's directory. A folderless conversation starts Codex in
-Swack's neutral app-owned general-chat directory rather than inheriting the
-desktop launch directory. A direct-message composer does not offer mentions
-and sends the mapped agent's one explicit target ID on every post. The backend
-validates that target again. The UI does not provide V1 actions for calls,
-attachments, editing, or direct-message deletion. Workspace-channel deletion
-is a separate, confirmation-gated action described in
+private conversation or creates and opens a folderless one immediately. It
+never implicitly reuses another conversation's directory. A folderless
+conversation starts Codex in Swack's neutral app-owned general-chat directory
+rather than inheriting the desktop launch directory. The direct-message
+header's accessible folder control opens a native directory picker to select
+or replace that conversation's optional working context. Its callback remains
+bound to the direct-message channel that opened the picker, replaces route
+state with the returned canonical channel, and starts a successor workspace
+read so stale navigation data cannot restore the old path. This configuration
+write remains available offline and does not start or interrupt Codex. A
+direct-message composer does not offer mentions and sends the mapped agent's
+one explicit target ID on every post. The backend validates that target again.
+The UI does not provide V1 actions for calls, attachments, editing, or
+direct-message deletion. Workspace-channel deletion is a separate,
+confirmation-gated action described in
 [Workspace channel deletion](./workspace-channel-deletion.md).
 
 The composer has no separate target picker. Typing `@` opens an invited-agent

@@ -3,7 +3,7 @@ type: Decision
 title: SQLite repository layer
 description: Swack keeps durable agent, channel, invitation, transcript, session, and job SQL inside one Rust repository boundary.
 tags: [backend, sqlite, repositories]
-timestamp: 2026-07-19T00:00:00Z
+timestamp: 2026-07-21T00:00:00Z
 ---
 
 # Decision
@@ -44,6 +44,12 @@ while the direct-message query returns the same trusted member and session
 summary. The two navigation collections are read from one SQLite snapshot, so
 a concurrent direct-message creation cannot duplicate its backing channel in
 the response. A mapped channel rejects further invitations.
+
+Direct-message working-context updates use a separate immediate transaction.
+It verifies the channel has a direct-message mapping, replaces only its
+canonical optional directory and `updated_at` value, then returns the updated
+channel. It rejects workspace channels and does not create events, jobs, or
+runtime wakeups.
 
 Channel insertion takes a `CanonicalWorkingDirectory` value rather than a raw
 frontend request string. `ChannelService` owns filesystem existence,

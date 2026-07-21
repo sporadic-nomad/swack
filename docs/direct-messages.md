@@ -3,7 +3,7 @@ type: Decision
 title: Durable direct messages
 description: Each agent can have one private channel-backed direct message with an optional Codex working context.
 tags: [backend, frontend, direct-messages, agents]
-timestamp: 2026-07-20T00:00:00Z
+timestamp: 2026-07-21T00:00:00Z
 ---
 
 # Decision
@@ -26,11 +26,13 @@ creating a second message pipeline.
 
 ## Creation and dispatch
 
-Selecting an agent without a direct message opens a focused setup dialog. The
-user may choose an existing absolute directory for Codex's working context or
-leave it unset for a general conversation; Swack does not silently borrow the
-currently selected channel's directory. When unset, Codex runs without a
-`--cd` argument for a fresh turn and starts in Swack's neutral app-data
+Selecting an agent without a direct message creates and opens a general
+conversation immediately; Swack does not silently borrow the currently
+selected channel's directory. The direct-message header's folder control opens
+a native directory picker so the user can select or replace Codex's working
+context after the conversation exists. A selected directory is persisted only
+for that direct message. When no context is set, Codex runs without a `--cd`
+argument for a fresh turn and starts in Swack's neutral app-data
 `general-codex` directory rather than the desktop launch directory. Resumed
 turns use that directory as their operating-system working directory because
 `exec resume` has no `--cd` option. That directory is not a sandbox or security
@@ -52,7 +54,10 @@ another agent. The composer supplies that target automatically and has no
 mention UI in a direct conversation.
 
 Transcript reads remain available while Codex is unavailable. Direct-message
-creation, posting, and retry retain the normal availability gates.
+creation, posting, and retry retain the normal availability gates. Replacing a
+saved direct-message working context is a configuration-only write: it remains
+available offline, starts no process, and affects later prepared turns rather
+than an already running process.
 
 # Related documents
 

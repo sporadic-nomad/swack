@@ -17,7 +17,9 @@ use crate::{
         GetChannelUnreadCountRequest, GetChannelUnreadCountResponse, InviteAgentToChannelRequest,
         InviteAgentToChannelResponse, ListChannelEventsRequest, ListChannelEventsResponse,
         ListChannelsRequest, ListChannelsResponse, MessageEventPayload, PostChannelMessageRequest,
-        PostChannelMessageResponse, RetryAgentJobRequest, RetryAgentJobResponse, Timestamp,
+        PostChannelMessageResponse, RetryAgentJobRequest, RetryAgentJobResponse,
+        SetDirectMessageWorkingDirectoryRequest, SetDirectMessageWorkingDirectoryResponse,
+        Timestamp,
     },
     events::{
         AgentJobUpdatedEvent, AgentSessionUpdatedEvent, ChannelEventCreatedEvent,
@@ -327,6 +329,36 @@ impl<'a> ChannelService<'a> {
             .ok_or_else(AppError::internal)?;
 
         Ok(CreateDirectMessageResponse { direct_message })
+    }
+
+    /// Replaces a direct message's optional working context without starting Codex.
+    ///
+    /// This configuration change is available while Codex is offline. It affects
+    /// only later prepared turns; a running provider process keeps its existing
+    /// operating-system working directory.
+    pub async fn set_direct_message_working_directory(
+        &self,
+        request: SetDirectMessageWorkingDirectoryRequest,
+    ) -> AppResult<SetDirectMessageWorkingDirectoryResponse> {
+        let working_directory = request
+            .working_directory
+            .map(|working_directory| {
+                if working_directory.len() > MAX_WORKING_DIRECTORY_INPUT_LENGTH {
+                    return Err(invalid_working_directory());
+                }
+
+                canonicalize_working_directory(PathBuf::from(working_directory))
+            })
+            .transpose()?;
+        let channel = repositories::update_direct_message_working_directory(
+            self.pool,
+            request.channel_id,
+            working_directory,
+            Timestamp::now()?,
+        )
+        .await?;
+
+        Ok(SetDirectMessageWorkingDirectoryResponse { channel })
     }
 
     /// Lists every persisted channel with its complete invited-agent summary.
@@ -900,7 +932,7 @@ mod tests {
         CodexUnavailableReason, CreateDirectMessageRequest, DeleteChannelRequest, EventAuthorType,
         EventPageDirection, EventPageRequest, GetAgentSessionRequest, ListChannelEventsRequest,
         MessageEventPayload, Provider, RetryAgentJobRequest, SanitizedFailure,
-        ToolStartedEventPayload, TurnStartedEventPayload,
+        SetDirectMessageWorkingDirectoryRequest, ToolStartedEventPayload, TurnStartedEventPayload,
     };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1574,6 +1606,72 @@ mod tests {
         assert_eq!(direct_message.channel.channel.working_directory, None);
         assert_eq!(direct_message.agent_user.id, agent.id);
         drop(temporary_directory);
+    }
+
+    #[tokio::test]
+    async fn direct_message_working_context_can_be_selected_or_cleared_without_an_availability_gate(
+    ) {
+        let (temporary_directory, pool) = open_test_database().await;
+        let workspace = create_workspace(&temporary_directory, "workspace");
+        let service = ChannelService::new(&pool);
+        let agent = insert_named_test_agent_user(&pool, "General assistant").await;
+        let direct_message = service
+            .create_direct_message(
+                &available_app_state(),
+                CreateDirectMessageRequest {
+                    agent_user_id: agent.id,
+                    working_directory: None,
+                },
+            )
+            .await
+            .expect("a general direct message should create")
+            .direct_message;
+
+        let selected = service
+            .set_direct_message_working_directory(SetDirectMessageWorkingDirectoryRequest {
+                channel_id: direct_message.channel.channel.id,
+                working_directory: Some(workspace.to_string_lossy().into_owned()),
+            })
+            .await
+            .expect("changing a direct-message context should not require Codex")
+            .channel;
+        assert_eq!(
+            selected.working_directory,
+            Some(
+                fs::canonicalize(&workspace)
+                    .expect("workspace should remain readable")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+
+        let cleared = service
+            .set_direct_message_working_directory(SetDirectMessageWorkingDirectoryRequest {
+                channel_id: direct_message.channel.channel.id,
+                working_directory: None,
+            })
+            .await
+            .expect("a direct-message context can return to a general chat")
+            .channel;
+        assert_eq!(cleared.working_directory, None);
+
+        let workspace_channel = service
+            .create_channel(
+                &available_app_state(),
+                create_channel_request("Project", &workspace),
+            )
+            .await
+            .expect("workspace channel should create");
+        assert_eq!(
+            service
+                .set_direct_message_working_directory(SetDirectMessageWorkingDirectoryRequest {
+                    channel_id: workspace_channel.channel.id,
+                    working_directory: Some(workspace.to_string_lossy().into_owned()),
+                })
+                .await
+                .expect_err("workspace channels must not use the direct-message context action"),
+            AppError::not_found()
+        );
     }
 
     #[tokio::test]

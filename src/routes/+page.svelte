@@ -27,7 +27,6 @@
   import CreateChannelDialog from "$lib/components/chat/CreateChannelDialog.svelte";
   import DeleteAgentDialog from "$lib/components/chat/DeleteAgentDialog.svelte";
   import DeleteChannelDialog from "$lib/components/chat/DeleteChannelDialog.svelte";
-  import DirectMessageDialog from "$lib/components/chat/DirectMessageDialog.svelte";
   import MembersPanel from "$lib/components/chat/MembersPanel.svelte";
   import MessageComposer from "$lib/components/chat/MessageComposer.svelte";
   import InviteAgentDialog from "$lib/components/chat/InviteAgentDialog.svelte";
@@ -72,7 +71,6 @@
   let appError = $state<AppError | null>(null);
   let createAgentError = $state<AppError | null>(null);
   let deleteAgentError = $state<AppError | null>(null);
-  let createDirectMessageError = $state<AppError | null>(null);
   let createChannelError = $state<AppError | null>(null);
   let deleteChannelError = $state<AppError | null>(null);
   let inviteError = $state<AppError | null>(null);
@@ -88,8 +86,6 @@
   let showCreateChannelDialog = $state(false);
   let showDeleteChannelDialog = $state(false);
   let deleteDialogChannelId = $state<string | null>(null);
-  let showDirectMessageDialog = $state(false);
-  let pendingDirectMessageAgentUserId = $state<string | null>(null);
   let showInviteAgentDialog = $state(false);
   let inviteDialogChannelId = $state<string | null>(null);
   let isLoadingWorkspace = $state(true);
@@ -126,11 +122,6 @@
   let activeMembers = $derived(hasLoadedChannelDetails ? transcriptMembers : selectedChannel?.members ?? []);
   let isDirectMessage = $derived(selectedDirectMessage !== null);
   let activeChannelName = $derived(selectedDirectMessage?.agent_user.display_name ?? selectedChannel?.channel.name ?? "conversation");
-  let pendingDirectMessageAgent = $derived(
-    showDirectMessageDialog
-      ? agentUsers.find(({ id }) => id === pendingDirectMessageAgentUserId) ?? null
-      : null
-  );
   // The dialog remains bound to the agent selected from the context menu rather
   // than following sidebar changes while a confirmation is visible.
   let deleteDialogAgentUser = $derived(deleteDialogAgentUserId
@@ -644,7 +635,6 @@
       const deletedDirectMessage = directMessages.find(({ agent_user }) => agent_user.id === agentUserId);
       agentUsers = agentUsers.filter(({ id }) => id !== agentUserId);
       directMessages = directMessages.filter(({ agent_user }) => agent_user.id !== agentUserId);
-      if (pendingDirectMessageAgentUserId === agentUserId) closeDirectMessageDialog();
 
       if (deletedDirectMessage && selectedChannelId === deletedDirectMessage.channel.channel.id) {
         clearActiveChannelSelection();
@@ -669,26 +659,22 @@
       return;
     }
 
-    pendingDirectMessageAgentUserId = agentUserId;
-    createDirectMessageError = null;
-    showDirectMessageDialog = true;
+    void createDirectMessage(agentUserId);
   }
 
-  function closeDirectMessageDialog() {
-    showDirectMessageDialog = false;
-    pendingDirectMessageAgentUserId = null;
-    createDirectMessageError = null;
-  }
-
-  async function createDirectMessage(details: { agentUserId: string; workingDirectory: string | null }): Promise<boolean> {
-    if (!codexAvailable || isCreatingDirectMessage) return false;
+  async function createDirectMessage(agentUserId: string): Promise<boolean> {
+    if (isCreatingDirectMessage || !agentUsers.some(({ id }) => id === agentUserId)) return false;
+    if (!codexAvailable) {
+      appError = { code: "unavailable", message: "Codex is currently unavailable." };
+      return false;
+    }
 
     isCreatingDirectMessage = true;
-    createDirectMessageError = null;
+    appError = null;
     try {
       const response = await tauriClient.createDirectMessage({
-        agent_user_id: details.agentUserId,
-        working_directory: details.workingDirectory
+        agent_user_id: agentUserId,
+        working_directory: null
       });
       // Invalidate any workspace read that began before the direct-message
       // write so it cannot erase the returned durable conversation.
@@ -701,10 +687,41 @@
       await selectChannel(response.direct_message.channel.channel.id);
       return true;
     } catch (error) {
-      createDirectMessageError = toSafeAppError(error);
+      appError = toSafeAppError(error);
       return false;
     } finally {
       isCreatingDirectMessage = false;
+    }
+  }
+
+  async function setDirectMessageWorkingDirectory(
+    channelId: string,
+    workingDirectory: string
+  ): Promise<boolean> {
+    if (!directMessages.some(({ channel }) => channel.channel.id === channelId)) return false;
+
+    appError = null;
+    try {
+      const response = await tauriClient.setDirectMessageWorkingDirectory({
+        channel_id: channelId,
+        working_directory: workingDirectory
+      });
+      // Discard stale navigation reads before replacing this one changed
+      // canonical channel. The follow-up read retains member summaries too.
+      workspaceLoadGeneration += 1;
+      directMessages = directMessages.map((directMessage) => (
+        directMessage.channel.channel.id === channelId
+          ? {
+              ...directMessage,
+              channel: { ...directMessage.channel, channel: response.channel }
+            }
+          : directMessage
+      ));
+      void loadWorkspace({ resetAgentOutput: false });
+      return true;
+    } catch (error) {
+      if (selectedChannelId === channelId) appError = toSafeAppError(error);
+      return false;
     }
   }
 
@@ -853,10 +870,6 @@
     }).catch((error: unknown) => {
       console.debug("Delete confirmation diagnostic could not reach Tauri.", error);
     });
-  }
-
-  function clearCreateDirectMessageError() {
-    createDirectMessageError = null;
   }
 
   function closeCreateAgentDialog() {
@@ -1100,6 +1113,7 @@
         {isRechecking}
         onOpenInvite={openInviteAgentDialog}
         onOpenDelete={openSelectedChannelDeleteDialog}
+        onSetDirectMessageWorkingDirectory={setDirectMessageWorkingDirectory}
         onRecheckAvailability={() => void recheckAvailability()}
         onToggleMembers={() => showMembers = !showMembers}
       />
@@ -1204,18 +1218,6 @@
   onDialogDiagnostic={(stage, dialogOpen) => logDeleteConfirmationDiagnostic(
     "channel", deleteDialogChannelId, stage, dialogOpen
   )}
-/>
-
-<!-- A first direct message may optionally receive a durable Codex project context. -->
-<DirectMessageDialog
-  open={showDirectMessageDialog}
-  agentUser={pendingDirectMessageAgent}
-  {codexAvailable}
-  error={createDirectMessageError}
-  isCreating={isCreatingDirectMessage}
-  onClose={closeDirectMessageDialog}
-  onCreateDirectMessage={createDirectMessage}
-  onClearError={clearCreateDirectMessageError}
 />
 
 <!-- Route-controlled native dialog for invitations to one workspace channel. -->

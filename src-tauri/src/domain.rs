@@ -1324,6 +1324,21 @@ pub struct CreateDirectMessageResponse {
     pub direct_message: DirectMessageSummary,
 }
 
+/// Request to replace the optional Codex working directory of one direct message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetDirectMessageWorkingDirectoryRequest {
+    pub channel_id: ChannelId,
+    #[serde(default)]
+    pub working_directory: Option<String>,
+}
+
+/// Response containing the direct-message channel after its context changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetDirectMessageWorkingDirectoryResponse {
+    pub channel: Channel,
+}
+
 /// Typed empty input for listing channels and their member summaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
