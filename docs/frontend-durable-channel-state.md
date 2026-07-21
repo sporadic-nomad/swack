@@ -53,6 +53,9 @@ While a selected channel's existing transcript is reconciled, the UI keeps its
 keyed message nodes mounted rather than replacing them with loading copy. The
 loading state is shown only for an initial empty read. This prevents ordinary
 durable updates from flashing the main pane or resetting its scroll position.
+When the reader is already at the bottom, transient agent output and working
+indicators remain pinned as they grow so they cannot make the later durable
+reply appear off-screen. A reader who has scrolled up remains in place.
 
 # Device-local unread state
 

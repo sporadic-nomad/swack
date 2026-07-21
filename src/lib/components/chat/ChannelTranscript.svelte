@@ -144,24 +144,35 @@
   let messagesArea = $state<HTMLElement | undefined>(undefined);
   let observedChannelId = $state<string | null>(null);
   let lastVisibleMessageId = $state<string | null>(null);
+  let lastVisibleAgentOutputSignature = $state("");
+  let lastWorkingAgentLabel = $state("");
   let hasEstablishedTranscript = $state(false);
   let followLatestMessageRequest = $state(0);
+  let followLatestMessageBehavior = $state<ScrollBehavior>("smooth");
 
   function isScrolledToBottom(element: HTMLElement): boolean {
-    return element.scrollHeight - element.scrollTop - element.clientHeight <= 1;
+    // WebKit may report fractional scroll offsets against integer dimensions.
+    return element.scrollHeight - element.scrollTop - element.clientHeight <= 8;
   }
 
-  async function followLatestMessage(request: number) {
+  function agentOutputSignature(output: [string, string][]): string {
+    // Output only appends or is removed, so session IDs and text lengths are a
+    // compact signal for every transient height-changing update.
+    return output.map(([sessionId, delta]) => `${sessionId}:${delta.length}`).join("|");
+  }
+
+  async function followLatestMessage(request: number, behavior: ScrollBehavior) {
     // Wait for Svelte to render the newly received message before reading the
     // expanded scroll height. A later request supersedes this one.
     await tick();
     if (request !== followLatestMessageRequest || !messagesArea) return;
-    messagesArea.scrollTo({ top: messagesArea.scrollHeight, behavior: "smooth" });
+    messagesArea.scrollTo({ top: messagesArea.scrollHeight, behavior });
   }
 
   $effect.pre(() => {
     const channelId = selectedChannel?.channel.id ?? null;
     const newestMessageId = visibleTranscript.at(-1)?.id ?? null;
+    const visibleAgentOutputSignature = agentOutputSignature(visibleAgentOutput);
 
     // Loading a newly selected channel establishes a baseline without moving
     // the reader. Only messages appended to an already-rendered transcript
@@ -169,25 +180,42 @@
     if (channelId !== observedChannelId) {
       observedChannelId = channelId;
       lastVisibleMessageId = newestMessageId;
+      lastVisibleAgentOutputSignature = visibleAgentOutputSignature;
+      lastWorkingAgentLabel = workingAgentLabel;
       hasEstablishedTranscript = !isLoadingTranscript;
       return;
     }
 
     if (!hasEstablishedTranscript) {
       lastVisibleMessageId = newestMessageId;
+      lastVisibleAgentOutputSignature = visibleAgentOutputSignature;
+      lastWorkingAgentLabel = workingAgentLabel;
       if (!isLoadingTranscript) hasEstablishedTranscript = true;
       return;
     }
 
-    if (newestMessageId === lastVisibleMessageId) return;
+    const appendedMessage = newestMessageId !== lastVisibleMessageId;
+    const changedAgentActivity = visibleAgentOutputSignature !== lastVisibleAgentOutputSignature
+      || workingAgentLabel !== lastWorkingAgentLabel;
+    if (!appendedMessage && !changedAgentActivity) return;
 
     const shouldFollow = messagesArea && isScrolledToBottom(messagesArea);
     lastVisibleMessageId = newestMessageId;
-    if (shouldFollow) followLatestMessageRequest += 1;
+    lastVisibleAgentOutputSignature = visibleAgentOutputSignature;
+    lastWorkingAgentLabel = workingAgentLabel;
+    if (shouldFollow) {
+      // Streaming output can update several times during a smooth animation,
+      // so keep transient activity pinned immediately. Saved messages retain
+      // the gentler one-shot motion.
+      followLatestMessageBehavior = appendedMessage ? "smooth" : "auto";
+      followLatestMessageRequest += 1;
+    }
   });
 
   $effect(() => {
-    if (followLatestMessageRequest > 0) void followLatestMessage(followLatestMessageRequest);
+    if (followLatestMessageRequest > 0) {
+      void followLatestMessage(followLatestMessageRequest, followLatestMessageBehavior);
+    }
   });
 </script>
 

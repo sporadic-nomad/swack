@@ -275,6 +275,48 @@ describe("ChannelTranscript", () => {
     expect(scrollTo).toHaveBeenCalledWith({ top: 480, behavior: "smooth" });
   });
 
+  it("stays pinned through transient output before an agent reply is saved", async () => {
+    const { rerender } = render(ChannelTranscript, { props: props() });
+    const messagesArea = document.querySelector<HTMLElement>(".messages-area");
+    const scrollTo = vi.fn();
+    const agentReply: MessageChannelEvent = {
+      ...messageEvent,
+      id: "event-agent-reply",
+      seq: 2,
+      author_type: "agent_user",
+      author_agent_user_id: agentMember.agent_user.id,
+      text: "The completed agent reply."
+    };
+
+    expect(messagesArea).not.toBeNull();
+    Object.defineProperties(messagesArea!, {
+      clientHeight: { configurable: true, value: 320 },
+      scrollHeight: { configurable: true, value: 480 },
+      scrollTop: { configurable: true, value: 160 }
+    });
+    messagesArea!.scrollTo = scrollTo;
+
+    await rerender(props({
+      activeMembers: [agentMember],
+      visibleAgentOutput: [[agentMember.agent_session_id, "A partial agent reply"]],
+      workingAgentSessionIds: [agentMember.agent_session_id]
+    }));
+
+    expect(scrollTo).toHaveBeenCalledWith({ top: 480, behavior: "auto" });
+
+    scrollTo.mockClear();
+    Object.defineProperties(messagesArea!, {
+      scrollHeight: { configurable: true, value: 640 },
+      scrollTop: { configurable: true, value: 320 }
+    });
+    await rerender(props({
+      activeMembers: [agentMember],
+      transcript: [messageEvent, agentReply]
+    }));
+
+    expect(scrollTo).toHaveBeenCalledWith({ top: 640, behavior: "smooth" });
+  });
+
   it("does not move a reader who has scrolled up when a local message arrives", async () => {
     const { rerender } = render(ChannelTranscript, { props: props() });
     const messagesArea = document.querySelector<HTMLElement>(".messages-area");
