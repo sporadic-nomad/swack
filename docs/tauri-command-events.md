@@ -90,12 +90,13 @@ immutable.
 The V1 channel command surface has exactly these operations:
 
 - `create_channel` accepts a nonblank `name` and an optional existing absolute
-  `working_directory`. Rust verifies and canonicalizes a selected path. When
-  the directory is absent, Rust creates a unique folder for the assigned
-  channel UUID under Swack's durable application-data directory, then persists
-  its canonical path. V1 bounds and normalizes the name before any filesystem
-  work, and bounds incoming path text to 32 KiB before filesystem work. It
-  requires Codex availability before its write.
+  `working_directory`. Rust verifies and canonicalizes a selected path. The
+  current creation dialog always omits the optional path, so Rust creates a
+  unique folder for the assigned channel UUID under Swack's durable
+  application-data directory and persists its canonical path. V1 bounds and
+  normalizes the name before any filesystem work, and bounds incoming path text
+  to 32 KiB before filesystem work. It requires Codex availability before its
+  write.
 - `delete_channel` accepts only a workspace `channel_id` and permanently
   removes that channel's events, jobs, sessions, and invitations in one
   transaction. It first cancels and reaps every active channel worker and
@@ -140,13 +141,12 @@ direct-message working-context updates. Channel creation, direct-message
 creation, invitation, message posting, and job retry retain their
 Codex-availability gates because they create or operate runnable channel state.
 
-The frontend must describe a selected working directory as **Codex's working
-context, not a sandbox or security boundary**. Codex is launched with the
-desktop user's configured full access, so choosing a channel directory does not
-confine what the agent can read or change. Workspace channels always receive a
-directory—either selected by the user or generated in Swack's application-data
-directory; direct messages may omit one. V1 intentionally has no channel
-rename or direct-message deletion command.
+The frontend must describe a selected direct-message working directory as
+**Codex's working context, not a sandbox or security boundary**. Codex is
+launched with the desktop user's configured full access, so choosing a directory
+does not confine what the agent can read or change. Workspace channels always
+receive an app-managed directory; direct messages may omit one. V1 intentionally
+has no channel rename or direct-message deletion command.
 
 ## Message-post command
 

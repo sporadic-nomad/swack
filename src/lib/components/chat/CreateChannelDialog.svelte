@@ -1,10 +1,8 @@
 <script lang="ts">
-  import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
   import type { AgentUserSummary, AppError } from "$lib/tauri-client";
 
   type ChannelDetails = {
     name: string;
-    workingDirectory: string | null;
     agentUserIds: string[];
   };
 
@@ -33,11 +31,9 @@
   // Declarative route state is synchronized with the imperative native dialog API.
   let dialog = $state<HTMLDialogElement | null>(null);
   let name = $state("");
-  let workingDirectory = $state("");
   let agentNameFilter = $state("");
   let selectedAgentUserIds = $state<string[]>([]);
   let isSubmitting = $state(false);
-  let isPickingDirectory = $state(false);
   let isSaving = $derived(isCreatingChannel || isSubmitting);
   let filteredAgentUsers = $derived(availableAgentUsers.filter((agentUser) => (
     agentUser.display_name.toLowerCase().includes(agentNameFilter.trim().toLowerCase())
@@ -45,7 +41,6 @@
 
   function resetForm() {
     name = "";
-    workingDirectory = "";
     agentNameFilter = "";
     selectedAgentUserIds = [];
   }
@@ -74,34 +69,12 @@
     if (isSaving) event.preventDefault();
   }
 
-  async function chooseWorkingDirectory() {
-    if (!codexAvailable || isSaving || isPickingDirectory) return;
-
-    isPickingDirectory = true;
-    try {
-      const selectedDirectory = await openNativeDialog({
-        directory: true,
-        multiple: false,
-        title: "Choose channel working directory"
-      });
-
-      if (typeof selectedDirectory === "string" && dialog?.open) {
-        workingDirectory = selectedDirectory;
-        onClearCreateChannelError();
-      }
-    } finally {
-      isPickingDirectory = false;
-    }
-  }
-
   async function createChannel() {
     if (!codexAvailable || isSaving) return;
     isSubmitting = true;
     try {
-      const selectedDirectory = workingDirectory.trim();
       const created = await onCreateChannel({
         name,
-        workingDirectory: selectedDirectory || null,
         agentUserIds: selectedAgentUserIds
       });
       if (created) {
@@ -125,7 +98,7 @@
   <div class="setup-heading">
     <div>
       <h2 id="create-channel-title">Create channel</h2>
-      <p>Create a durable workspace channel with an optional Codex working context.</p>
+      <p>Create a durable workspace channel and add its initial agents.</p>
     </div>
     <button
       class="close-setup"
@@ -150,28 +123,6 @@
       autocomplete="off"
       required
     />
-
-    <label for="create-channel-working-directory">Working directory (optional)</label>
-    <div class="working-directory-control">
-      <input
-        id="create-channel-working-directory"
-        bind:value={workingDirectory}
-        oninput={onClearCreateChannelError}
-        disabled={!codexAvailable || isSaving || isPickingDirectory}
-        placeholder="/absolute/path/to/project"
-        autocomplete="off"
-        aria-describedby="create-channel-working-directory-note"
-      />
-      <button
-        class="directory-picker"
-        type="button"
-        onclick={() => void chooseWorkingDirectory()}
-        disabled={!codexAvailable || isSaving || isPickingDirectory}
-      >
-        {isPickingDirectory ? "Opening…" : "Choose folder"}
-      </button>
-    </div>
-    <p class="form-hint" id="create-channel-working-directory-note">Leave blank and Swack creates a working folder for this channel. A provided directory must exist and is Codex's working context, not a sandbox or security boundary.</p>
 
     {#if open}
       <fieldset class="channel-agent-selection" disabled={!codexAvailable || isSaving}>

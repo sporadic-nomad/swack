@@ -877,7 +877,6 @@
 
   async function createChannel(details: {
     name: string;
-    workingDirectory: string | null;
     agentUserIds: string[];
   }): Promise<boolean> {
     if (!codexAvailable || isCreatingChannel) return false;
@@ -887,7 +886,8 @@
     try {
       const response = await tauriClient.createChannel({
         name: details.name,
-        working_directory: details.workingDirectory,
+        // Workspace channels use the app-managed default directory.
+        working_directory: null,
         agent_user_ids: details.agentUserIds
       });
       await loadWorkspace({
@@ -1414,7 +1414,7 @@
   )}
 />
 
-<!-- A durable channel gets its own focused working-context form. -->
+<!-- A durable channel gets its own focused creation form. -->
 <CreateChannelDialog
   open={showCreateChannelDialog}
   {codexAvailable}
