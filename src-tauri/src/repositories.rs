@@ -17,6 +17,12 @@ use crate::domain::{
     TurnInterruptedEventPayload,
 };
 
+/// Leaves a brief, durable pause before a queued update reaches an agent.
+///
+/// Restarting this window for coalesced activity makes agents feel less
+/// instantaneous while preserving a single ordered delivery for rapid posts.
+const AGENT_DELIVERY_QUIET_WINDOW_SECONDS: i64 = 2;
+
 /// A channel directory already canonicalized and approved by the channel service.
 ///
 /// The repository never accepts a UI-provided path string. The channel service
@@ -1598,7 +1604,7 @@ pub async fn snapshot_active_recipient_session_ids(
 ///
 /// The event has already received its canonical sequence in the caller's
 /// transaction. Each recipient owns at most one queued delivery; a new item
-/// advances its high-water, unions reasons, and restarts the durable one-second
+/// advances its high-water, unions reasons, and restarts the durable two-second
 /// quiet window. Each result carries the canonical queued job and reconciled
 /// session state for the caller's post-commit publisher. This SQL-owning layer
 /// never emits a notification or wakes a runtime worker itself.
@@ -1615,8 +1621,9 @@ pub async fn append_activity_and_coalesce_deliveries(
             "The delivery activity is invalid.",
         ));
     }
-    let eligible_at =
-        Timestamp::try_from(*activity_at.as_datetime() + chrono::Duration::seconds(1))?;
+    let eligible_at = Timestamp::try_from(
+        *activity_at.as_datetime() + chrono::Duration::seconds(AGENT_DELIVERY_QUIET_WINDOW_SECONDS),
+    )?;
     let recipient_session_ids =
         snapshot_active_recipient_session_ids(transaction, event.channel_id, excluded_session_id)
             .await?;
@@ -1782,8 +1789,9 @@ async fn append_member_joined_activity_in_transaction(
         None,
     )
     .await?;
-    let eligible_at =
-        Timestamp::try_from(*occurred_at.as_datetime() + chrono::Duration::seconds(1))?;
+    let eligible_at = Timestamp::try_from(
+        *occurred_at.as_datetime() + chrono::Duration::seconds(AGENT_DELIVERY_QUIET_WINDOW_SECONDS),
+    )?;
     let joining_job = insert_queued_agent_job(
         transaction,
         &NewQueuedAgentJob {
@@ -4742,7 +4750,7 @@ mod tests {
                 delivery.job.delivery_reasons,
                 DeliveryReasons::single(DeliveryReason::Messages)
             );
-            assert_eq!(delivery.job.eligible_at, timestamp(4));
+            assert_eq!(delivery.job.eligible_at, timestamp(5));
             assert_eq!(delivery.session.status, AgentSessionStatus::Queued);
             assert_eq!(delivery.session.updated_at, timestamp(3));
         }
@@ -4790,7 +4798,7 @@ mod tests {
                 )
                 .expect("known distinct reasons should form a set")
             );
-            assert_eq!(delivery.job.eligible_at, timestamp(7));
+            assert_eq!(delivery.job.eligible_at, timestamp(8));
             assert_eq!(delivery.session.status, AgentSessionStatus::Queued);
             assert_eq!(delivery.session.updated_at, timestamp(3));
         }
@@ -4805,7 +4813,7 @@ mod tests {
                 .expect("queued delivery should remain readable");
             assert_eq!(jobs.len(), 1);
             assert_eq!(jobs[0].delivery_through_seq, roster_change.seq);
-            assert_eq!(jobs[0].eligible_at, timestamp(7));
+            assert_eq!(jobs[0].eligible_at, timestamp(8));
         }
     }
 
@@ -4937,6 +4945,11 @@ mod tests {
         );
         assert_eq!(joining_delivery.delivery_through_seq, joined.event.seq);
         assert_eq!(
+            joining_delivery.eligible_at,
+            timestamp(7),
+            "joined deliveries use the same conversational delay"
+        );
+        assert_eq!(
             get_agent_session_by_id(&pool, joining_session.id)
                 .await
                 .expect("joining session should read")
@@ -4987,7 +5000,7 @@ mod tests {
         );
         assert_eq!(
             joined_after_later_activity.eligible_at,
-            timestamp(7),
+            timestamp(8),
             "the later activity restarts the ordinary quiet window"
         );
     }
@@ -5364,7 +5377,7 @@ mod tests {
             deliveries[0].job.delivery_through_seq,
             follow_up_message.seq
         );
-        assert_eq!(deliveries[0].job.eligible_at, timestamp(7));
+        assert_eq!(deliveries[0].job.eligible_at, timestamp(8));
         assert_eq!(
             deliveries[0].session.status,
             AgentSessionStatus::Running,

@@ -117,9 +117,9 @@ close together. Delivery work is owned per agent session:
 1. A committed activity item creates a pending delivery for each snapshot
    recipient, or advances that session's existing pending delivery high-water
    sequence.
-2. The pending delivery becomes eligible only after a **one-second quiet
-   window**. Each new coalesced activity item moves the eligibility time one
-   second forward.
+2. The pending delivery becomes eligible only after a **two-second quiet
+   window**. Each new coalesced activity item moves the deadline another two
+   seconds forward.
 3. A worker claims at most one active delivery per session and receives all
    newly accumulated message activity in canonical sequence order.
 4. If activity arrives while that provider is running, it creates or advances
@@ -266,7 +266,7 @@ The implementation makes these changes together:
    local and agent-authored final messages, excluding an agent message's
    author.
 2. Add durable coalesced-delivery state, including a high-water sequence and
-   one-second `eligible_at` deadline per pending session delivery.
+   two-second `eligible_at` deadline per pending session delivery.
 3. Add a durable per-channel consecutive-agent-message counter and enforce
    the maximum during final-output commit.
 4. Add typed membership activity and participant-directory reads so join and
@@ -290,7 +290,7 @@ Focused coverage includes the following behavior:
 - Resolved mention IDs, not ambiguous display-name text, determine whether a
   reply is required.
 - A direct message is always required work for its one agent.
-- Rapid messages coalesce into one update after the durable one-second quiet
+- Rapid messages coalesce into one update after the durable two-second quiet
   window; activity during a running delivery creates one later update.
 - A joining agent receives bootstrap instructions, the public roster, and
   historical context without being forced to answer historical mentions.
