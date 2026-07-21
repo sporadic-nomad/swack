@@ -420,9 +420,7 @@ impl AgentSessionTransition {
     }
 }
 
-/// Inserts one immutable global Codex agent user.
-///
-/// No update or delete repository operation exists for agent users in V1.
+/// Inserts one global Codex agent user.
 pub async fn insert_agent_user(pool: &SqlitePool, agent_user: &AgentUser) -> AppResult<()> {
     sqlx::query(
         "INSERT INTO agent_users (id, display_name, provider, model, role_summary, instructions, created_at) \
@@ -461,7 +459,7 @@ pub async fn list_agent_users(pool: &SqlitePool) -> AppResult<Vec<AgentUserSumma
     rows.iter().map(decode_agent_user_summary).collect()
 }
 
-/// Reads one active immutable global agent-user configuration by durable identity.
+/// Reads one active global agent-user configuration by durable identity.
 ///
 /// Runtime-only context assembly uses this rather than a frontend list result,
 /// so the provider receives the stored display name, model, and instructions.
@@ -478,6 +476,43 @@ pub async fn get_agent_user(pool: &SqlitePool, agent_user_id: AgentUserId) -> Ap
     .ok_or_else(AppError::not_found)?;
 
     decode_agent_user(&row)
+}
+
+/// Reads the private persona text for one active profile's focused local editor.
+///
+/// Public summary queries must continue to omit this column. The explicit
+/// editor path is the only frontend-facing repository read for it.
+pub async fn get_agent_user_instructions(
+    pool: &SqlitePool,
+    agent_user_id: AgentUserId,
+) -> AppResult<String> {
+    sqlx::query_scalar("SELECT instructions FROM agent_users WHERE id = ? AND is_deleted = 0")
+        .bind(agent_user_id.to_string())
+        .fetch_optional(pool)
+        .await
+        .map_err(AppError::from)?
+        .ok_or_else(AppError::not_found)
+}
+
+/// Replaces the validated private persona text for one active profile.
+pub async fn update_agent_user_instructions(
+    pool: &SqlitePool,
+    agent_user_id: AgentUserId,
+    instructions: &str,
+) -> AppResult<()> {
+    let updated =
+        sqlx::query("UPDATE agent_users SET instructions = ? WHERE id = ? AND is_deleted = 0")
+            .bind(instructions)
+            .bind(agent_user_id.to_string())
+            .execute(pool)
+            .await
+            .map_err(AppError::from)?;
+
+    if updated.rows_affected() == 1 {
+        Ok(())
+    } else {
+        Err(AppError::not_found())
+    }
 }
 
 /// Deactivates an agent profile and interrupts every active turn it owns.

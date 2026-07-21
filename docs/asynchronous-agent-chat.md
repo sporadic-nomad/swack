@@ -156,7 +156,7 @@ delivery rather than waiting for a later ordinary message. When the runtime
 claims it after the quiet window, its bootstrap context contains:
 
 - the one-time Swack chat-system prompt;
-- that agent's private immutable persona instructions;
+- that agent's private persona instructions;
 - the current participant directory; and
 - the bounded existing transcript, explicitly marked as historical context
   that does not itself require a reply.
@@ -220,14 +220,19 @@ Every agent user has two separate profile values:
 
 `role_summary` is required when creating an agent. It is trimmed, non-empty,
 and bounded to 160 UTF-8 bytes. Examples include “Security-focused reviewer”
-and “Pragmatic implementation partner.” It is immutable with the rest of the
-agent profile in this prototype.
+and “Pragmatic implementation partner.” It is immutable with the agent's
+public identity and model in this prototype. Private persona instructions can
+be replaced through the focused local agent editor with the same normalization
+and 32 KiB bound used at creation.
 
 The participant directory lists the local user and every current agent member.
 For each agent, it provides the durable agent-user ID, display name, and public
 role summary. It does not expose another agent's complete persona instructions.
-Frontend agent creation and list responses use the same public summary shape;
-private instructions never cross the desktop command boundary.
+Frontend agent creation and list responses use the same public summary shape.
+Private instructions never appear in those public boundaries; only the focused
+local editor's explicit read and update commands carry them. An edit is used by
+the next provider-session bootstrap, while a current provider session keeps
+the instructions it was created with.
 
 Transcript reads additionally return a distinct historical public-identity
 directory for every agent ever invited to that channel. Deactivating an agent

@@ -9,6 +9,7 @@ describe("ChatSidebar", () => {
     const onOpenCreateChannel = vi.fn();
     const onOpenCreateAgent = vi.fn();
     const onOpenDirectMessage = vi.fn();
+    const onOpenEditAgent = vi.fn();
     const onShowWelcome = vi.fn();
     const onDeleteContextMenuDiagnostic = vi.fn();
     const onOpenDeleteAgent = vi.fn();
@@ -46,6 +47,7 @@ describe("ChatSidebar", () => {
         onOpenCreateChannel,
         onOpenCreateAgent,
         onOpenDirectMessage,
+        onOpenEditAgent,
         onDeleteContextMenuDiagnostic,
         onOpenDeleteAgent,
         onOpenDeleteChannel
@@ -78,6 +80,11 @@ describe("ChatSidebar", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "Message Luna" }));
     expect(onOpenDirectMessage).toHaveBeenCalledWith("agent-luna");
+
+    const editAgent = screen.getByRole("button", { name: "Edit Luna instructions" });
+    expect(editAgent.classList.contains("edit-agent-instructions-control")).toBe(true);
+    await fireEvent.click(editAgent);
+    expect(onOpenEditAgent).toHaveBeenCalledWith("agent-luna");
 
     const directMessageButton = screen.getByRole("button", { name: "Message Luna" });
     const secondaryMouseDown = new MouseEvent("mousedown", { bubbles: true, button: 2, cancelable: true });
@@ -153,6 +160,7 @@ describe("ChatSidebar", () => {
         onOpenCreateChannel: vi.fn(),
         onOpenCreateAgent: vi.fn(),
         onOpenDirectMessage: vi.fn(),
+        onOpenEditAgent: vi.fn(),
         onDeleteContextMenuDiagnostic: vi.fn(),
         onOpenDeleteAgent: vi.fn(),
         onOpenDeleteChannel: vi.fn()
@@ -224,6 +232,7 @@ describe("ChatSidebar", () => {
         onOpenCreateChannel: vi.fn(),
         onOpenCreateAgent: vi.fn(),
         onOpenDirectMessage: vi.fn(),
+        onOpenEditAgent: vi.fn(),
         onDeleteContextMenuDiagnostic: vi.fn(),
         onOpenDeleteAgent: vi.fn(),
         onOpenDeleteChannel: vi.fn()

@@ -49,8 +49,8 @@ CREATE TABLE agent_users (
     )
 );
 
--- Agent profiles are immutable in this prototype. Deactivation is a separate
--- flag, so it remains possible to retain historical author references.
+-- Public identity and role remain immutable. Private instructions can change
+-- without changing historical author references; deactivation is a separate flag.
 CREATE TRIGGER agent_users_role_summary_is_immutable
 BEFORE UPDATE OF role_summary ON agent_users
 WHEN NEW.role_summary IS NOT OLD.role_summary

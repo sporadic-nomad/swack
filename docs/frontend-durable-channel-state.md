@@ -130,7 +130,7 @@ in flight.
 
 Agent-profile creation is the deliberate availability exception. When Codex is
 unavailable, the dialog presents an advisory but leaves the form enabled: the
-typed command persists only an immutable profile and does not start Codex or
+typed command persists only a profile and does not start Codex or
 make runnable channel state. On success, the route first invalidates all
 workspace reads that began before the write, appends the returned canonical
 agent to `agentUsers`, and starts a non-blocking successor workspace read. This
@@ -146,6 +146,15 @@ created, Swack selects an unused avatar-palette colour when one is available;
 after the palette is exhausted, it selects a least-used colour. The same
 assignment is passed to the sidebar, member controls, transcript, and mention
 menu so each active agent retains one recognizable colour throughout the UI.
+
+Each full-width sidebar agent entry also reveals an accessible pencil control
+on hover or keyboard focus. It opens `EditAgentInstructionsDialog`, whose
+route-owned read loads only that active profile's private instructions. The
+editor retains its draft on a safe validation failure and never adds those
+instructions to `agentUsers`, channel summaries, or frontend events. Saving is
+also available while Codex is unavailable because it changes only durable
+profile text; the saved version is used when a future provider session
+bootstraps.
 
 The sidebar's accessible **Create channel** control sits beside the **Channels**
 heading and opens a focused `CreateChannelDialog`. Its availability-gated form

@@ -24,6 +24,7 @@
   import ChannelTranscript from "$lib/components/chat/ChannelTranscript.svelte";
   import ChatSidebar from "$lib/components/chat/ChatSidebar.svelte";
   import CreateAgentDialog from "$lib/components/chat/CreateAgentDialog.svelte";
+  import EditAgentInstructionsDialog from "$lib/components/chat/EditAgentInstructionsDialog.svelte";
   import CreateChannelDialog from "$lib/components/chat/CreateChannelDialog.svelte";
   import DeleteAgentDialog from "$lib/components/chat/DeleteAgentDialog.svelte";
   import DeleteChannelDialog from "$lib/components/chat/DeleteChannelDialog.svelte";
@@ -86,6 +87,7 @@
   let availability = $state<CodexAvailability | null>(null);
   let appError = $state<AppError | null>(null);
   let createAgentError = $state<AppError | null>(null);
+  let editAgentInstructionsError = $state<AppError | null>(null);
   let deleteAgentError = $state<AppError | null>(null);
   let createChannelError = $state<AppError | null>(null);
   let deleteChannelError = $state<AppError | null>(null);
@@ -95,6 +97,10 @@
   // Route-local presentation and request state. None of this is durable.
   let showMembers = $state(true);
   let showCreateAgentDialog = $state(false);
+  let showEditAgentInstructionsDialog = $state(false);
+  let editInstructionsDialogAgentUserId = $state<string | null>(null);
+  let editAgentInstructions = $state("");
+  let hasLoadedEditAgentInstructions = $state(false);
   let showDeleteAgentDialog = $state(false);
   let deleteDialogAgentUserId = $state<string | null>(null);
   let showCreateChannelDialog = $state(false);
@@ -108,6 +114,8 @@
   let postingChannelIds = $state<string[]>([]);
   let isRechecking = $state(false);
   let isCreatingAgent = $state(false);
+  let isLoadingEditAgentInstructions = $state(false);
+  let isSavingAgentInstructions = $state(false);
   let isDeletingAgent = $state(false);
   let isCreatingDirectMessage = $state(false);
   let isCreatingChannel = $state(false);
@@ -121,6 +129,7 @@
   // Generations discard late async responses after reconnects or channel switches.
   let workspaceLoadGeneration = 0;
   let transcriptLoadGeneration = 0;
+  let editAgentInstructionsLoadGeneration = 0;
   let unreadCountLoadGeneration = 0;
   let unreadCountUpdateGeneration = 0;
   let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
@@ -137,6 +146,10 @@
   // than following sidebar changes while a confirmation is visible.
   let deleteDialogAgentUser = $derived(deleteDialogAgentUserId
     ? agentUsers.find(({ id }) => id === deleteDialogAgentUserId) ?? null
+    : null
+  );
+  let editInstructionsDialogAgentUser = $derived(editInstructionsDialogAgentUserId
+    ? agentUsers.find(({ id }) => id === editInstructionsDialogAgentUserId) ?? null
     : null
   );
   let codexAvailable = $derived(availability?.state === "available");
@@ -759,6 +772,34 @@
     }
   }
 
+  async function saveAgentInstructions(agentUserId: string, instructions: string): Promise<boolean> {
+    if (
+      !agentUserId
+      || isSavingAgentInstructions
+      || editInstructionsDialogAgentUserId !== agentUserId
+      || !hasLoadedEditAgentInstructions
+      || !agentUsers.some(({ id }) => id === agentUserId)
+    ) return false;
+
+    isSavingAgentInstructions = true;
+    editAgentInstructionsError = null;
+    try {
+      await tauriClient.updateAgentUserInstructions({
+        agent_user_id: agentUserId,
+        instructions
+      });
+      // Keep the private text only while the focused editor is open. Public
+      // navigation summaries never include persona instructions.
+      editAgentInstructions = instructions;
+      return true;
+    } catch (error) {
+      editAgentInstructionsError = toSafeAppError(error);
+      return false;
+    } finally {
+      isSavingAgentInstructions = false;
+    }
+  }
+
   function openDirectMessage(agentUserId: string) {
     const existingDirectMessage = directMessages.find(
       ({ agent_user }) => agent_user.id === agentUserId
@@ -976,6 +1017,49 @@
   function closeCreateAgentDialog() {
     showCreateAgentDialog = false;
     clearCreateAgentError();
+  }
+
+  function clearEditAgentInstructionsError() {
+    editAgentInstructionsError = null;
+  }
+
+  function openEditAgentInstructionsDialog(agentUserId: string) {
+    if (isLoadingEditAgentInstructions || !agentUsers.some(({ id }) => id === agentUserId)) return;
+
+    const generation = ++editAgentInstructionsLoadGeneration;
+    editInstructionsDialogAgentUserId = agentUserId;
+    editAgentInstructions = "";
+    hasLoadedEditAgentInstructions = false;
+    editAgentInstructionsError = null;
+    isLoadingEditAgentInstructions = true;
+    showEditAgentInstructionsDialog = true;
+
+    void tauriClient.getAgentUserInstructions({ agent_user_id: agentUserId })
+      .then((response) => {
+        if (generation !== editAgentInstructionsLoadGeneration) return;
+        editAgentInstructions = response.instructions;
+        hasLoadedEditAgentInstructions = true;
+      })
+      .catch((error: unknown) => {
+        if (generation === editAgentInstructionsLoadGeneration) {
+          editAgentInstructionsError = toSafeAppError(error);
+        }
+      })
+      .finally(() => {
+        if (generation === editAgentInstructionsLoadGeneration) {
+          isLoadingEditAgentInstructions = false;
+        }
+      });
+  }
+
+  function closeEditAgentInstructionsDialog() {
+    editAgentInstructionsLoadGeneration += 1;
+    showEditAgentInstructionsDialog = false;
+    editInstructionsDialogAgentUserId = null;
+    editAgentInstructions = "";
+    hasLoadedEditAgentInstructions = false;
+    editAgentInstructionsError = null;
+    isLoadingEditAgentInstructions = false;
   }
 
   function openDeleteAgentDialog(agentUserId: string) {
@@ -1214,6 +1298,7 @@
     onOpenCreateChannel={openCreateChannelDialog}
     onOpenCreateAgent={() => showCreateAgentDialog = true}
     onOpenDirectMessage={openDirectMessage}
+    onOpenEditAgent={openEditAgentInstructionsDialog}
     onDeleteContextMenuDiagnostic={(target, targetId, stage) => logDeleteConfirmationDiagnostic(
       target, targetId, stage, false
     )}
@@ -1291,7 +1376,7 @@
   {/if}
 </main>
 
-<!-- Focused immutable-persona flow; all command and canonical state stay here. -->
+<!-- Focused persona-creation flow; all command and canonical state stay here. -->
 <CreateAgentDialog
   open={showCreateAgentDialog}
   {codexAvailable}
@@ -1300,6 +1385,20 @@
   onClose={closeCreateAgentDialog}
   onCreateAgent={createAgentUser}
   onClearCreateAgentError={clearCreateAgentError}
+/>
+
+<!-- Private persona editing stays focused to one active agent profile. -->
+<EditAgentInstructionsDialog
+  open={showEditAgentInstructionsDialog}
+  agentUser={editInstructionsDialogAgentUser}
+  instructions={editAgentInstructions}
+  error={editAgentInstructionsError}
+  isLoadingInstructions={isLoadingEditAgentInstructions}
+  hasLoadedInstructions={hasLoadedEditAgentInstructions}
+  isSaving={isSavingAgentInstructions}
+  onClose={closeEditAgentInstructionsDialog}
+  onSaveInstructions={saveAgentInstructions}
+  onClearError={clearEditAgentInstructionsError}
 />
 
 <!-- Agent deletion is opened only from the sidebar's agent context menu. -->

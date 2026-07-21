@@ -384,7 +384,7 @@ impl<'de> Deserialize<'de> for SanitizedFailure {
     }
 }
 
-/// A reusable, immutable V1 Codex configuration.
+/// A reusable Codex configuration with private, editable persona instructions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentUser {
     pub id: AgentUserId,
@@ -393,7 +393,7 @@ pub struct AgentUser {
     pub model: String,
     /// A short, immutable coordination role visible to other channel participants.
     pub role_summary: String,
-    /// Detailed immutable persona instructions, private to this agent's provider session.
+    /// Detailed persona instructions, private to this agent's provider session.
     pub instructions: String,
     pub created_at: Timestamp,
 }
@@ -1241,7 +1241,7 @@ pub struct ChannelEventPage {
     pub has_more: bool,
 }
 
-/// Request to create one immutable V1 agent user. The provider is always Codex.
+/// Request to create one agent user. The provider is always Codex.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateAgentUserRequest {
@@ -1251,7 +1251,7 @@ pub struct CreateAgentUserRequest {
     pub instructions: String,
 }
 
-/// Response returned after an immutable agent user is stored.
+/// Response returned after an agent user is stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateAgentUserResponse {
     pub agent_user: AgentUserSummary,
@@ -1266,6 +1266,36 @@ pub struct ListAgentUsersRequest {}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListAgentUsersResponse {
     pub agent_users: Vec<AgentUserSummary>,
+}
+
+/// Requests the private instructions for one active agent-user profile.
+///
+/// This is deliberately separate from the public directory reads. It is used
+/// only to prefill the local desktop's focused instructions editor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetAgentUserInstructionsRequest {
+    pub agent_user_id: AgentUserId,
+}
+
+/// The private persona text shown only in the focused local editor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetAgentUserInstructionsResponse {
+    pub instructions: String,
+}
+
+/// Replaces one active agent-user profile's private persona instructions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateAgentUserInstructionsRequest {
+    pub agent_user_id: AgentUserId,
+    pub instructions: String,
+}
+
+/// Confirms that the selected agent's private instructions were saved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateAgentUserInstructionsResponse {
+    pub agent_user_id: AgentUserId,
 }
 
 /// Request to remove one agent configuration from active workspace use.
