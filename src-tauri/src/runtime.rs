@@ -445,9 +445,9 @@ async fn worker_loop(
     }
 }
 
-/// Waits until the next durable quiet-window deadline or observes a newer
-/// coalesced wake. SQLite is always reread after either path: a wake may have
-/// extended the deadline, and the eligible claim remains the final guard.
+/// Waits until the next durable batch deadline or observes a newer coalesced
+/// wake. SQLite is always reread after either path because the eligible claim
+/// remains the final guard.
 async fn wait_for_deadline_or_wake(
     dependencies: &WorkerDependencies,
     inner: &Weak<RuntimeInner>,
@@ -1889,7 +1889,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_wake_that_extends_a_quiet_window_never_starts_the_provider_early() {
+    async fn a_wake_that_observes_a_later_durable_deadline_never_starts_the_provider_early() {
         let fixture = RuntimeFixture::new().await;
         let (release_sender, release_receiver) = oneshot::channel();
         let adapter = Arc::new(BlockingAdapter::new(HashMap::from([(
@@ -1918,8 +1918,8 @@ mod tests {
         wait_for_worker_count(&runtime, 1).await;
         clock.wait_for_observations(2).await;
 
-        // This mirrors a new activity transaction extending the quiet window
-        // and then sending its post-commit wake to the existing worker.
+        // This simulates a durable deadline update followed by a post-commit
+        // wake. The worker must always reread SQLite before it can claim.
         clock.advance(Duration::from_secs(10));
         let extended_deadline =
             Timestamp::try_from(*clock.current().as_datetime() + chrono::Duration::seconds(60))

@@ -171,9 +171,10 @@ provider process without requeuing or incrementing the job.
 The repository allocates canonical message and membership sequences and
 coalesces each activity into at most one queued delivery per active session.
 Each job has a high-water sequence, canonical reason set, optional joined
-history boundary, and durable `eligible_at` deadline. New activity advances
-that row, unions reasons, and restarts its quiet window; activity during a
-running turn creates one future queued delivery instead.
+history boundary, and durable `eligible_at` deadline. The first activity starts
+a randomized one-to-three-second batch window. Later activity before delivery
+advances that row and unions reasons without extending the deadline; activity
+during a running turn creates one future queued delivery instead.
 
 Invitation, first direct-message creation, and agent deactivation each commit
 their membership event and recipient deliveries in the same transaction. The

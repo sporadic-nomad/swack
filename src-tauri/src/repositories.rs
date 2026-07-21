@@ -17,11 +17,30 @@ use crate::domain::{
     TurnInterruptedEventPayload,
 };
 
-/// Leaves a brief, durable pause before a queued update reaches an agent.
+/// The inclusive bounds for one durable agent-delivery batch window.
 ///
-/// Restarting this window for coalesced activity makes agents feel less
-/// instantaneous while preserving a single ordered delivery for rapid posts.
-const AGENT_DELIVERY_QUIET_WINDOW_SECONDS: i64 = 2;
+/// A new batch delays provider delivery just enough for a local user to send a
+/// short follow-up without agents reacting to the first message immediately.
+const AGENT_DELIVERY_BATCH_MIN_SECONDS: i64 = 1;
+const AGENT_DELIVERY_BATCH_MAX_SECONDS: i64 = 3;
+
+/// Chooses the durable deadline for a newly created delivery batch.
+///
+/// Channel-event IDs are random V4 UUIDs, so their first byte provides a
+/// random three-way choice without introducing another runtime-only source of
+/// randomness. The selected deadline is persisted with the job and is never
+/// recalculated when later activity joins the batch.
+fn delivery_batch_deadline(
+    activity_at: &Timestamp,
+    event_id: ChannelEventId,
+) -> AppResult<Timestamp> {
+    let window_size =
+        (AGENT_DELIVERY_BATCH_MAX_SECONDS - AGENT_DELIVERY_BATCH_MIN_SECONDS + 1) as u8;
+    let delay_seconds = AGENT_DELIVERY_BATCH_MIN_SECONDS
+        + i64::from(event_id.as_uuid().as_bytes()[0] % window_size);
+
+    Timestamp::try_from(*activity_at.as_datetime() + chrono::Duration::seconds(delay_seconds))
+}
 
 /// A channel directory already canonicalized and approved by the channel service.
 ///
@@ -1786,9 +1805,10 @@ pub async fn snapshot_active_recipient_session_ids(
 /// Coalesces one committed delivery activity into current recipient sessions.
 ///
 /// The event has already received its canonical sequence in the caller's
-/// transaction. Each recipient owns at most one queued delivery; a new item
-/// advances its high-water, unions reasons, and restarts the durable two-second
-/// quiet window. Each result carries the canonical queued job and reconciled
+/// transaction. Each recipient owns at most one queued delivery; the first
+/// item creates a randomized one-to-three-second batch deadline. Later items
+/// advance that batch's high-water and union its reasons without extending its
+/// deadline. Each result carries the canonical queued job and reconciled
 /// session state for the caller's post-commit publisher. This SQL-owning layer
 /// never emits a notification or wakes a runtime worker itself.
 pub async fn append_activity_and_coalesce_deliveries(
@@ -1804,9 +1824,7 @@ pub async fn append_activity_and_coalesce_deliveries(
             "The delivery activity is invalid.",
         ));
     }
-    let eligible_at = Timestamp::try_from(
-        *activity_at.as_datetime() + chrono::Duration::seconds(AGENT_DELIVERY_QUIET_WINDOW_SECONDS),
-    )?;
+    let eligible_at = delivery_batch_deadline(activity_at, event.id)?;
     let recipient_session_ids =
         snapshot_active_recipient_session_ids(transaction, event.channel_id, excluded_session_id)
             .await?;
@@ -1839,13 +1857,12 @@ pub async fn append_activity_and_coalesce_deliveries(
                 .or(bootstrap_history_through_seq);
             let changed = sqlx::query(
                 "UPDATE agent_jobs SET delivery_through_seq = ?, delivery_reasons = ?, \
-                 bootstrap_history_through_seq = ?, eligible_at = ? \
+                 bootstrap_history_through_seq = ? \
                  WHERE id = ? AND status = 'queued'",
             )
             .bind(u64_to_i64(event.seq.max(queued.delivery_through_seq))?)
             .bind(serde_json::to_string(&reasons).map_err(|_| AppError::internal())?)
             .bind(history.map(u64_to_i64).transpose()?)
-            .bind(eligible_at.as_datetime())
             .bind(queued.id.to_string())
             .execute(&mut **transaction)
             .await
@@ -1857,7 +1874,6 @@ pub async fn append_activity_and_coalesce_deliveries(
                 delivery_through_seq: event.seq.max(queued.delivery_through_seq),
                 delivery_reasons: reasons,
                 bootstrap_history_through_seq: history,
-                eligible_at: eligible_at.clone(),
                 ..queued
             }
         } else {
@@ -1877,8 +1893,8 @@ pub async fn append_activity_and_coalesce_deliveries(
         };
 
         // An executing session keeps its running state while its next queued
-        // delivery accumulates. Idle sessions expose their debounce state to
-        // frontend reconciliation immediately after the outer commit.
+        // delivery batch accumulates. Idle sessions expose that pending state
+        // to frontend reconciliation immediately after the outer commit.
         sqlx::query(
             "UPDATE agent_sessions SET status = 'queued', updated_at = ? \
              WHERE id = ? AND status = 'idle'",
@@ -1972,9 +1988,7 @@ async fn append_member_joined_activity_in_transaction(
         None,
     )
     .await?;
-    let eligible_at = Timestamp::try_from(
-        *occurred_at.as_datetime() + chrono::Duration::seconds(AGENT_DELIVERY_QUIET_WINDOW_SECONDS),
-    )?;
+    let eligible_at = delivery_batch_deadline(&occurred_at, event.id)?;
     let joining_job = insert_queued_agent_job(
         transaction,
         &NewQueuedAgentJob {
@@ -2484,7 +2498,7 @@ pub async fn list_queued_agent_jobs(
     rows.iter().map(decode_agent_job).collect()
 }
 
-/// Returns the durable quiet-window deadline for a session's next queued job.
+/// Returns the durable batch deadline for a session's next queued job.
 pub async fn earliest_queued_delivery_deadline(
     pool: &SqlitePool,
     agent_session_id: AgentSessionId,
@@ -4196,6 +4210,7 @@ mod tests {
     use chrono::{TimeZone, Utc};
     use sqlx::SqlitePool;
     use tempfile::TempDir;
+    use uuid::Uuid;
 
     use super::*;
     use crate::domain::{
@@ -4229,6 +4244,23 @@ mod tests {
         }
         .validate()
         .is_ok());
+    }
+
+    #[test]
+    fn delivery_batch_deadline_can_select_each_randomized_delay() {
+        let activity_at = timestamp(1);
+
+        for (random_byte, delay_seconds) in [(0_u8, 1_u32), (1, 2), (2, 3)] {
+            let mut event_id_bytes = [0_u8; 16];
+            event_id_bytes[0] = random_byte;
+            let event_id = ChannelEventId::from_uuid(Uuid::from_bytes(event_id_bytes));
+
+            assert_eq!(
+                delivery_batch_deadline(&activity_at, event_id)
+                    .expect("a supported batch deadline should persist"),
+                timestamp(1 + delay_seconds)
+            );
+        }
     }
 
     #[tokio::test]
@@ -4883,7 +4915,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rapid_activity_coalesces_one_delivery_per_recipient_with_the_latest_deadline() {
+    async fn rapid_activity_coalesces_one_delivery_per_recipient_without_extending_its_batch_deadline(
+    ) {
         let (_temporary_directory, pool) = open_repository_test_database().await;
         let channel = new_channel("Channel", "/workspace/channel", 1);
         let first_agent = agent_user("First agent", 1);
@@ -4926,6 +4959,13 @@ mod tests {
         .await
         .expect("first activity should queue each recipient");
         assert_eq!(first_deliveries.len(), 2);
+        let first_deadline = first_deliveries
+            .first()
+            .expect("each recipient should receive the first delivery")
+            .job
+            .eligible_at
+            .clone();
+        assert_randomized_delivery_deadline(&first_deadline, &timestamp(3));
         for delivery in &first_deliveries {
             assert_eq!(delivery.job.status, AgentJobStatus::Queued);
             assert_eq!(delivery.job.delivery_through_seq, message.seq);
@@ -4933,7 +4973,7 @@ mod tests {
                 delivery.job.delivery_reasons,
                 DeliveryReasons::single(DeliveryReason::Messages)
             );
-            assert_eq!(delivery.job.eligible_at, timestamp(5));
+            assert_eq!(delivery.job.eligible_at, first_deadline);
             assert_eq!(delivery.session.status, AgentSessionStatus::Queued);
             assert_eq!(delivery.session.updated_at, timestamp(3));
         }
@@ -4981,7 +5021,10 @@ mod tests {
                 )
                 .expect("known distinct reasons should form a set")
             );
-            assert_eq!(delivery.job.eligible_at, timestamp(8));
+            assert_eq!(
+                delivery.job.eligible_at, first_deadline,
+                "coalesced activity must join its first message's batch instead of extending it"
+            );
             assert_eq!(delivery.session.status, AgentSessionStatus::Queued);
             assert_eq!(delivery.session.updated_at, timestamp(3));
         }
@@ -4996,7 +5039,7 @@ mod tests {
                 .expect("queued delivery should remain readable");
             assert_eq!(jobs.len(), 1);
             assert_eq!(jobs[0].delivery_through_seq, roster_change.seq);
-            assert_eq!(jobs[0].eligible_at, timestamp(8));
+            assert_eq!(jobs[0].eligible_at, first_deadline);
         }
     }
 
@@ -5127,11 +5170,7 @@ mod tests {
             "the latest message before the join event is historical, even when its visible text names the joining agent"
         );
         assert_eq!(joining_delivery.delivery_through_seq, joined.event.seq);
-        assert_eq!(
-            joining_delivery.eligible_at,
-            timestamp(7),
-            "joined deliveries use the same conversational delay"
-        );
+        assert_randomized_delivery_deadline(&joining_delivery.eligible_at, &timestamp(5));
         assert_eq!(
             get_agent_session_by_id(&pool, joining_session.id)
                 .await
@@ -5143,7 +5182,7 @@ mod tests {
         let mut transaction = pool.begin().await.expect("transaction should begin");
         let later_message = append_channel_event(
             &mut transaction,
-            &local_message_event(channel.id, "This is new work after the join.", 6),
+            &local_message_event(channel.id, "This is new work after the join.", 10),
         )
         .await
         .expect("later message should append");
@@ -5151,7 +5190,7 @@ mod tests {
             &mut transaction,
             &later_message,
             DeliveryReason::Messages,
-            &timestamp(6),
+            &timestamp(10),
             None,
             None,
         )
@@ -5182,9 +5221,8 @@ mod tests {
             "only post-join activity advances the delivery high-water mark"
         );
         assert_eq!(
-            joined_after_later_activity.eligible_at,
-            timestamp(8),
-            "the later activity restarts the ordinary quiet window"
+            joined_after_later_activity.eligible_at, joining_delivery.eligible_at,
+            "later activity joins the existing batch without extending its deadline"
         );
     }
 
@@ -5560,7 +5598,7 @@ mod tests {
             deliveries[0].job.delivery_through_seq,
             follow_up_message.seq
         );
-        assert_eq!(deliveries[0].job.eligible_at, timestamp(8));
+        assert_randomized_delivery_deadline(&deliveries[0].job.eligible_at, &timestamp(6));
         assert_eq!(
             deliveries[0].session.status,
             AgentSessionStatus::Running,
@@ -7028,6 +7066,18 @@ mod tests {
                 .expect("test timestamp should be valid"),
         )
         .expect("test timestamp should be within the persistence range")
+    }
+
+    fn assert_randomized_delivery_deadline(deadline: &Timestamp, activity_at: &Timestamp) {
+        let delay_seconds = deadline
+            .as_datetime()
+            .signed_duration_since(*activity_at.as_datetime())
+            .num_seconds();
+        assert!(
+            (AGENT_DELIVERY_BATCH_MIN_SECONDS..=AGENT_DELIVERY_BATCH_MAX_SECONDS)
+                .contains(&delay_seconds),
+            "delivery delay should be between {AGENT_DELIVERY_BATCH_MIN_SECONDS} and {AGENT_DELIVERY_BATCH_MAX_SECONDS} seconds, got {delay_seconds}"
+        );
     }
 
     fn assert_idle_session(session: &AgentSession, invitation: &NewAgentInvitation) {

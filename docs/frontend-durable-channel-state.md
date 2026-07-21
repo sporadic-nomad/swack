@@ -233,9 +233,10 @@ only the final durable message can add an agent reply to the transcript.
 
 ## Asynchronous delivery reconciliation
 
-The frontend mirrors delivery high-water fields, reason sets, quiet-window
-deadlines, bootstrap boundaries, and both session cursors. A queued job remains
-visible during its one-second debounce window. Durable membership and lifecycle
-events are reconciliation hints only: transcript rendering remains limited to
-canonical message events, and terminal reconciliation clears transient output
-without manufacturing a persistent message for silent or suppressed outcomes.
+The frontend mirrors delivery high-water fields, reason sets, randomized
+one-to-three-second batch deadlines, bootstrap boundaries, and both session
+cursors. A queued job remains visible while its batch waits and while an agent
+is working. Durable membership and lifecycle events are reconciliation hints
+only: transcript rendering remains limited to canonical message events, and
+terminal reconciliation clears transient output without manufacturing a
+persistent message for silent or suppressed outcomes.

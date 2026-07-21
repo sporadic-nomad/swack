@@ -59,9 +59,10 @@ unusable empty database before retrying.
 
 ## Asynchronous delivery recovery
 
-The current schema stores delivery high-water marks, reason sets, quiet-window
-deadlines, bootstrap history boundaries, both session cursors, participant
-directory versions, and the consecutive-agent-message ceiling. Startup changes
-only unfinished `starting` or `running` work: one transaction records a
-`turn_interrupted` event, marks each job interrupted with the safe interruption
-failure, and marks its session failed. Queued deliveries remain retry-only.
+The current schema stores delivery high-water marks, reason sets, randomized
+batch deadlines, bootstrap history boundaries, both session cursors,
+participant-directory versions, and the consecutive-agent-message ceiling.
+Startup changes only unfinished `starting` or `running` work: one transaction
+records a `turn_interrupted` event, marks each job interrupted with the safe
+interruption failure, and marks its session failed. Queued deliveries remain
+retry-only.

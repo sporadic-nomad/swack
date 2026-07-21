@@ -117,19 +117,20 @@ close together. Delivery work is owned per agent session:
 1. A committed activity item creates a pending delivery for each snapshot
    recipient, or advances that session's existing pending delivery high-water
    sequence.
-2. The pending delivery becomes eligible only after a **two-second quiet
-   window**. Each new coalesced activity item moves the deadline another two
-   seconds forward.
+2. The first pending activity starts a random **one-to-three-second batch
+   window**. Each new coalesced activity item before that delivery runs joins
+   the batch but does not move its deadline.
 3. A worker claims at most one active delivery per session and receives all
    newly accumulated message activity in canonical sequence order.
 4. If activity arrives while that provider is running, it creates or advances
    the next pending delivery. It is never injected into the already-running
    provider request.
 
-The quiet-window deadline and high-water sequence are durable. A restart may
-delay a delivery, but it must not lose it or run it before the recorded
-deadline. The existing per-session execution guarantee remains: only one
-delivery can be `starting` or `running` for a session at a time.
+The batch deadline and high-water sequence are durable. A restart may delay a
+delivery, but it must not lose it or run it before the recorded deadline. Once
+the worker claims that batch, later activity creates a fresh randomized batch.
+The existing per-session execution guarantee remains: only one delivery can be
+`starting` or `running` for a session at a time.
 
 The schema permits only one queued delivery per session. If work arrives during
 a running turn and that turn then fails, the queued follow-up already covers
@@ -153,7 +154,7 @@ so.
 
 When an agent joins a channel, Swack immediately creates its queued joined
 delivery rather than waiting for a later ordinary message. When the runtime
-claims it after the quiet window, its bootstrap context contains:
+claims it after the batch window, its bootstrap context contains:
 
 - the one-time Swack chat-system prompt;
 - that agent's private persona instructions;
@@ -286,7 +287,8 @@ The implementation makes these changes together:
    local and agent-authored final messages, excluding an agent message's
    author.
 2. Add durable coalesced-delivery state, including a high-water sequence and
-   two-second `eligible_at` deadline per pending session delivery.
+   a randomized one-to-three-second `eligible_at` deadline per pending session
+   delivery.
 3. Add a durable per-channel consecutive-agent-message counter and enforce
    the maximum during final-output commit.
 4. Add typed membership activity and participant-directory reads so join and
@@ -310,8 +312,9 @@ Focused coverage includes the following behavior:
 - Resolved mention IDs, not ambiguous display-name text, determine whether a
   reply is required.
 - A direct message is always required work for its one agent.
-- Rapid messages coalesce into one update after the durable two-second quiet
-  window; activity during a running delivery creates one later update.
+- Rapid messages coalesce into one update during a durable randomized
+  one-to-three-second batch window; activity during a running delivery creates
+  one later update.
 - A joining agent receives bootstrap instructions, the public roster, and
   historical context without being forced to answer historical mentions.
 - Join and leave updates refresh the roster for existing agents.

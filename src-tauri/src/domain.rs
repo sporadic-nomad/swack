@@ -812,7 +812,7 @@ pub struct AgentJob {
     pub delivery_reasons: DeliveryReasons,
     /// The message boundary that is historical bootstrap context for a joined session.
     pub bootstrap_history_through_seq: Option<u64>,
-    /// The durable quiet-window deadline after which this delivery may run.
+    /// The durable batch deadline after which this delivery may run.
     pub eligible_at: Timestamp,
     pub status: AgentJobStatus,
     pub attempt_count: u32,
