@@ -122,7 +122,7 @@ The sidebar's accessible **Create agent** control opens the focused
 first agent-user action before the agent avatars. Its local form collects a
 display name, public role summary, private persona instructions, and one fixed
 model choice:
-`gpt-5.6-luna`, `gpt-5.6-terra`, or `gpt-5.6-sol`; `gpt-5.6-terra` is the
+`gpt-5.6-luna`, `gpt-5.6-terra`, or `gpt-5.6-sol`; `gpt-5.6-sol` is the
 initial selection. The dialog has no Tauri import. It reports creation intent
 to the route, shows safe route-owned errors, resets when reopened, and blocks
 close, Escape dismissal, and duplicate submission while a creation request is

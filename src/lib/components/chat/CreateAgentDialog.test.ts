@@ -30,7 +30,7 @@ function renderDialog(overrides: Partial<DialogProps> = {}) {
 }
 
 describe("CreateAgentDialog", () => {
-  it("offers only persisted model slugs and defaults to terra", () => {
+  it("offers only persisted model slugs and defaults to sol", () => {
     renderDialog();
 
     const model = screen.getByLabelText("Model") as HTMLSelectElement;
@@ -39,7 +39,7 @@ describe("CreateAgentDialog", () => {
       "gpt-5.6-terra",
       "gpt-5.6-sol"
     ]);
-    expect(model.value).toBe("gpt-5.6-terra");
+    expect(model.value).toBe("gpt-5.6-sol");
   });
 
   it("advises when Codex is unavailable without disabling persona creation", () => {
@@ -66,7 +66,7 @@ describe("CreateAgentDialog", () => {
     expect(onClearCreateAgentError).toHaveBeenCalledTimes(1);
   });
 
-  it("resets fields and restores terra after close and reopen", async () => {
+  it("resets fields and restores sol after close and reopen", async () => {
     const { props, rerender } = renderDialog();
     const name = screen.getByLabelText("Display name") as HTMLInputElement;
     const model = screen.getByLabelText("Model") as HTMLSelectElement;
@@ -81,7 +81,7 @@ describe("CreateAgentDialog", () => {
     await rerender({ ...props, open: true });
 
     await waitFor(() => expect((screen.getByLabelText("Display name") as HTMLInputElement).value).toBe(""));
-    expect((screen.getByLabelText("Model") as HTMLSelectElement).value).toBe("gpt-5.6-terra");
+    expect((screen.getByLabelText("Model") as HTMLSelectElement).value).toBe("gpt-5.6-sol");
     expect((screen.getByLabelText("Public role summary") as HTMLInputElement).value).toBe("");
     expect((screen.getByLabelText("Persona instructions") as HTMLTextAreaElement).value).toBe("");
   });
@@ -100,7 +100,7 @@ describe("CreateAgentDialog", () => {
 
     expect(onCreateAgent).toHaveBeenCalledWith({
       displayName: "Review agent",
-      model: "gpt-5.6-terra",
+      model: "gpt-5.6-sol",
       roleSummary: "Code reviewer",
       instructions: "Review every change."
     });

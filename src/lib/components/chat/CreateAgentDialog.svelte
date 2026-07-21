@@ -19,7 +19,7 @@
   };
 
   const agentModels = ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"] as const;
-  const defaultAgentModel = "gpt-5.6-terra";
+  const defaultAgentModel = "gpt-5.6-sol";
 
   let {
     open,
