@@ -2,7 +2,7 @@
   import { Plus, SendHorizontal, Smile } from "@lucide/svelte";
   import { tick } from "svelte";
   import type { ChannelMemberSummary } from "$lib/tauri-client";
-  import { colorFor, initials } from "./chat-ui";
+  import { colorFor, initials, type AgentAvatarColors } from "./chat-ui";
   import {
     markerFor,
     type TextFormat
@@ -23,6 +23,7 @@
   type Props = {
     activeChannelName: string;
     activeMembers: ChannelMemberSummary[];
+    agentAvatarColors?: AgentAvatarColors;
     isDirectMessage: boolean;
     directMessageAgentUserId: string | null;
     canDispatch: boolean;
@@ -33,6 +34,7 @@
   let {
     activeChannelName,
     activeMembers,
+    agentAvatarColors = {},
     isDirectMessage,
     directMessageAgentUserId,
     canDispatch,
@@ -593,7 +595,7 @@
             onclick={() => void selectMention(member)}
             onmousedown={(event) => event.preventDefault()}
           >
-            <span class="avatar mention-avatar" style={`--avatar: ${colorFor(member.agent_user.id)}`}>{initials(member.agent_user.display_name)}</span>
+            <span class="avatar mention-avatar" style={`--avatar: ${colorFor(member.agent_user.id, agentAvatarColors)}`}>{initials(member.agent_user.display_name)}</span>
             <span><strong>{member.agent_user.display_name}</strong><small>Invited agent</small></span>
           </button>
         {:else}

@@ -100,7 +100,6 @@ function props(overrides = {}) {
     isLoadingTranscript: false,
     hasOlderTranscriptEvents: false,
     isLoadingEarlierTranscript: false,
-    scrollToLatestMessageRequest: 0,
     onRecheckAvailability: vi.fn(),
     onLoadEarlierTranscript: vi.fn(),
     ...overrides
@@ -217,18 +216,96 @@ describe("ChannelTranscript", () => {
     expect(messageList!.scrollTop).toBe(128);
   });
 
-  it("scrolls to a newly posted local message when requested", async () => {
+  it("follows an arriving agent message when the reader is at the bottom", async () => {
     const { rerender } = render(ChannelTranscript, { props: props() });
+    const messagesArea = document.querySelector<HTMLElement>(".messages-area");
+    const scrollTo = vi.fn();
+    const agentReply: MessageChannelEvent = {
+      ...messageEvent,
+      id: "event-agent-reply",
+      seq: 2,
+      author_type: "agent_user",
+      author_agent_user_id: agentMember.agent_user.id,
+      text: "The requested reply arrived."
+    };
+    const localReply: MessageChannelEvent = {
+      ...messageEvent,
+      id: "event-local-reply",
+      seq: 3,
+      text: "The local reply arrived."
+    };
+
+    expect(messagesArea).not.toBeNull();
+    Object.defineProperties(messagesArea!, {
+      clientHeight: { configurable: true, value: 320 },
+      scrollHeight: { configurable: true, value: 480 },
+      scrollTop: { configurable: true, value: 160 }
+    });
+    messagesArea!.scrollTo = scrollTo;
+
+    await rerender(props({ transcript: [messageEvent, agentReply] }));
+
+    expect(scrollTo).toHaveBeenCalledWith({ top: 480, behavior: "smooth" });
+
+    scrollTo.mockClear();
+    Object.defineProperty(messagesArea!, "scrollTop", { configurable: true, value: 160 });
+    await rerender(props({ transcript: [messageEvent, agentReply, localReply] }));
+
+    expect(scrollTo).toHaveBeenCalledWith({ top: 480, behavior: "smooth" });
+  });
+
+  it("follows the first message that arrives after an empty transcript has loaded", async () => {
+    const { rerender } = render(ChannelTranscript, {
+      props: props({ transcript: [], isLoadingTranscript: true })
+    });
     const messagesArea = document.querySelector<HTMLElement>(".messages-area");
     const scrollTo = vi.fn();
 
     expect(messagesArea).not.toBeNull();
-    Object.defineProperty(messagesArea!, "scrollHeight", { configurable: true, value: 480 });
+    Object.defineProperties(messagesArea!, {
+      clientHeight: { configurable: true, value: 320 },
+      scrollHeight: { configurable: true, value: 480 },
+      scrollTop: { configurable: true, value: 160 }
+    });
     messagesArea!.scrollTo = scrollTo;
 
-    await rerender(props({ scrollToLatestMessageRequest: 1 }));
+    await rerender(props({ transcript: [], isLoadingTranscript: false }));
+    await rerender(props({ transcript: [messageEvent] }));
 
     expect(scrollTo).toHaveBeenCalledWith({ top: 480, behavior: "smooth" });
+  });
+
+  it("does not move a reader who has scrolled up when a local message arrives", async () => {
+    const { rerender } = render(ChannelTranscript, { props: props() });
+    const messagesArea = document.querySelector<HTMLElement>(".messages-area");
+    const scrollTo = vi.fn();
+    const localMessage: MessageChannelEvent = {
+      ...messageEvent,
+      id: "event-second-local-message",
+      seq: 2,
+      text: "A new local message."
+    };
+    const agentMessage: MessageChannelEvent = {
+      ...messageEvent,
+      id: "event-second-agent-message",
+      seq: 3,
+      author_type: "agent_user",
+      author_agent_user_id: agentMember.agent_user.id,
+      text: "A new agent message."
+    };
+
+    expect(messagesArea).not.toBeNull();
+    Object.defineProperties(messagesArea!, {
+      clientHeight: { configurable: true, value: 320 },
+      scrollHeight: { configurable: true, value: 480 },
+      scrollTop: { configurable: true, value: 80 }
+    });
+    messagesArea!.scrollTo = scrollTo;
+
+    await rerender(props({ transcript: [messageEvent, localMessage] }));
+    await rerender(props({ transcript: [messageEvent, localMessage, agentMessage] }));
+
+    expect(scrollTo).not.toHaveBeenCalled();
   });
 
   it("shows loading copy for an initial empty transcript read", () => {

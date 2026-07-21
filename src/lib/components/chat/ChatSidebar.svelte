@@ -6,13 +6,14 @@
     DeleteConfirmationDiagnosticStage,
     DirectMessageSummary
   } from "$lib/tauri-client";
-  import { colorFor, initials } from "./chat-ui";
+  import { colorFor, initials, type AgentAvatarColors } from "./chat-ui";
 
   type Props = {
     channels: ChannelSummary[];
     unreadMessageCounts: Record<string, number>;
     directMessages: DirectMessageSummary[];
     agentUsers: AgentUserSummary[];
+    agentAvatarColors?: AgentAvatarColors;
     selectedChannelId: string | null;
     isLoadingWorkspace: boolean;
     codexAvailable: boolean;
@@ -39,6 +40,7 @@
     unreadMessageCounts,
     directMessages,
     agentUsers,
+    agentAvatarColors = {},
     selectedChannelId,
     isLoadingWorkspace,
     codexAvailable,
@@ -427,7 +429,7 @@
               aria-label={`Message ${agentUser.display_name}`}
               aria-haspopup="menu"
             >
-              <span class="avatar tiny" style={`--avatar: ${colorFor(agentUser.id)}`}>{initials(agentUser.display_name)}</span>{agentUser.display_name}
+              <span class="avatar tiny" style={`--avatar: ${colorFor(agentUser.id, agentAvatarColors)}`}>{initials(agentUser.display_name)}</span>{agentUser.display_name}
               <span class:online={Boolean(directMessage)} class="presence"></span>
             </button>
           {:else}

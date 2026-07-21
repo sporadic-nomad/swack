@@ -8,7 +8,7 @@
     ChannelSummary,
     CodexAvailability
   } from "$lib/tauri-client";
-  import { colorFor, formatDateDivider, formatTime, initials } from "./chat-ui";
+  import { colorFor, formatDateDivider, formatTime, initials, type AgentAvatarColors } from "./chat-ui";
   import { richTextSegments, type RichTextSegment } from "./message-formatting";
 
   type Props = {
@@ -20,13 +20,13 @@
     isDirectMessage: boolean;
     activeMembers: ChannelMemberSummary[];
     historicalAgentUsers?: AgentUserSummary[];
+    agentAvatarColors?: AgentAvatarColors;
     transcript: ChannelEvent[];
     visibleAgentOutput: [string, string][];
     workingAgentSessionIds: string[];
     isLoadingTranscript: boolean;
     hasOlderTranscriptEvents: boolean;
     isLoadingEarlierTranscript: boolean;
-    scrollToLatestMessageRequest: number;
     onRecheckAvailability: () => void;
     onLoadEarlierTranscript: () => void;
   };
@@ -40,13 +40,13 @@
     isDirectMessage,
     activeMembers,
     historicalAgentUsers = [],
+    agentAvatarColors = {},
     transcript,
     visibleAgentOutput,
     workingAgentSessionIds,
     isLoadingTranscript,
     hasOlderTranscriptEvents,
     isLoadingEarlierTranscript,
-    scrollToLatestMessageRequest,
     onRecheckAvailability,
     onLoadEarlierTranscript
   }: Props = $props();
@@ -83,6 +83,15 @@
 
   function sessionName(sessionId: string): string {
     return activeMembers.find(({ agent_session_id }) => agent_session_id === sessionId)?.agent_user.display_name ?? "Agent";
+  }
+
+  function eventAvatarColor(event: ChannelEvent): string {
+    return colorFor(event.author_agent_user_id ?? event.author_type, agentAvatarColors);
+  }
+
+  function sessionAvatarColor(sessionId: string): string {
+    const member = activeMembers.find(({ agent_session_id }) => agent_session_id === sessionId);
+    return colorFor(member?.agent_user.id ?? sessionId, agentAvatarColors);
   }
 
   type TextSegment = RichTextSegment & { isAddressed: boolean };
@@ -133,17 +142,52 @@
 
   let workingAgentLabel = $derived(workingLabel(workingAgentSessionIds));
   let messagesArea = $state<HTMLElement | undefined>(undefined);
+  let observedChannelId = $state<string | null>(null);
+  let lastVisibleMessageId = $state<string | null>(null);
+  let hasEstablishedTranscript = $state(false);
+  let followLatestMessageRequest = $state(0);
 
-  async function scrollToLatestMessage(request: number) {
-    // The canonical transcript update is applied asynchronously, so wait for
-    // the message node and scroll height to be current before moving the view.
+  function isScrolledToBottom(element: HTMLElement): boolean {
+    return element.scrollHeight - element.scrollTop - element.clientHeight <= 1;
+  }
+
+  async function followLatestMessage(request: number) {
+    // Wait for Svelte to render the newly received message before reading the
+    // expanded scroll height. A later request supersedes this one.
     await tick();
-    if (request !== scrollToLatestMessageRequest || !messagesArea) return;
+    if (request !== followLatestMessageRequest || !messagesArea) return;
     messagesArea.scrollTo({ top: messagesArea.scrollHeight, behavior: "smooth" });
   }
 
+  $effect.pre(() => {
+    const channelId = selectedChannel?.channel.id ?? null;
+    const newestMessageId = visibleTranscript.at(-1)?.id ?? null;
+
+    // Loading a newly selected channel establishes a baseline without moving
+    // the reader. Only messages appended to an already-rendered transcript
+    // may follow the viewport.
+    if (channelId !== observedChannelId) {
+      observedChannelId = channelId;
+      lastVisibleMessageId = newestMessageId;
+      hasEstablishedTranscript = !isLoadingTranscript;
+      return;
+    }
+
+    if (!hasEstablishedTranscript) {
+      lastVisibleMessageId = newestMessageId;
+      if (!isLoadingTranscript) hasEstablishedTranscript = true;
+      return;
+    }
+
+    if (newestMessageId === lastVisibleMessageId) return;
+
+    const shouldFollow = messagesArea && isScrolledToBottom(messagesArea);
+    lastVisibleMessageId = newestMessageId;
+    if (shouldFollow) followLatestMessageRequest += 1;
+  });
+
   $effect(() => {
-    if (scrollToLatestMessageRequest > 0) void scrollToLatestMessage(scrollToLatestMessageRequest);
+    if (followLatestMessageRequest > 0) void followLatestMessage(followLatestMessageRequest);
   });
 </script>
 
@@ -190,7 +234,7 @@
       {#each visibleTranscript as event (event.id)}
         <!-- Lifecycle records stay available to the route, but do not interrupt the conversation. -->
         <article class="message">
-          <span class="avatar message-avatar" style={`--avatar: ${colorFor(event.author_agent_user_id ?? event.author_type)}`}>{initials(displayAuthor(event))}</span>
+          <span class="avatar message-avatar" style={`--avatar: ${eventAvatarColor(event)}`}>{initials(displayAuthor(event))}</span>
           <div class="message-content">
             <div class="message-meta"><strong>{displayAuthor(event)}</strong><time>{formatTime(event.created_at)}</time></div>
             <p>{#each messageSegments(event) as segment, index (`${index}-${segment.text}`)}<span class:mention-token={segment.isAddressed} class:message-bold={segment.bold} class:message-italic={segment.italic} class:message-underline={segment.underline} class:message-strikethrough={segment.strikethrough}>{segment.text}</span>{/each}</p>
@@ -201,7 +245,7 @@
     {#each visibleAgentOutput as [sessionId, delta] (sessionId)}
       <!-- Transient delta: never merged into the durable transcript. -->
       <article class="message transient-output">
-        <span class="avatar message-avatar" style={`--avatar: ${colorFor(sessionId)}`}>{initials(sessionName(sessionId))}</span>
+        <span class="avatar message-avatar" style={`--avatar: ${sessionAvatarColor(sessionId)}`}>{initials(sessionName(sessionId))}</span>
         <div class="message-content">
           <div class="message-meta"><strong>{sessionName(sessionId)}</strong><time>Live output</time></div>
           <p>{#each richTextSegments(delta) as segment, index (`${index}-${segment.text}`)}<span class:message-bold={segment.bold} class:message-italic={segment.italic} class:message-underline={segment.underline} class:message-strikethrough={segment.strikethrough}>{segment.text}</span>{/each}</p>

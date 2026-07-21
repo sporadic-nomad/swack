@@ -139,6 +139,14 @@ sidebar entry while the successor read remains responsible for clearing the
 loading state. The dialog resets and closes after that successful result; a
 safe failure instead leaves it open with its entered values for correction.
 
+Agent avatar colours are a device-local presentation preference stored in
+local storage by the route, not part of the durable agent profile. Existing
+assignments are retained across workspace reloads. When an active agent is
+created, Swack selects an unused avatar-palette colour when one is available;
+after the palette is exhausted, it selects a least-used colour. The same
+assignment is passed to the sidebar, member controls, transcript, and mention
+menu so each active agent retains one recognizable colour throughout the UI.
+
 The sidebar's accessible **Create channel** control sits beside the **Channels**
 heading and opens a focused `CreateChannelDialog`. Its availability-gated form
 collects a channel name, an optional existing absolute working-directory path,

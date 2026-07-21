@@ -1,17 +1,19 @@
 <script lang="ts">
   import { Search, X } from "@lucide/svelte";
   import type { AgentSession, ChannelMemberSummary } from "$lib/tauri-client";
-  import { colorFor, initials } from "./chat-ui";
+  import { colorFor, initials, type AgentAvatarColors } from "./chat-ui";
 
   type Props = {
     activeMembers: ChannelMemberSummary[];
     sessions: Record<string, AgentSession>;
+    agentAvatarColors?: AgentAvatarColors;
     onClose: () => void;
   };
 
   let {
     activeMembers,
     sessions,
+    agentAvatarColors = {},
     onClose
   }: Props = $props();
 
@@ -29,7 +31,7 @@
   <div class="people-list">
     {#each activeMembers as member (member.agent_user.id)}
       <div class="person">
-        <span class="avatar person-avatar" style={`--avatar: ${colorFor(member.agent_user.id)}`}>{initials(member.agent_user.display_name)}</span>
+        <span class="avatar person-avatar" style={`--avatar: ${colorFor(member.agent_user.id, agentAvatarColors)}`}>{initials(member.agent_user.display_name)}</span>
         <span class="person-copy"><strong>{member.agent_user.display_name}</strong><small>{member.agent_user.role_summary}</small><small>{statusCopy(member)}</small></span>
         <span class:online={statusCopy(member) === "running" || statusCopy(member) === "idle"} class:away={statusCopy(member) === "queued" || statusCopy(member) === "starting"} class="presence"></span>
       </div>

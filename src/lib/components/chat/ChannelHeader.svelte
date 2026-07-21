@@ -2,13 +2,14 @@
   import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
   import { CircleCheckBig, Ellipsis, FolderOpen, Info, Trash2, UserPlus } from "@lucide/svelte";
   import type { ChannelMemberSummary, ChannelSummary, CodexAvailability } from "$lib/tauri-client";
-  import { colorFor, initials } from "./chat-ui";
+  import { colorFor, initials, type AgentAvatarColors } from "./chat-ui";
 
   type Props = {
     selectedChannel: ChannelSummary | null;
     activeChannelName: string;
     isDirectMessage: boolean;
     activeMembers: ChannelMemberSummary[];
+    agentAvatarColors?: AgentAvatarColors;
     availability: CodexAvailability | null;
     isRechecking: boolean;
     onOpenInvite: () => void;
@@ -23,6 +24,7 @@
     activeChannelName,
     isDirectMessage,
     activeMembers,
+    agentAvatarColors = {},
     availability,
     isRechecking,
     onOpenInvite,
@@ -129,7 +131,7 @@
     {/if}
     <button type="button" class="member-stack" onclick={onToggleMembers} aria-label="Toggle member list">
       {#each activeMembers.slice(0, 3) as member, index (member.agent_user.id)}
-        <span class={`mini-avatar a${index + 1}`} style={`background: ${colorFor(member.agent_user.id)}`}>{initials(member.agent_user.display_name)}</span>
+        <span class={`mini-avatar a${index + 1}`} style={`background: ${colorFor(member.agent_user.id, agentAvatarColors)}`}>{initials(member.agent_user.display_name)}</span>
       {/each}
       <span>{activeMembers.length}</span>
     </button>

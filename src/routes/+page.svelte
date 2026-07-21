@@ -31,6 +31,10 @@
   import MessageComposer from "$lib/components/chat/MessageComposer.svelte";
   import InviteAgentDialog from "$lib/components/chat/InviteAgentDialog.svelte";
   import WelcomeScreen from "$lib/components/chat/WelcomeScreen.svelte";
+  import {
+    assignAgentAvatarColors,
+    type AgentAvatarColors
+  } from "$lib/components/chat/chat-ui";
   import type { JobActivity } from "$lib/components/chat/chat-types";
 
   // This route is the UI coordinator: it owns Tauri calls, canonical durable
@@ -40,6 +44,7 @@
   const noSelectedChannelStorageValue = "__swack-no-selected-channel__";
   const channelReadSequencesStorageKey = "swack.channel-read-sequences";
   const sidebarWidthStorageKey = "swack.sidebar-width";
+  const agentAvatarColorsStorageKey = "swack.agent-avatar-colors";
   const transcriptPageSize = 100;
   const defaultSidebarWidth = 252;
   const minimumSidebarWidth = 200;
@@ -52,6 +57,9 @@
   let channels = $state<ChannelSummary[]>([]);
   let directMessages = $state<DirectMessageSummary[]>([]);
   let agentUsers = $state<AgentUserSummary[]>([]);
+  // Avatar colours are a device-local presentation preference. Agent identity
+  // remains durable, while this map avoids new active agents sharing a colour.
+  let agentAvatarColors = $state<AgentAvatarColors>({});
   let selectedChannelId = $state<string | null>(null);
   // Read markers are deliberately local to this desktop. The shared SQLite
   // transcript stays canonical while each device independently tracks what its
@@ -109,9 +117,6 @@
   let olderTranscriptCursor = $state<number | null>(null);
   let hasOlderTranscriptEvents = $state(false);
   let sidebarWidth = $state(defaultSidebarWidth);
-  // Incremented only after this user has successfully posted to the currently
-  // open channel. The transcript consumes it as a one-shot bottom-scroll cue.
-  let scrollToLatestMessageRequest = $state(0);
 
   // Generations discard late async responses after reconnects or channel switches.
   let workspaceLoadGeneration = 0;
@@ -183,6 +188,32 @@
       deliveryThroughSeq: job.delivery_through_seq,
       status: job.status
     };
+  }
+
+  function restoreAgentAvatarColors(): AgentAvatarColors {
+    try {
+      const savedValue = window.localStorage.getItem(agentAvatarColorsStorageKey);
+      if (!savedValue) return {};
+
+      const parsedValue: unknown = JSON.parse(savedValue);
+      if (!parsedValue || typeof parsedValue !== "object" || Array.isArray(parsedValue)) return {};
+
+      return Object.fromEntries(
+        Object.entries(parsedValue).filter(
+          ([agentUserId, color]) => agentUserId.length > 0 && typeof color === "string"
+        )
+      );
+    } catch {
+      return {};
+    }
+  }
+
+  function synchronizeAgentAvatarColors(users: AgentUserSummary[]) {
+    agentAvatarColors = assignAgentAvatarColors(
+      users.map(({ id }) => id),
+      agentAvatarColors
+    );
+    window.localStorage.setItem(agentAvatarColorsStorageKey, JSON.stringify(agentAvatarColors));
   }
 
   // Lifecycle events are a compact fallback when a live job notification was missed.
@@ -622,6 +653,7 @@
         Object.entries(unreadMessageCounts).filter(([channelId]) => workspaceChannelIds.has(channelId))
       );
       agentUsers = agentUserResponse.agent_users;
+      synchronizeAgentAvatarColors(agentUsers);
       appError = null;
       const workspaceConversations = [
         ...channelResponse.channels,
@@ -684,6 +716,7 @@
       // returned canonical user. The successor read owns loading completion.
       workspaceLoadGeneration += 1;
       agentUsers = [...agentUsers, response.agent_user];
+      synchronizeAgentAvatarColors(agentUsers);
       void loadWorkspace({ resetAgentOutput: false });
       // The dialog uses this result to decide whether local form fields may clear.
       return true;
@@ -709,6 +742,7 @@
       transcriptLoadGeneration += 1;
       const deletedDirectMessage = directMessages.find(({ agent_user }) => agent_user.id === agentUserId);
       agentUsers = agentUsers.filter(({ id }) => id !== agentUserId);
+      synchronizeAgentAvatarColors(agentUsers);
       directMessages = directMessages.filter(({ agent_user }) => agent_user.id !== agentUserId);
 
       if (deletedDirectMessage && selectedChannelId === deletedDirectMessage.channel.channel.id) {
@@ -906,10 +940,6 @@
       await loadActiveChannel(requestChannelId);
       if (selectedChannelId !== requestChannelId) return false;
 
-      // Wait until the canonical read has rendered the saved message before
-      // asking the transcript to reveal it. Reconciliations and agent output
-      // do not change this value, so they preserve a reader's scroll position.
-      scrollToLatestMessageRequest += 1;
       return true;
     } catch (error) {
       if (selectedChannelId === requestChannelId) appError = toSafeAppError(error);
@@ -1124,6 +1154,7 @@
       if (Number.isFinite(parsedSidebarWidth)) resizeSidebar(parsedSidebarWidth);
     }
     channelReadSequences = restoreChannelReadSequences();
+    agentAvatarColors = restoreAgentAvatarColors();
 
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -1170,6 +1201,7 @@
     {unreadMessageCounts}
     {directMessages}
     {agentUsers}
+    {agentAvatarColors}
     {selectedChannelId}
     {isLoadingWorkspace}
     {codexAvailable}
@@ -1198,6 +1230,7 @@
         {activeChannelName}
         {isDirectMessage}
         {activeMembers}
+        {agentAvatarColors}
         {availability}
         {isRechecking}
         onOpenInvite={openInviteAgentDialog}
@@ -1216,13 +1249,13 @@
         {isDirectMessage}
         {activeMembers}
         {historicalAgentUsers}
+        {agentAvatarColors}
         {transcript}
         {visibleAgentOutput}
         {workingAgentSessionIds}
         {isLoadingTranscript}
         {hasOlderTranscriptEvents}
         {isLoadingEarlierTranscript}
-        {scrollToLatestMessageRequest}
         onRecheckAvailability={() => void recheckAvailability()}
         onLoadEarlierTranscript={() => void loadEarlierTranscript()}
       />
@@ -1230,6 +1263,7 @@
       <MessageComposer
         {activeChannelName}
         {activeMembers}
+        {agentAvatarColors}
         {isDirectMessage}
         directMessageAgentUserId={selectedDirectMessage?.agent_user.id ?? null}
         {canDispatch}
@@ -1251,6 +1285,7 @@
     <MembersPanel
       {activeMembers}
       {sessions}
+      {agentAvatarColors}
       onClose={() => showMembers = false}
     />
   {/if}
