@@ -126,13 +126,13 @@
 
     {#if open}
       <fieldset class="channel-agent-selection" disabled={!codexAvailable || isSaving}>
-        <legend>Initial agents</legend>
-        <label for="create-channel-agent-name">Agent name</label>
+        <legend>Add agents</legend>
         <input
           id="create-channel-agent-name"
           bind:value={agentNameFilter}
           oninput={onClearCreateChannelError}
           autocomplete="off"
+          aria-label="Filter agents"
           aria-describedby="create-channel-agent-name-hint"
         />
         <p class="form-hint" id="create-channel-agent-name-hint">Filter agents to add them when this channel is created.</p>

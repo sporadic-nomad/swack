@@ -95,7 +95,6 @@ function props(overrides = {}) {
     activeMembers: [],
     historicalAgentUsers: [],
     transcript: [messageEvent],
-    visibleAgentOutput: [],
     workingAgentSessionIds: [],
     isLoadingTranscript: false,
     hasOlderTranscriptEvents: false,
@@ -288,7 +287,7 @@ describe("ChannelTranscript", () => {
     expect(scrollTo).toHaveBeenCalledWith({ top: 480, behavior: "smooth" });
   });
 
-  it("stays pinned through transient output before an agent reply is saved", async () => {
+  it("stays pinned when agent activity begins before its reply is saved", async () => {
     const { rerender } = render(ChannelTranscript, { props: props() });
     const messagesArea = document.querySelector<HTMLElement>(".messages-area");
     const scrollTo = vi.fn();
@@ -311,7 +310,6 @@ describe("ChannelTranscript", () => {
 
     await rerender(props({
       activeMembers: [agentMember],
-      visibleAgentOutput: [[agentMember.agent_session_id, "A partial agent reply"]],
       workingAgentSessionIds: [agentMember.agent_session_id]
     }));
 

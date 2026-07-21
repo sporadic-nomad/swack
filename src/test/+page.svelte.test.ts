@@ -184,8 +184,8 @@ describe("the workspace route", () => {
       agent_user_ids: [agent.id]
     }));
 
-    // The runtime may publish its starting state and output before the command
-    // response gives the route the new channel ID. Both must survive selection.
+    // The runtime may publish its starting state before the command response
+    // gives the route the new channel ID. It must survive selection.
     onFrontendEvent?.({
       name: "agent-job-updated",
       payload: { channel_id: createdChannel.channel.id, job: startingJob }
@@ -193,14 +193,6 @@ describe("the workspace route", () => {
     onFrontendEvent?.({
       name: "agent-session-updated",
       payload: { session: startingSession }
-    });
-    onFrontendEvent?.({
-      name: "agent-output",
-      payload: {
-        channel_id: createdChannel.channel.id,
-        agent_session_id: createdSession.id,
-        delta: "I am ready."
-      }
     });
     creation.resolve({
       channel: createdChannel.channel,
@@ -210,7 +202,6 @@ describe("the workspace route", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("working-agent-sessions").textContent).toContain(createdSession.id);
-      expect(screen.getByTestId("agent-output").textContent).toBe("I am ready.");
     });
   });
 
@@ -279,7 +270,7 @@ describe("the workspace route", () => {
     expect(confirmation).toHaveProperty("open", true);
   });
 
-  it("keeps live agent output visible until its saved replacement is reconciled", async () => {
+  it("shows an agent reply only after its durable message is reconciled", async () => {
     let onFrontendEvent: ((event: FrontendEvent) => void) | undefined;
     const reconciliation = deferred<{
       page: { events: Array<typeof userMessage | typeof agentMessage | typeof turnFinished>; next_cursor: null; has_more: false };
@@ -306,10 +297,9 @@ describe("the workspace route", () => {
       name: "agent-output",
       payload: { channel_id: channel.channel.id, agent_session_id: session.id, delta: agentMessage.text }
     });
-    await waitFor(() => expect(screen.getByTestId("agent-output").textContent).toBe(agentMessage.text));
+    expect(screen.queryByTestId("agent-output")).toBeNull();
 
     onFrontendEvent?.({ name: "channel-event-created", payload: { event: turnFinished } });
-    expect(screen.getByTestId("agent-output").textContent).toBe(agentMessage.text);
 
     await waitFor(() => expect(clientMocks.listChannelEvents).toHaveBeenCalledTimes(2));
     reconciliation.resolve({
@@ -319,7 +309,6 @@ describe("the workspace route", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("transcript-events").textContent).toContain(agentMessage.id);
-      expect(screen.getByTestId("agent-output").textContent).toBe("");
     });
   });
 
@@ -352,17 +341,10 @@ describe("the workspace route", () => {
     });
     await waitFor(() => expect(screen.getByTestId("working-agent-sessions").textContent).toContain(session.id));
 
-    onFrontendEvent?.({
-      name: "agent-output",
-      payload: { channel_id: channel.channel.id, agent_session_id: session.id, delta: agentMessage.text }
-    });
-    await waitFor(() => expect(screen.getByTestId("agent-output").textContent).toBe(agentMessage.text));
-
     // A no-reply or cap-suppressed completion emits only this durable terminal
     // boundary: it must replace the queued state without inventing a message.
     onFrontendEvent?.({ name: "channel-event-created", payload: { event: turnFinished } });
     await waitFor(() => expect(screen.getByTestId("working-agent-sessions").textContent).toBe(""));
-    expect(screen.getByTestId("agent-output").textContent).toBe(agentMessage.text);
 
     await waitFor(() => expect(clientMocks.listChannelEvents).toHaveBeenCalledTimes(2));
     reconciliation.resolve({
@@ -372,7 +354,6 @@ describe("the workspace route", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("transcript-events").textContent).toBe(`${userMessage.id},${turnFinished.id}`);
-      expect(screen.getByTestId("agent-output").textContent).toBe("");
       expect(screen.getByTestId("working-agent-sessions").textContent).toBe("");
     });
   });

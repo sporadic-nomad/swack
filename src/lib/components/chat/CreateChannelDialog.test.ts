@@ -76,7 +76,10 @@ describe("CreateChannelDialog", () => {
     const onCreateChannel = vi.fn().mockResolvedValue(false);
     renderDialog({ onCreateChannel });
 
-    const agentFilter = screen.getByLabelText("Agent name");
+    expect(screen.getByText("Add agents")).toBeTruthy();
+    expect(screen.queryByText("Initial agents")).toBeNull();
+    expect(screen.queryByText("Agent name")).toBeNull();
+    const agentFilter = screen.getByLabelText("Filter agents");
     expect(screen.getByText("Filter agents to add them when this channel is created.")).toBeTruthy();
     expect(screen.getByText("Luna")).toBeTruthy();
     expect(screen.getByText("Review specialist")).toBeTruthy();

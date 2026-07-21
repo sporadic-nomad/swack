@@ -22,7 +22,6 @@
     historicalAgentUsers?: AgentUserSummary[];
     agentAvatarColors?: AgentAvatarColors;
     transcript: ChannelEvent[];
-    visibleAgentOutput: [string, string][];
     workingAgentSessionIds: string[];
     isLoadingTranscript: boolean;
     hasOlderTranscriptEvents: boolean;
@@ -42,7 +41,6 @@
     historicalAgentUsers = [],
     agentAvatarColors = {},
     transcript,
-    visibleAgentOutput,
     workingAgentSessionIds,
     isLoadingTranscript,
     hasOlderTranscriptEvents,
@@ -52,8 +50,8 @@
   }: Props = $props();
 
   // This component deliberately performs no reads or reconciliation. Its data
-  // is the route coordinator's latest canonical channel snapshot plus transient
-  // output that has already passed the route's session and byte-limit checks.
+  // is the route coordinator's latest canonical channel snapshot and
+  // durable job-derived activity state.
 
   // Runtime lifecycle records remain durable for job reconciliation, but they
   // are implementation detail rather than conversation content.
@@ -81,17 +79,8 @@
     return historicalAgentFor(event.author_agent_user_id)?.display_name ?? "Agent";
   }
 
-  function sessionName(sessionId: string): string {
-    return activeMembers.find(({ agent_session_id }) => agent_session_id === sessionId)?.agent_user.display_name ?? "Agent";
-  }
-
   function eventAvatarColor(event: ChannelEvent): string {
     return colorFor(event.author_agent_user_id ?? event.author_type, agentAvatarColors);
-  }
-
-  function sessionAvatarColor(sessionId: string): string {
-    const member = activeMembers.find(({ agent_session_id }) => agent_session_id === sessionId);
-    return colorFor(member?.agent_user.id ?? sessionId, agentAvatarColors);
   }
 
   type TextSegment = RichTextSegment & { isAddressed: boolean };
@@ -152,7 +141,6 @@
   let messagesArea = $state<HTMLElement | undefined>(undefined);
   let observedChannelId = $state<string | null>(null);
   let lastVisibleMessageId = $state<string | null>(null);
-  let lastVisibleAgentOutputSignature = $state("");
   let lastWorkingAgentLabel = $state("");
   let hasEstablishedTranscript = $state(false);
   let followLatestMessageRequest = $state(0);
@@ -161,12 +149,6 @@
   function isScrolledToBottom(element: HTMLElement): boolean {
     // WebKit may report fractional scroll offsets against integer dimensions.
     return element.scrollHeight - element.scrollTop - element.clientHeight <= 8;
-  }
-
-  function agentOutputSignature(output: [string, string][]): string {
-    // Output only appends or is removed, so session IDs and text lengths are a
-    // compact signal for every transient height-changing update.
-    return output.map(([sessionId, delta]) => `${sessionId}:${delta.length}`).join("|");
   }
 
   async function followLatestMessage(request: number, behavior: ScrollBehavior) {
@@ -180,7 +162,6 @@
   $effect.pre(() => {
     const channelId = selectedChannel?.channel.id ?? null;
     const newestMessageId = visibleTranscript.at(-1)?.id ?? null;
-    const visibleAgentOutputSignature = agentOutputSignature(visibleAgentOutput);
 
     // Loading a newly selected channel establishes a baseline without moving
     // the reader. Only messages appended to an already-rendered transcript
@@ -188,7 +169,6 @@
     if (channelId !== observedChannelId) {
       observedChannelId = channelId;
       lastVisibleMessageId = newestMessageId;
-      lastVisibleAgentOutputSignature = visibleAgentOutputSignature;
       lastWorkingAgentLabel = workingAgentLabel;
       hasEstablishedTranscript = !isLoadingTranscript;
       return;
@@ -196,24 +176,20 @@
 
     if (!hasEstablishedTranscript) {
       lastVisibleMessageId = newestMessageId;
-      lastVisibleAgentOutputSignature = visibleAgentOutputSignature;
       lastWorkingAgentLabel = workingAgentLabel;
       if (!isLoadingTranscript) hasEstablishedTranscript = true;
       return;
     }
 
     const appendedMessage = newestMessageId !== lastVisibleMessageId;
-    const changedAgentActivity = visibleAgentOutputSignature !== lastVisibleAgentOutputSignature
-      || workingAgentLabel !== lastWorkingAgentLabel;
+    const changedAgentActivity = workingAgentLabel !== lastWorkingAgentLabel;
     if (!appendedMessage && !changedAgentActivity) return;
 
     const shouldFollow = messagesArea && isScrolledToBottom(messagesArea);
     lastVisibleMessageId = newestMessageId;
-    lastVisibleAgentOutputSignature = visibleAgentOutputSignature;
     lastWorkingAgentLabel = workingAgentLabel;
     if (shouldFollow) {
-      // Streaming output can update several times during a smooth animation,
-      // so keep transient activity pinned immediately. Saved messages retain
+      // Activity changes should remain visible promptly; saved messages retain
       // the gentler one-shot motion.
       followLatestMessageBehavior = appendedMessage ? "smooth" : "auto";
       followLatestMessageRequest += 1;
@@ -248,7 +224,7 @@
     </span>
   </div>
 
-  <!-- Canonical saved events, followed by non-persisted live agent activity. -->
+  <!-- Canonical saved events, followed by a transient working indicator. -->
   <div class="message-list" aria-busy={isLoadingTranscript}>
     {#if !selectedChannel}
       <p class="empty-transcript">Select a channel or direct message from the sidebar to browse its saved history.</p>
@@ -282,20 +258,6 @@
         </article>
       {/each}
     {/if}
-    {#each visibleAgentOutput as [sessionId, delta] (sessionId)}
-      <!-- Transient delta: never merged into the durable transcript. -->
-      <article class="message transient-output">
-        <span class="avatar message-avatar" style={`--avatar: ${sessionAvatarColor(sessionId)}`}>{initials(sessionName(sessionId))}</span>
-        <div class="message-content">
-          <div class="message-meta"><strong>{sessionName(sessionId)}</strong><time>Live output</time></div>
-          <div class="message-copy">
-            {#each messageParagraphs(delta, []) as paragraph, paragraphIndex (`${paragraphIndex}-${paragraph.map(({ text }) => text).join("")}`)}
-              <p>{#each paragraph as segment, index (`${index}-${segment.text}`)}<span class:message-bold={segment.bold} class:message-italic={segment.italic} class:message-underline={segment.underline} class:message-strikethrough={segment.strikethrough}>{segment.text}</span>{/each}</p>
-            {/each}
-          </div>
-        </div>
-      </article>
-    {/each}
     {#if workingAgentLabel}
       <!-- Job state creates immediate, Slack-like activity feedback before text arrives. -->
       <div class="typing-indicator" role="status" aria-live="polite">

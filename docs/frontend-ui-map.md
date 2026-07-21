@@ -27,7 +27,7 @@ from local rendering and interaction concerns.
 | --- | --- | --- |
 | `ChatSidebar.svelte` | Workspace and direct-message navigation, local channel/direct-message section collapse state, Home welcome reset, unread agent-message badges, accessible channel and agent creation entries, a hover-revealed agent-instructions edit control, workspace-channel and agent context menus, a keyboard-operable desktop resize control, and compact-width navigation layout. | Channel/direct-message/agent summaries, device-local unread counts, the local sidebar width, and selection/create-channel/create-agent/direct-message/edit-agent/delete-agent/delete-channel/resize callbacks. |
 | `ChannelHeader.svelte` | Conversation title, availability indicator, channel invitation, direct-message working-context folder picker, and panel controls. | Selected-channel summary, direct-message identity, availability snapshot, and callbacks. |
-| `ChannelTranscript.svelte` | Rendering canonical chat messages and portable inline formatting, already-validated live output, and transient agent-working indicators while omitting runtime lifecycle records; it follows new messages and growing live agent activity only while the reader is already at the bottom. | Read-only transcript and activity data plus load/recheck callbacks. |
+| `ChannelTranscript.svelte` | Rendering canonical chat messages and portable inline formatting plus transient agent-working indicators while omitting runtime lifecycle records; it follows new messages and changing activity only while the reader is already at the bottom. | Read-only transcript and activity data plus load/recheck callbacks. |
 | `MessageComposer.svelte` | Rich-text draft editing, inline-format controls, mention-menu selection, keyboard navigation, resolved-mention highlighting, and mention-to-agent-ID resolution. | Invited members, direct-message forced target, dispatch state, and one typed submit callback. |
 | `MembersPanel.svelte` | Invited-agent identity and current session-status presentation. | Member and session data plus a close callback. |
 | `WelcomeScreen.svelte` | The unselected workspace landing state with setup actions. | Workspace loading/error state and create-channel/create-agent callbacks. |
@@ -47,8 +47,9 @@ from local rendering and interaction concerns.
    picker lifecycle.
 2. Treat command responses as canonical. Frontend events notify the route to
    reconcile state; they do not form a replacement event log.
-3. Keep `agent-output` transient. It must never be inserted into the durable
-   transcript and must retain the route's session and UTF-8 byte-limit checks.
+3. Ignore `agent-output` deltas. They must never be inserted into the durable
+   transcript or rendered as partial chat messages; the final durable message
+   is the only visible agent reply.
 4. Derive agent-working indicators from selected-channel jobs in `queued`,
    `starting`, or `running` state. They are transient activity feedback, not
    transcript records, and must clear when the job reaches a terminal state.

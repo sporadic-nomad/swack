@@ -187,7 +187,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .channel-agent-copy { display: grid; gap: 2px; min-width: 0; }
 .channel-agent-copy strong, .channel-agent-copy small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .channel-agent-copy strong { color: #3e3742; font-size: 13px; }
-.channel-agent-copy small { color: #817a87; font-size: 12px; }
+.channel-agent-copy small { color: #817a87; font-size: 12px; font-weight: 400; }
 .channel-agent-selection:disabled .channel-agent-option { cursor: default; }
 .welcome-block { padding: 0 0 18px; }
 .welcome-block h2 { margin: 0; color: #272530; font-size: 18px; letter-spacing: -.025em; }
@@ -214,8 +214,6 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .message-underline { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
 .message-strikethrough { text-decoration: line-through; text-decoration-thickness: 1.25px; }
 .system-message .message-copy p { color: #77737f; font-size: 12px; font-style: italic; }
-.transient-output { opacity: .82; }
-.transient-output .message-meta time { color: #7b6391; }
 .typing-indicator { display: flex; align-items: center; min-height: 36px; }
 .typing-copy { display: flex; align-items: center; gap: 8px; color: #746f7b; font-size: 12px; }
 .typing-copy strong { color: #625b68; font-weight: 650; }

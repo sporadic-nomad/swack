@@ -80,19 +80,11 @@ It filters every event by the selected channel. Durable channel-event, job, and
 session notifications are reconciliation hints: the page reloads the canonical
 transcript and sessions instead of treating notification ordering as history.
 
-`agent-output` remains intentionally separate from the durable transcript. It
-is shown only as a temporary live delta when both its channel and session match
-the selected channel's known invited session. It is cleared on reconnect or a
-channel switch. A terminal event keeps only its session's live output mounted
-until the canonical transcript read it schedules has applied, then removes it
-in the same UI update as the saved replacement; ordinary canonical reloads
-preserve concurrent sessions' live output.
-It is never merged into a persisted message. The client measures UTF-8 bytes,
-accepts at most 32 KiB per delta, and caps each session's accumulated visible
-live output at the same 32 KiB byte limit. If its WebView cannot provide the
-standard `TextEncoder` byte encoder, it rejects dynamic output rather than
-falling back to UTF-16 code-unit counting. Malformed or repeated notifications
-therefore cannot grow UI state without bound.
+`agent-output` remains intentionally separate from the durable transcript, but
+the frontend ignores its deltas. It renders an agent reply only after the
+matching durable message is read from SQLite. This avoids displaying a partial
+reply as a separate, confusing chat message while retaining the job-derived
+working indicator.
 
 # Dispatch and availability
 
@@ -171,10 +163,10 @@ selected membership, session, and joined delivery atomically, so a failure
 leaves no partially configured channel. Its typed response contains the final
 post-membership channel timestamp plus canonical initial jobs and sessions.
 The route treats that response as a handoff snapshot: it selects the new
-channel from the following workspace read, seeds its activity indicator, and
-holds bounded live output and durable job/session updates received during the
-creation-to-selection gap. The first canonical detail read then reconciles the
-seed rather than trusting it as history. The form shows safe route-owned
+channel from the following workspace read and seeds its activity indicator plus
+durable job/session updates received during the creation-to-selection gap. The
+first canonical detail read then reconciles the seed rather than trusting it as
+history. The form shows safe route-owned
 validation errors, resets when reopened, and blocks close, Escape dismissal,
 and duplicate submission while a creation request is in flight.
 
@@ -226,12 +218,8 @@ the transcript's working indicator; they are not rendered as job history and
 the UI provides no job retry control. Each full canonical transcript reload
 prunes inactive cached jobs and replaces a cached lifecycle state with its
 durable transcript equivalent, so a missed terminal notification cannot leave
-an agent working indicator active. Terminal lifecycle/job events discard only
-their session's transient partial output after their scheduled canonical transcript
-reconciliation applies. Routine
-same-channel transcript reconciliations retain live output for other active
-sessions, while switching channels, reconnecting, and loading a new workspace
-context clear all transient output.
+an agent working indicator active. `agent-output` notifications are ignored;
+only the final durable message can add an agent reply to the transcript.
 
 # Related documents
 
