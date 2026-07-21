@@ -67,6 +67,8 @@
   let channelContextMenuElement = $state<HTMLElement | undefined>(undefined);
   let channelContextMenuItem = $state<HTMLButtonElement | undefined>(undefined);
   let channelContextMenuTrigger = $state<HTMLButtonElement | undefined>(undefined);
+  let channelsExpanded = $state(true);
+  let directMessagesExpanded = $state(true);
   // WebKit can move focus away from a button during pointer-down. Keep the
   // menu mounted until that pointer activation can deliver its click event.
   let contextMenuItemPointerActivation: "agent" | "channel" | null = null;
@@ -261,6 +263,16 @@
     const resizeHandle = event.currentTarget as HTMLInputElement | null;
     if (resizeHandle) onResizeSidebar(clampSidebarWidth(Number(resizeHandle.value)));
   }
+
+  function toggleChannels() {
+    channelsExpanded = !channelsExpanded;
+    if (!channelsExpanded) closeChannelContextMenu();
+  }
+
+  function toggleDirectMessages() {
+    directMessagesExpanded = !directMessagesExpanded;
+    if (!directMessagesExpanded) closeAgentContextMenu();
+  }
 </script>
 
 <svelte:window
@@ -274,11 +286,10 @@
 <aside class="sidebar" aria-label="Workspace navigation" bind:this={sidebarElement}>
   <!-- Workspace identity. -->
   <div class="workspace-heading">
-    <button class="workspace-button" aria-label="Open workspace menu">
+    <div class="workspace-identity">
       <span class="workspace-mark">S</span>
       <span>Swack</span>
-      <ChevronDown aria-hidden="true" />
-    </button>
+    </div>
   </div>
 
   <nav class="primary-nav" aria-label="Primary navigation">
@@ -294,7 +305,14 @@
     <!-- Durable channels; selecting one asks the route to load its snapshot. -->
     <section class="channels-section">
       <div class="section-heading">
-        <button class="section-title" aria-expanded="true">
+        <button
+          class:collapsed={!channelsExpanded}
+          class="section-title"
+          type="button"
+          aria-expanded={channelsExpanded}
+          aria-controls="channel-list"
+          onclick={toggleChannels}
+        >
           <ChevronDown aria-hidden="true" />
           Channels
         </button>
@@ -309,33 +327,35 @@
           <Plus aria-hidden="true" />
         </button>
       </div>
-      <div class="channel-list">
-        {#if isLoadingWorkspace}
-          <p class="sidebar-empty">Loading channels…</p>
-        {:else if channels.length === 0}
-          <p class="sidebar-empty">No durable channels yet.</p>
-        {:else}
-          {#each channels as channel (channel.channel.id)}
-            {@const unreadMessageCount = unreadMessageCounts[channel.channel.id] ?? 0}
-            <button
-              class:active={selectedChannelId === channel.channel.id}
-              class="channel"
-              type="button"
-              onclick={() => {
-                closeChannelContextMenu();
-                onSelectChannel(channel.channel.id);
-              }}
-              oncontextmenu={(event) => openChannelContextMenu(event, channel.channel.id)}
-              onkeydown={(event) => openChannelContextMenuFromKeyboard(event, channel.channel.id)}
-              aria-label={`Open channel ${channel.channel.name}`}
-              aria-haspopup="menu"
-            >
-              <span class="hash">#</span>{channel.channel.name}
-              {#if unreadMessageCount > 0}<span class="unread">{unreadMessageCount}</span>{/if}
-            </button>
-          {/each}
-        {/if}
-      </div>
+      {#if channelsExpanded}
+        <div class="channel-list" id="channel-list">
+          {#if isLoadingWorkspace}
+            <p class="sidebar-empty">Loading channels…</p>
+          {:else if channels.length === 0}
+            <p class="sidebar-empty">No durable channels yet.</p>
+          {:else}
+            {#each channels as channel (channel.channel.id)}
+              {@const unreadMessageCount = unreadMessageCounts[channel.channel.id] ?? 0}
+              <button
+                class:active={selectedChannelId === channel.channel.id}
+                class="channel"
+                type="button"
+                onclick={() => {
+                  closeChannelContextMenu();
+                  onSelectChannel(channel.channel.id);
+                }}
+                oncontextmenu={(event) => openChannelContextMenu(event, channel.channel.id)}
+                onkeydown={(event) => openChannelContextMenuFromKeyboard(event, channel.channel.id)}
+                aria-label={`Open channel ${channel.channel.name}`}
+                aria-haspopup="menu"
+              >
+                <span class="hash">#</span>{channel.channel.name}
+                {#if unreadMessageCount > 0}<span class="unread">{unreadMessageCount}</span>{/if}
+              </button>
+            {/each}
+          {/if}
+        </div>
+      {/if}
       {#if channelContextMenu}
         <div
           class="agent-context-menu"
@@ -365,7 +385,14 @@
       reopens it or, when Codex is ready, starts a general conversation immediately. -->
     <section class="direct-section">
       <div class="section-heading">
-        <button class="section-title" aria-expanded="true">
+        <button
+          class:collapsed={!directMessagesExpanded}
+          class="section-title"
+          type="button"
+          aria-expanded={directMessagesExpanded}
+          aria-controls="direct-message-list"
+          onclick={toggleDirectMessages}
+        >
           <ChevronDown aria-hidden="true" />
           Direct messages
         </button>
@@ -380,30 +407,34 @@
           <Plus aria-hidden="true" />
         </button>
       </div>
-      <div class="dm current">
-        <span class="avatar tiny" style="--avatar: #3d76ef">YO</span>You <span class="presence online"></span>
-      </div>
-      {#each agentUsers as agentUser (agentUser.id)}
-        {@const directMessage = directMessages.find(({ agent_user }) => agent_user.id === agentUser.id)}
-        <button
-          class:active={selectedChannelId === directMessage?.channel.channel.id}
-          class="dm"
-          type="button"
-          onclick={() => {
-            closeAgentContextMenu();
-            onOpenDirectMessage(agentUser.id);
-          }}
-          oncontextmenu={(event) => openAgentContextMenu(event, agentUser.id)}
-          onkeydown={(event) => openAgentContextMenuFromKeyboard(event, agentUser.id)}
-          aria-label={`Message ${agentUser.display_name}`}
-          aria-haspopup="menu"
-        >
-          <span class="avatar tiny" style={`--avatar: ${colorFor(agentUser.id)}`}>{initials(agentUser.display_name)}</span>{agentUser.display_name}
-          <span class:online={Boolean(directMessage)} class="presence"></span>
-        </button>
-      {:else}
-        <p class="sidebar-empty">Create an agent to start a direct message.</p>
-      {/each}
+      {#if directMessagesExpanded}
+        <div class="direct-message-list" id="direct-message-list">
+          <div class="dm current">
+            <span class="avatar tiny" style="--avatar: #3d76ef">YO</span>You <span class="presence online"></span>
+          </div>
+          {#each agentUsers as agentUser (agentUser.id)}
+            {@const directMessage = directMessages.find(({ agent_user }) => agent_user.id === agentUser.id)}
+            <button
+              class:active={selectedChannelId === directMessage?.channel.channel.id}
+              class="dm"
+              type="button"
+              onclick={() => {
+                closeAgentContextMenu();
+                onOpenDirectMessage(agentUser.id);
+              }}
+              oncontextmenu={(event) => openAgentContextMenu(event, agentUser.id)}
+              onkeydown={(event) => openAgentContextMenuFromKeyboard(event, agentUser.id)}
+              aria-label={`Message ${agentUser.display_name}`}
+              aria-haspopup="menu"
+            >
+              <span class="avatar tiny" style={`--avatar: ${colorFor(agentUser.id)}`}>{initials(agentUser.display_name)}</span>{agentUser.display_name}
+              <span class:online={Boolean(directMessage)} class="presence"></span>
+            </button>
+          {:else}
+            <p class="sidebar-empty">Create an agent to start a direct message.</p>
+          {/each}
+        </div>
+      {/if}
       {#if agentContextMenu}
         <div
           class="agent-context-menu"

@@ -65,6 +65,7 @@ describe("ChatSidebar", () => {
     expect(heading.parentElement?.contains(control)).toBe(true);
     expect(control.compareDocumentPosition(directAgent) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(unreadBadge.classList.contains("unread")).toBe(true);
+    expect(screen.queryByRole("button", { name: "Open workspace menu" })).toBeNull();
 
     await fireEvent.click(channelControl);
     expect(onOpenCreateChannel).toHaveBeenCalledOnce();
@@ -187,5 +188,71 @@ describe("ChatSidebar", () => {
 
     expect(onResizeSidebar).toHaveBeenNthCalledWith(4, 300);
     expect(onResizeSidebar).toHaveBeenNthCalledWith(5, 360);
+  });
+
+  it("collapses and expands channel and direct-message sections", async () => {
+    render(ChatSidebar, {
+      props: {
+        channels: [{
+          channel: {
+            id: "channel-general",
+            name: "general",
+            working_directory: null,
+            created_at: "2026-07-20T00:00:00Z",
+            updated_at: "2026-07-20T00:00:00Z"
+          },
+          members: []
+        }],
+        unreadMessageCounts: {},
+        directMessages: [],
+        agentUsers: [{
+          id: "agent-luna",
+          display_name: "Luna",
+          provider: "codex",
+          model: "gpt-5.6-luna",
+          role_summary: "General agent"
+        }],
+        selectedChannelId: null,
+        isLoadingWorkspace: false,
+        codexAvailable: true,
+        sidebarWidth: 252,
+        sidebarMinWidth: 200,
+        sidebarMaxWidth: 480,
+        onShowWelcome: vi.fn(),
+        onSelectChannel: vi.fn(),
+        onResizeSidebar: vi.fn(),
+        onOpenCreateChannel: vi.fn(),
+        onOpenCreateAgent: vi.fn(),
+        onOpenDirectMessage: vi.fn(),
+        onDeleteContextMenuDiagnostic: vi.fn(),
+        onOpenDeleteAgent: vi.fn(),
+        onOpenDeleteChannel: vi.fn()
+      }
+    });
+
+    const channelsHeading = screen.getByRole("button", { name: "Channels" });
+    const directMessagesHeading = screen.getByRole("button", { name: "Direct messages" });
+
+    expect(channelsHeading.getAttribute("aria-expanded")).toBe("true");
+    expect(directMessagesHeading.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("button", { name: "Open channel general" })).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Message Luna" })).not.toBeNull();
+
+    await fireEvent.click(channelsHeading);
+    expect(channelsHeading.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("button", { name: "Open channel general" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Create channel" })).not.toBeNull();
+
+    await fireEvent.click(directMessagesHeading);
+    expect(directMessagesHeading.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("button", { name: "Message Luna" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Create agent" })).not.toBeNull();
+
+    await fireEvent.click(channelsHeading);
+    await fireEvent.click(directMessagesHeading);
+    expect(channelsHeading.getAttribute("aria-expanded")).toBe("true");
+    expect(directMessagesHeading.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("button", { name: "Open channel general" })).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Message Luna" })).not.toBeNull();
   });
 });

@@ -117,10 +117,16 @@ describe("CreateChannelDialog", () => {
 
     const agentFilter = screen.getByLabelText("Agent name");
     expect(screen.getByText("Filter agents to add them when this channel is created.")).toBeTruthy();
+    expect(screen.getByText("Luna")).toBeTruthy();
+    expect(screen.getByText("Review specialist")).toBeTruthy();
+    expect(screen.getByText("Terra")).toBeTruthy();
+    expect(screen.getByText("Implementation specialist")).toBeTruthy();
     await fireEvent.input(agentFilter, { target: { value: "LU" } });
 
     expect(screen.getByLabelText("Select Luna")).toBeTruthy();
+    expect(screen.getByText("Review specialist")).toBeTruthy();
     expect(screen.queryByLabelText("Select Terra")).toBeNull();
+    expect(screen.queryByText("Implementation specialist")).toBeNull();
     await fireEvent.click(screen.getByLabelText("Select Luna"));
     await fireEvent.input(agentFilter, { target: { value: "" } });
     await fireEvent.click(screen.getByLabelText("Select Terra"));

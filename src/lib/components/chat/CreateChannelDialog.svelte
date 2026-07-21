@@ -203,7 +203,7 @@
                     onchange={() => toggleAgentSelection(agentUser.id)}
                     aria-label={`Select ${agentUser.display_name}`}
                   />
-                  <span class="invite-agent-copy">
+                  <span class="channel-agent-copy">
                     <strong>{agentUser.display_name}</strong>
                     <small>{agentUser.role_summary}</small>
                   </span>
