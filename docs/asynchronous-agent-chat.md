@@ -8,7 +8,7 @@ timestamp: 2026-07-20T00:00:00Z
 
 # Design
 
-Swack will become an asynchronous multi-agent chat, not a request/response dispatcher.
+Swack is an asynchronous multi-agent chat, not a request/response dispatcher.
 Every message is delivered to the channel's current agent participants so they
 can independently decide whether to contribute. An explicit address requires a
 visible reply; otherwise, silence is a valid and expected outcome.
@@ -17,13 +17,13 @@ This design intentionally replaces the target-only dispatch model. The
 composer's resolved target IDs now describe *who is addressed*, not which agent
 receives a message.
 
-## Existing local data
+## Clean local data
 
-This is an intentionally incompatible prototype change. The first build using
-this design requires a manually removed or reset local database, which Swack
-then bootstraps on first run. Swack does not
-backfill public role summaries, retrofit the one-time chat prompt into saved
-provider sessions, or preserve the earlier target-only job semantics.
+This intentionally incompatible prototype has no migration or compatibility
+layer. An older local database must be manually removed while Swack is stopped;
+the next launch bootstraps the complete current schema only when the database
+file is absent. Startup never backfills role summaries, changes an existing
+schema, or reuses earlier target-only job semantics.
 
 Manual database cleanup is limited to Swack's database and its SQLite
 sidecars. It must not recursively delete a user-selected working directory or
@@ -126,8 +126,14 @@ delay a delivery, but it must not lose it or run it before the recorded
 deadline. The existing per-session execution guarantee remains: only one
 delivery can be `starting` or `running` for a session at a time.
 
-The job model must therefore represent a coalesced pending delivery rather
-than one mandatory provider invocation per targeted message. A job that has
+The current schema also permits only one queued delivery per session. If work
+arrives during a running turn and that turn then fails, the queued follow-up
+remains durable, but retrying the failed earlier row conflicts with the queued
+slot. The failed session therefore remains retry-only until this queue-model
+limitation (T36) is resolved deliberately.
+
+The job model represents a coalesced pending delivery rather than one mandatory
+provider invocation per targeted message. A job that has
 already had all of its relevant activity accepted is completed without
 invoking the adapter. The durable message cursor remains the source of truth
 for exactly which canonical messages entered a provider context.
@@ -140,9 +146,9 @@ coalesced delivery work for the currently active sessions. Agents may choose
 to welcome or coordinate with a new participant, but are not required to do
 so.
 
-When an agent joins a channel, Swack initializes its provider session
-immediately rather than waiting for a later ordinary message. Its bootstrap
-context contains:
+When an agent joins a channel, Swack immediately creates its queued joined
+delivery rather than waiting for a later ordinary message. When the runtime
+claims it after the quiet window, its bootstrap context contains:
 
 - the one-time Swack chat-system prompt;
 - that agent's private immutable persona instructions;
@@ -150,8 +156,8 @@ context contains:
 - the bounded existing transcript, explicitly marked as historical context
   that does not itself require a reply.
 
-The joined agent can optionally introduce itself. Its initial delivery must
-not treat historical `@` mentions as new required work.
+The joined agent can optionally introduce itself. Its initial delivery does not
+treat historical `@` mentions as new required work.
 
 ## Prompt protocol
 
@@ -214,7 +220,7 @@ role summary. It does not expose another agent's complete persona instructions.
 
 ## Durable write and notification boundaries
 
-The system must preserve Swack's post-commit delivery rule:
+Swack preserves this post-commit delivery rule:
 
 - The transaction that creates a local-user message also snapshots recipients,
   updates the channel's autonomous-message counter, and creates or coalesces
@@ -234,9 +240,9 @@ addressing rather than an exclusive dispatch selection. In a workspace
 channel, sending any valid message activates all current agent participants;
 in a direct message, the one participant remains implicitly addressed.
 
-## Implementation shape
+## Implemented shape
 
-The implementation should make these changes together:
+The implementation makes these changes together:
 
 1. Replace target-only message fan-out with recipient-snapshot fan-out for
    local and agent-authored final messages, excluding an agent message's
@@ -252,13 +258,12 @@ The implementation should make these changes together:
 6. Split prompt rendering into a first-session bootstrap renderer and a
    dynamic-delivery renderer; update the adapter protocol with the exact
    no-reply outcome.
-7. Require a manual clean local database before running this incompatible
-   prototype change; do not alter existing records or reuse saved provider
-   sessions.
+7. Requires a manual clean local database for an incompatible earlier schema;
+   it does not alter existing records or reuse saved provider sessions.
 
 ## Validation scenarios
 
-Automated coverage must verify at least the following:
+Focused coverage includes the following behavior:
 
 - An unmentioned local-user channel message creates one coalesced pending
   delivery for every invited agent.
@@ -282,8 +287,7 @@ Automated coverage must verify at least the following:
 # Related documents
 
 - [Prepared-turn context and prompt boundaries](./prepared-turn-context.md) -
-  Existing prompt rendering and transcript-limit guarantees that this design
-  refines into bootstrap and dynamic-delivery paths.
+  Bootstrap and dynamic-delivery prompt boundaries and transcript limits.
 - [Per-session runtime worker ownership](./runtime-worker-ownership.md) -
   Per-session execution ownership retained by coalesced delivery.
 - [Durable agent turn outcomes](./agent-turn-outcomes.md) - Terminal output

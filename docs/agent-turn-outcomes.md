@@ -74,8 +74,11 @@ A successful turn commits all of the following together:
 A process, parse, provider, or runtime failure instead commits one system
 `turn_failed` event and a fixed `SanitizedFailure`, then marks the job and
 session `failed`. Later jobs remain durable `queued` rows but cannot be claimed
-until an explicit retry requeues the failed or interrupted oldest job. This
-preserves per-session FIFO order.
+until an explicit retry requeues the failed or interrupted job. A queued
+follow-up can coexist with its failed predecessor, but the current one-queued-
+job-per-session schema rejects retrying that predecessor while the follow-up
+exists. That T36 queue-model limitation leaves the follow-up retry-only rather
+than allowing it to overtake the failure.
 
 If Codex exits unsuccessfully before stdout contains a `turn.completed` record,
 the adapter records the finite `process_failed` category after checking the
@@ -106,3 +109,16 @@ same terminal-success transaction only after that fresh turn succeeds.
   The guarded transactions that own transcript and lifecycle writes.
 - [Provider session resume and transcript rebuild](./provider-session-rebuild.md) -
   The narrow in-process exception to terminal provider failures.
+
+## Silent and ceiling-suppressed success
+
+The exact private no-reply marker is a successful silent completion only when
+the delivery has no mandatory visible reply; otherwise it is `output_invalid`.
+Before writing visible agent text, the terminal transaction conditionally
+increments the channel's ten-message autonomous ceiling. Losing that condition
+is a successful suppressed completion: no text, count change, or downstream
+delivery is written.
+
+Visible agent output always persists an empty addressed-ID list. Swack never
+infers addresses from agent text, and a local-user message resets the ceiling
+in its own activity-and-delivery transaction.

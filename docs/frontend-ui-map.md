@@ -104,3 +104,13 @@ mention interaction and submit the conversation's sole agent ID instead.
   Backend command and event contracts consumed by the UI.
 - [Definitions](./definitions.md) - Domain terminology used by UI labels and
   command data.
+
+## Asynchronous chat presentation
+
+`CreateAgentDialog.svelte` requires a public role summary (160-character UI
+cap). `MembersPanel.svelte` and `InviteAgentDialog.svelte` display that public
+summary but never private instructions. `MessageComposer.svelte` records
+resolved IDs as addresses: every invited agent receives workspace activity,
+while an `@` address requires a visible reply. `ChannelTranscript.svelte`
+renders only canonical messages and highlights addresses from durable ID
+metadata, never by parsing visible text.

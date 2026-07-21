@@ -73,14 +73,14 @@ therefore cannot grow UI state without bound.
 
 # Dispatch and availability
 
-Posting a message always sends an explicit list of invited agent IDs. The
+Posting a message always sends an explicit list of addressed invited agent IDs. The
 composer derives that list from `@Display name` mentions in the submitted
 draft: it offers invited-agent suggestions while the user types `@`, resolves
 only complete display-name matches, preserves their first appearance order,
 and sends each matching agent once. The typed request remains authoritative to
 the backend; the service does not parse message text. A message with no
-matching mention deliberately creates a human-only message according to the
-typed command contract.
+matching mention is an unaddressed local-user message; it is still delivered
+to every active session in the channel.
 
 Once a display name resolves, it is rendered as a distinct composer token and
 is no longer treated as an active mention query after a separator or subsequent
@@ -100,7 +100,8 @@ back to generic safe copy.
 The sidebar's accessible **Create agent** control opens the focused
 `CreateAgentDialog`. At the `<=680px` compact sidebar width it remains the
 first agent-user action before the agent avatars. Its local form collects a
-display name, persona instructions, and one fixed model choice:
+display name, public role summary, private persona instructions, and one fixed
+model choice:
 `gpt-5.6-luna`, `gpt-5.6-terra`, or `gpt-5.6-sol`; `gpt-5.6-terra` is the
 initial selection. The dialog has no Tauri import. It reports creation intent
 to the route, shows safe route-owned errors, resets when reopened, and blocks
@@ -131,8 +132,10 @@ An **Invite agent** control appears in each workspace-channel header (never a
 direct message). It opens a separate availability-gated dialog bound to that
 specific channel. The dialog has an agent-name filter and presents only
 existing, not-yet-invited agents beneath it. Selecting an agent creates its
-durable session without starting a turn; safe backend errors appear beside the
-agent list. Channel creation deliberately does not include invitation fields.
+membership, joined/bootstrap delivery, and queued session atomically; safe
+backend errors appear beside the agent list. The subsequent runtime wake occurs
+only after that transaction commits. Channel creation deliberately does not
+include invitation fields.
 
 Selecting an agent in the **Direct messages** sidebar either opens its existing
 private conversation or opens a focused setup dialog. The initial setup may
@@ -151,7 +154,8 @@ The composer has no separate target picker. Typing `@` opens an invited-agent
 suggestion menu, and choosing a suggestion inserts that agent's display-name
 mention into the draft. The submitted mentions determine the explicit target
 ID list; repeated mentions do not create duplicate jobs. A draft without a
-matching mention is an intentional human-only message.
+matching mention is an intentional unaddressed local-user message and still
+creates the normal all-participant delivery activity.
 
 Posting captures both the selected channel and the submitted draft before its
 asynchronous command begins. The response clears the draft and reloads the
@@ -165,11 +169,14 @@ notifications update the in-memory status immediately, while transcript
 lifecycle events provide a compact historical fallback. A retry control is
 shown only when the job is `failed` or `interrupted` **and** its durable session
 is `failed`; this prevents the UI from offering retries for queued, starting,
-running, or completed jobs. A successful retry replaces the remembered job and
-session states with the command response, clears that session's transient
-output, and reconciles the canonical transcript. Terminal lifecycle/job events
-discard only their session's transient partial output after their scheduled
-canonical transcript reconciliation applies. Routine
+running, or completed jobs. A retry can still return the safe conflict error
+when that session already has a queued follow-up delivery; that current durable
+queue limitation is surfaced as the route-owned retry error. A successful retry
+replaces the remembered job and session states with the command response,
+clears that session's transient output, and reconciles the canonical
+transcript. Terminal lifecycle/job events discard only their session's
+transient partial output after their scheduled canonical transcript
+reconciliation applies. Routine
 same-channel transcript reconciliations retain live output for other active
 sessions, while switching channels, reconnecting, and loading a new workspace
 context clear all transient output.
@@ -183,3 +190,12 @@ context clear all transient output.
 - [Definitions](./definitions.md) - Shared durable channel and agent terms.
 - [Workspace channel deletion](./workspace-channel-deletion.md) - Permanent
   workspace-channel removal boundaries and frontend behavior.
+
+## Asynchronous delivery reconciliation
+
+The frontend mirrors delivery high-water fields, reason sets, quiet-window
+deadlines, bootstrap boundaries, and both session cursors. A queued job remains
+visible during its one-second debounce window. Durable membership and lifecycle
+events are reconciliation hints only: transcript rendering remains limited to
+canonical message events, and terminal reconciliation clears transient output
+without manufacturing a persistent message for silent or suppressed outcomes.

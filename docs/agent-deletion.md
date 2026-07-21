@@ -42,3 +42,12 @@ message for that agent, and reloads canonical workspace navigation.
   reconciliation and stale-response protections.
 - [Typed Tauri commands and live-event delivery](./tauri-command-events.md) -
   The frontend command boundary.
+
+## Membership activity
+
+When the profile has no active work, deactivation appends a `member_left` event
+for every affected channel, increments its participant-directory version, and
+coalesces roster-refresh deliveries for remaining active agents. The command
+publishes those committed records and wakes only the recipients after commit.
+The deactivated profile stays in immutable history but is excluded from future
+recipient snapshots and public participant reads.
