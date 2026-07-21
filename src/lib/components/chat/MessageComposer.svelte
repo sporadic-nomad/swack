@@ -3,6 +3,11 @@
   import { tick } from "svelte";
   import type { ChannelMemberSummary } from "$lib/tauri-client";
   import { colorFor, initials } from "./chat-ui";
+  import {
+    isTextFormatActive,
+    toggleTextFormat,
+    type TextFormat
+  } from "./message-formatting";
 
   type MentionTrigger = {
     start: number;
@@ -45,10 +50,12 @@
   // local UI concerns. The route receives only a submitted, resolved request.
   let draft = $state("");
   let draftCursor = $state(0);
+  let draftSelectionEnd = $state(0);
   let mentionSelectionIndex = $state(0);
   let composerTextarea = $state<HTMLTextAreaElement | undefined>(undefined);
   let composerScrollTop = $state(0);
   let showEmojiPicker = $state(false);
+  let showFormattingToolbar = $state(true);
 
   const quickEmojis = ["🙂", "👍", "🎯", "💡", "✅", "👀"];
   // Only an explicit suggestion selection creates an address. The visible
@@ -161,6 +168,7 @@
 
   function updateDraftCursor(textarea: HTMLTextAreaElement) {
     draftCursor = textarea.selectionStart;
+    draftSelectionEnd = textarea.selectionEnd;
     mentionSelectionIndex = 0;
   }
 
@@ -168,21 +176,52 @@
     composerScrollTop = textarea.scrollTop;
   }
 
+  async function restoreDraftSelection(selectionStart: number, selectionEnd = selectionStart) {
+    draftCursor = selectionStart;
+    draftSelectionEnd = selectionEnd;
+    await tick();
+    composerTextarea?.focus();
+    composerTextarea?.setSelectionRange(selectionStart, selectionEnd);
+    if (composerTextarea) updateComposerScroll(composerTextarea);
+  }
+
   async function insertDraftText(text: string) {
     if (!canSend) return;
 
     const selectionStart = composerTextarea?.selectionStart ?? draftCursor;
-    const selectionEnd = composerTextarea?.selectionEnd ?? draftCursor;
+    const selectionEnd = composerTextarea?.selectionEnd ?? draftSelectionEnd;
     const nextCursor = selectionStart + text.length;
-    draft = `${draft.slice(0, selectionStart)}${text}${draft.slice(selectionEnd)}`;
+    const nextDraft = `${draft.slice(0, selectionStart)}${text}${draft.slice(selectionEnd)}`;
+    resolvedAddresses = adjustedAddressesForDraft(nextDraft);
+    draft = nextDraft;
     draftCursor = nextCursor;
     mentionSelectionIndex = 0;
 
     // Keep toolbar actions in the editor so a mention or emoji flows naturally
     // into the surrounding draft instead of stealing the user's typing focus.
-    await tick();
-    composerTextarea?.focus();
-    composerTextarea?.setSelectionRange(nextCursor, nextCursor);
+    await restoreDraftSelection(nextCursor);
+  }
+
+  async function applyTextFormat(format: TextFormat) {
+    if (!canSend) return;
+
+    const selectionStart = composerTextarea?.selectionStart ?? draftCursor;
+    const selectionEnd = composerTextarea?.selectionEnd ?? draftSelectionEnd;
+    const formattedDraft = toggleTextFormat(draft, selectionStart, selectionEnd, format);
+    resolvedAddresses = adjustedAddressesForDraft(formattedDraft.text);
+    draft = formattedDraft.text;
+    draftCursor = formattedDraft.selectionEnd;
+    mentionSelectionIndex = 0;
+    await restoreDraftSelection(formattedDraft.selectionStart, formattedDraft.selectionEnd);
+  }
+
+  function isFormatActive(format: TextFormat): boolean {
+    return isTextFormatActive(
+      draft,
+      draftCursor,
+      draftSelectionEnd,
+      format
+    );
   }
 
   async function startMention() {
@@ -213,10 +252,7 @@
     mentionSelectionIndex = 0;
 
     // The textarea must render the new draft before selection can be restored.
-    await tick();
-    composerTextarea?.focus();
-    composerTextarea?.setSelectionRange(nextCursor, nextCursor);
-    if (composerTextarea) updateComposerScroll(composerTextarea);
+    await restoreDraftSelection(nextCursor);
   }
 
   async function sendMessage() {
@@ -233,6 +269,7 @@
     if (shouldClearDraft && draft === submittedDraft) {
       draft = "";
       draftCursor = 0;
+      draftSelectionEnd = 0;
       composerScrollTop = 0;
       resolvedAddresses = [];
       await tick();
@@ -245,6 +282,23 @@
       event.preventDefault();
       showEmojiPicker = false;
       return;
+    }
+
+    if ((event.metaKey || event.ctrlKey) && !event.altKey) {
+      const format = event.key.toLocaleLowerCase() === "b"
+        ? "bold"
+        : event.key.toLocaleLowerCase() === "i"
+          ? "italic"
+          : event.key.toLocaleLowerCase() === "u"
+            ? "underline"
+            : event.shiftKey && event.key.toLocaleLowerCase() === "x"
+              ? "strikethrough"
+              : null;
+      if (format) {
+        event.preventDefault();
+        void applyTextFormat(format);
+        return;
+      }
     }
 
     const selectedMention = mentionSuggestions[Math.min(mentionSelectionIndex, mentionSuggestions.length - 1)];
@@ -277,14 +331,15 @@
   <!-- Editable draft with Slack-like utility and dispatch controls. -->
   <div class="composer-container">
     <div class="composer" class:disabled={!canSend}>
-      <!-- Rich-text storage is not part of the V1 message contract. Keep the
-           limited toolbar visible so the future formatting surface has a home. -->
-      <div class="composer-format-toolbar" role="toolbar" aria-label="Unavailable rich-text formatting actions">
-        <span title="Rich-text editing is unavailable in this V1 prototype"><button class="format-action format-bold" aria-label="Bold is unavailable" disabled>B</button></span>
-        <span title="Rich-text editing is unavailable in this V1 prototype"><button class="format-action format-italic" aria-label="Italic is unavailable" disabled>I</button></span>
-        <span title="Rich-text editing is unavailable in this V1 prototype"><button class="format-action format-underline" aria-label="Underline is unavailable" disabled>U</button></span>
-        <span title="Rich-text editing is unavailable in this V1 prototype"><button class="format-action format-strikethrough" aria-label="Strikethrough is unavailable" disabled>S</button></span>
-      </div>
+      {#if showFormattingToolbar}
+        <!-- Formatting is stored as portable text markers and rendered safely in the transcript. -->
+        <div class="composer-format-toolbar" role="toolbar" aria-label="Format message">
+          <button type="button" class="format-action format-bold" onclick={() => void applyTextFormat("bold")} onmousedown={(event) => event.preventDefault()} aria-label="Bold" aria-pressed={isFormatActive("bold")} disabled={!canSend} title="Bold (⌘B)">B</button>
+          <button type="button" class="format-action format-italic" onclick={() => void applyTextFormat("italic")} onmousedown={(event) => event.preventDefault()} aria-label="Italic" aria-pressed={isFormatActive("italic")} disabled={!canSend} title="Italic (⌘I)">I</button>
+          <button type="button" class="format-action format-underline" onclick={() => void applyTextFormat("underline")} onmousedown={(event) => event.preventDefault()} aria-label="Underline" aria-pressed={isFormatActive("underline")} disabled={!canSend} title="Underline (⌘U)">U</button>
+          <button type="button" class="format-action format-strikethrough" onclick={() => void applyTextFormat("strikethrough")} onmousedown={(event) => event.preventDefault()} aria-label="Strikethrough" aria-pressed={isFormatActive("strikethrough")} disabled={!canSend} title="Strikethrough (⌘⇧X)">S</button>
+        </div>
+      {/if}
       <div class="composer-input-layer">
         {#if hasResolvedAddresses}
           <!-- The textarea remains the accessible editor; this layer only paints resolved tokens. -->
@@ -320,11 +375,15 @@
               <Plus aria-hidden="true" />
             </button>
           </span>
-          <span title="Rich-text editing is unavailable in this V1 prototype">
-            <button class="formatting-button" aria-label="Rich-text editing is unavailable in this V1 prototype" disabled>
-              <span aria-hidden="true">Aa</span>
-            </button>
-          </span>
+          <button
+            type="button"
+            class="formatting-button"
+            onclick={() => showFormattingToolbar = !showFormattingToolbar}
+            disabled={!canSend}
+            aria-label={showFormattingToolbar ? "Hide formatting toolbar" : "Show formatting toolbar"}
+            aria-expanded={showFormattingToolbar}
+            title={showFormattingToolbar ? "Hide formatting toolbar" : "Show formatting toolbar"}
+          ><span aria-hidden="true">Aa</span></button>
           <button
             class="composer-icon-button"
             onclick={() => showEmojiPicker = !showEmojiPicker}

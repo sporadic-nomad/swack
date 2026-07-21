@@ -9,6 +9,7 @@
     CodexAvailability
   } from "$lib/tauri-client";
   import { colorFor, formatTime, initials } from "./chat-ui";
+  import { richTextSegments, type RichTextSegment } from "./message-formatting";
 
   type Props = {
     appError: AppError | null;
@@ -81,32 +82,36 @@
     return activeMembers.find(({ agent_session_id }) => agent_session_id === sessionId)?.agent_user.display_name ?? "Agent";
   }
 
-  type TextSegment = { text: string; isAddressed: boolean };
+  type TextSegment = RichTextSegment & { isAddressed: boolean };
+
+  function formattedSegments(text: string, isAddressed: boolean): TextSegment[] {
+    return richTextSegments(text).map((segment) => ({ ...segment, isAddressed }));
+  }
 
   // Highlight only IDs that arrived in canonical durable metadata. The visible
   // text is used solely to locate that already-authorized display name; typing
   // a lookalike `@name` can never create an addressed state in the UI.
   function messageSegments(event: ChannelEvent): TextSegment[] {
     if (event.type !== "message" || event.addressed_agent_user_ids.length === 0) {
-      return [{ text: event.type === "message" ? event.text : "", isAddressed: false }];
+      return formattedSegments(event.type === "message" ? event.text : "", false);
     }
     const names = event.addressed_agent_user_ids
       .map((agentUserId) => historicalAgentFor(agentUserId)?.display_name)
       .filter((name): name is string => Boolean(name))
       .sort((left, right) => right.length - left.length);
-    if (names.length === 0) return [{ text: event.text, isAddressed: false }];
+    if (names.length === 0) return formattedSegments(event.text, false);
 
     const expression = new RegExp(`@(?:${names.map(escapeRegex).join("|")})(?![\\p{L}\\p{N}_])`, "gu");
     const segments: TextSegment[] = [];
     let offset = 0;
     for (const match of event.text.matchAll(expression)) {
       const index = match.index ?? 0;
-      if (index > offset) segments.push({ text: event.text.slice(offset, index), isAddressed: false });
-      segments.push({ text: match[0], isAddressed: true });
+      if (index > offset) segments.push(...formattedSegments(event.text.slice(offset, index), false));
+      segments.push(...formattedSegments(match[0], true));
       offset = index + match[0].length;
     }
-    if (offset < event.text.length) segments.push({ text: event.text.slice(offset), isAddressed: false });
-    return segments.length > 0 ? segments : [{ text: event.text, isAddressed: false }];
+    if (offset < event.text.length) segments.push(...formattedSegments(event.text.slice(offset), false));
+    return segments.length > 0 ? segments : formattedSegments(event.text, false);
   }
 
   function escapeRegex(value: string): string {
@@ -181,7 +186,7 @@
           <span class="avatar message-avatar" style={`--avatar: ${colorFor(event.author_agent_user_id ?? event.author_type)}`}>{initials(displayAuthor(event))}</span>
           <div class="message-content">
             <div class="message-meta"><strong>{displayAuthor(event)}</strong><time>{formatTime(event.created_at)}</time></div>
-            <p>{#each messageSegments(event) as segment, index (`${index}-${segment.text}`)}<span class:mention-token={segment.isAddressed}>{segment.text}</span>{/each}</p>
+            <p>{#each messageSegments(event) as segment, index (`${index}-${segment.text}`)}<span class:mention-token={segment.isAddressed} class:message-bold={segment.bold} class:message-italic={segment.italic} class:message-underline={segment.underline} class:message-strikethrough={segment.strikethrough}>{segment.text}</span>{/each}</p>
           </div>
         </article>
       {/each}
@@ -192,7 +197,7 @@
         <span class="avatar message-avatar" style={`--avatar: ${colorFor(sessionId)}`}>{initials(sessionName(sessionId))}</span>
         <div class="message-content">
           <div class="message-meta"><strong>{sessionName(sessionId)}</strong><time>Live output</time></div>
-          <p>{delta}</p>
+          <p>{#each richTextSegments(delta) as segment, index (`${index}-${segment.text}`)}<span class:message-bold={segment.bold} class:message-italic={segment.italic} class:message-underline={segment.underline} class:message-strikethrough={segment.strikethrough}>{segment.text}</span>{/each}</p>
         </div>
       </article>
     {/each}
