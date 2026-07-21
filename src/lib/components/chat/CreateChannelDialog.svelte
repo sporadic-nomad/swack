@@ -153,7 +153,7 @@
         {isPickingDirectory ? "Opening…" : "Choose folder"}
       </button>
     </div>
-    <p class="form-copy" id="create-channel-working-directory-note">Leave blank and Swack creates a working folder for this channel. A provided directory must exist and is Codex's working context, not a sandbox or security boundary.</p>
+    <p class="form-hint" id="create-channel-working-directory-note">Leave blank and Swack creates a working folder for this channel. A provided directory must exist and is Codex's working context, not a sandbox or security boundary.</p>
 
     {#if createChannelError}<p class="form-error" role="alert">{createChannelError.message}</p>{/if}
     <button class="form-submit" type="submit" disabled={!codexAvailable || isSaving}>

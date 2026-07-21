@@ -193,7 +193,7 @@
     >
       {isLoadingInstructions ? "Loading instructions…" : "Load instructions from file"}
     </button>
-    <p class="form-copy">Choose a Markdown or text file to replace the instructions above.</p>
+    <p class="form-hint">Choose a Markdown or text file to replace the instructions above.</p>
 
     {#if createAgentError}<p class="form-error" role="alert">{createAgentError.message}</p>{/if}
     <button class="form-submit" type="submit" disabled={isFormBusy}>

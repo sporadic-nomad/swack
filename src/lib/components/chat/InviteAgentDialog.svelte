@@ -95,9 +95,10 @@
       bind:value={nameFilter}
       oninput={onClearInviteError}
       disabled={isSaving}
-      placeholder="Filter available agents"
       autocomplete="off"
+      aria-describedby="channel-invite-name-hint"
     />
+    <p class="form-hint" id="channel-invite-name-hint">Start typing to filter available agents.</p>
 
     {#if availableInvitees.length === 0}
       <p class="invite-agent-empty">All existing agents are already in this channel.</p>
