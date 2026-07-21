@@ -122,7 +122,8 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 /* Native dialogs move into the browser's top layer when `showModal()` runs.
    Give them explicit viewport positioning: relative positioning can leave a
    top-layer dialog at its former document position in desktop webviews. */
-.invite-agent-dialog, .create-agent-dialog, .edit-agent-instructions-dialog, .create-channel-dialog, .delete-agent-dialog, .delete-channel-dialog { position: fixed; inset: 50% auto auto 50%; width: min(480px, calc(100vw - 40px)); max-height: calc(100dvh - 48px); margin: 0; overflow: auto; border: 1px solid #e4dce8; border-radius: 10px; padding: 20px; transform: translate(-50%, -50%); color: #24232b; background: #fcfbfd; box-shadow: 0 18px 60px rgba(31, 18, 41, .26); }
+.invite-agent-dialog, .create-agent-dialog, .edit-agent-instructions-dialog, .create-channel-dialog, .delete-agent-dialog, .delete-channel-dialog { position: fixed; inset: 50% auto auto 50%; width: min(480px, calc(100vw - 40px)); max-height: calc(100dvh - 48px); margin: 0; overflow: auto; border: 1px solid #e4dce8; border-radius: 10px; outline: none; padding: 20px; transform: translate(-50%, -50%); color: #24232b; background: #fcfbfd; box-shadow: 0 18px 60px rgba(31, 18, 41, .26); }
+.edit-agent-instructions-dialog { display: flex; min-height: 340px; flex-direction: column; }
 .invite-agent-dialog::backdrop, .create-agent-dialog::backdrop, .edit-agent-instructions-dialog::backdrop, .create-channel-dialog::backdrop, .delete-agent-dialog::backdrop, .delete-channel-dialog::backdrop { background: rgba(34, 21, 43, .48); }
 .delete-confirmation-backdrop { position: fixed; z-index: 20; inset: 0; background: rgba(34, 21, 43, .48); }
 .create-agent-form, .edit-agent-instructions-form, .create-channel-form { position: relative; }
@@ -141,6 +142,8 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 /* The channel setup controls are independent; reserve the bordered group for
    the scrollable initial-agent list instead of wrapping the whole form. */
 .create-channel-form { border: 0; border-radius: 0; padding: 0; background: transparent; }
+.edit-agent-instructions-form { display: flex; flex: 1; flex-direction: column; gap: 7px; }
+.edit-agent-instructions-form .form-submit { align-self: flex-end; margin-top: auto; }
 .direct-message-form { position: relative; }
 .setup-form h3 { margin: 0; color: #423947; font-size: 13px; }
 /* Form labels identify a control; supporting copy stays quieter in both size and weight. */
@@ -155,6 +158,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .instructions-file-picker:focus-visible { outline: 2px solid rgba(111,72,135,.35); outline-offset: 1px; }
 .instructions-file-picker:disabled { cursor: not-allowed; color: #98929c; background: #f7f5f8; }
 .form-textarea { min-height: 72px; height: 72px; resize: vertical; }
+.edit-agent-instructions-dialog .form-textarea { min-height: 112px; height: 112px; }
 .form-error { margin: 0; color: #a23d43; font-size: 12px; line-height: 1.4; }
 .form-submit { justify-self: start; min-height: 40px; border-radius: 6px; padding: 9px 14px; color: #fff; background: #4a895c; font-size: 13px; font-weight: 700; }
 .form-submit:hover:not(:disabled) { background: #39764c; }

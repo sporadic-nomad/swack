@@ -91,11 +91,11 @@
     >×</button>
   </div>
 
-  <form class="setup-form edit-agent-instructions-form" onsubmit={(event) => { event.preventDefault(); void saveInstructions(); }}>
-    <label for="edit-agent-instructions-text">Agent instructions</label>
+  <form class="edit-agent-instructions-form" onsubmit={(event) => { event.preventDefault(); void saveInstructions(); }}>
     <textarea
       id="edit-agent-instructions-text"
       class="form-textarea"
+      aria-label="Agent instructions"
       bind:value={draft}
       oninput={onClearError}
       disabled={isBusy}

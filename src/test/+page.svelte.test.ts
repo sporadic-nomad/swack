@@ -237,7 +237,7 @@ describe("the workspace route", () => {
 
     await fireEvent.click(await screen.findByRole("button", { name: "Edit Atlas instructions" }));
     const dialog = await screen.findByRole("dialog", { name: "Edit Atlas instructions" });
-    const instructions = await screen.findByLabelText("Agent instructions") as HTMLTextAreaElement;
+    const instructions = await screen.findByRole("textbox", { name: "Agent instructions" }) as HTMLTextAreaElement;
     expect(instructions.value).toBe("Review changes carefully.");
 
     await fireEvent.input(instructions, { target: { value: "Focus on tests first." } });
