@@ -21,16 +21,13 @@ describe("MembersPanel", () => {
           session_status: "idle"
         }],
         sessions: {},
-        visibleJobs: [],
-        retryErrors: {},
-        retryingJobIds: [],
-        codexAvailable: true,
-        onClose: vi.fn(),
-        onRetryJob: vi.fn()
+        onClose: vi.fn()
       }
     });
 
     expect(screen.getByText("Architecture reviewer")).toBeTruthy();
     expect(screen.queryByText("Keep this private.")).toBeNull();
+    expect(screen.queryByText(/recent jobs/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
 });

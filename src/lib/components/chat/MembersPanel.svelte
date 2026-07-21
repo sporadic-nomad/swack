@@ -1,51 +1,22 @@
 <script lang="ts">
   import { Search, X } from "@lucide/svelte";
-  import type { AgentSession, AppError, ChannelMemberSummary } from "$lib/tauri-client";
-  import type { JobDisplay } from "./chat-types";
+  import type { AgentSession, ChannelMemberSummary } from "$lib/tauri-client";
   import { colorFor, initials } from "./chat-ui";
 
   type Props = {
     activeMembers: ChannelMemberSummary[];
     sessions: Record<string, AgentSession>;
-    visibleJobs: JobDisplay[];
-    retryErrors: Record<string, AppError>;
-    retryingJobIds: string[];
-    codexAvailable: boolean;
     onClose: () => void;
-    onRetryJob: (job: JobDisplay) => void;
   };
 
   let {
     activeMembers,
     sessions,
-    visibleJobs,
-    retryErrors,
-    retryingJobIds,
-    codexAvailable,
-    onClose,
-    onRetryJob
+    onClose
   }: Props = $props();
 
   function statusCopy(member: ChannelMemberSummary): string {
     return sessions[member.agent_session_id]?.status ?? member.session_status;
-  }
-
-  function statusLabel(status: string): string {
-    return status.replaceAll("_", " ");
-  }
-
-  function jobName(job: JobDisplay): string {
-    return activeMembers.find(({ agent_session_id }) => agent_session_id === job.agentSessionId)?.agent_user.display_name ?? "Agent";
-  }
-
-  function canRetryJob(job: JobDisplay): boolean {
-    // A retry is valid only when both durable records agree that the prior turn
-    // failed. This avoids offering retries for stale or still-running jobs.
-    const session = sessions[job.agentSessionId];
-    return codexAvailable
-      && session?.status === "failed"
-      && (job.status === "failed" || job.status === "interrupted")
-      && !retryingJobIds.includes(job.id);
   }
 </script>
 
@@ -64,27 +35,6 @@
       </div>
     {:else}
       <p class="empty-transcript">No agents invited.</p>
-    {/each}
-  </div>
-  <p class="members-label">RECENT JOBS — {visibleJobs.length}</p>
-  <!-- Job summaries combine transcript fallbacks with live job updates. -->
-  <div class="job-list" aria-label="Recent agent job statuses">
-    {#each visibleJobs as job (job.id)}
-      <div class="job-row">
-        <div>
-          <strong>{jobName(job)}</strong>
-          <small>Job {statusLabel(job.status)}{job.attemptCount === null ? "" : ` · attempt ${job.attemptCount}`}</small>
-          {#if job.failure}<small class="job-failure">{job.failure.message}</small>{/if}
-          {#if retryErrors[job.id]}<small class="job-failure" role="alert">{retryErrors[job.id].message}</small>{/if}
-        </div>
-        {#if canRetryJob(job)}
-          <button class="retry-job" onclick={() => onRetryJob(job)}>Retry</button>
-        {:else if retryingJobIds.includes(job.id)}
-          <span class="retrying-job">Retrying…</span>
-        {/if}
-      </div>
-    {:else}
-      <p class="empty-transcript">No recent jobs for this channel.</p>
     {/each}
   </div>
 </aside>

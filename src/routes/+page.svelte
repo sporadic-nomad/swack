@@ -31,7 +31,7 @@
   import MessageComposer from "$lib/components/chat/MessageComposer.svelte";
   import InviteAgentDialog from "$lib/components/chat/InviteAgentDialog.svelte";
   import WelcomeScreen from "$lib/components/chat/WelcomeScreen.svelte";
-  import type { JobDisplay } from "$lib/components/chat/chat-types";
+  import type { JobActivity } from "$lib/components/chat/chat-types";
 
   // This route is the UI coordinator: it owns Tauri calls, canonical durable
   // state, and event reconciliation. Child components render typed inputs and
@@ -74,9 +74,7 @@
   let createChannelError = $state<AppError | null>(null);
   let deleteChannelError = $state<AppError | null>(null);
   let inviteError = $state<AppError | null>(null);
-  let retryErrors = $state<Record<string, AppError>>({});
-  let knownJobs = $state<Record<string, JobDisplay>>({});
-  let retryingJobIds = $state<string[]>([]);
+  let knownJobs = $state<Record<string, JobActivity>>({});
 
   // Route-local presentation and request state. None of this is durable.
   let showMembers = $state(true);
@@ -150,8 +148,8 @@
     ))
     : []
   );
-  let visibleJobs = $derived(
-    Object.values({ ...knownJobs, ...jobsFromTranscript(transcript) })
+  let activityJobs = $derived(
+    Object.values({ ...knownJobs, ...jobActivitiesFromTranscript(transcript) })
       .filter((job) => activeMembers.some(({ agent_session_id }) => agent_session_id === job.agentSessionId))
       .sort((left, right) => right.deliveryThroughSeq - left.deliveryThroughSeq)
   );
@@ -159,25 +157,23 @@
   // keep it visible until the agent reaches a terminal durable outcome.
   let workingAgentSessionIds = $derived([
     ...new Set(
-      visibleJobs
+      activityJobs
         .filter(({ status }) => status === "queued" || status === "starting" || status === "running")
         .map(({ agentSessionId }) => agentSessionId)
     )
   ]);
 
-  function jobDisplayFromJob(job: AgentJob): JobDisplay {
+  function jobActivityFromJob(job: AgentJob): JobActivity {
     return {
       id: job.id,
       agentSessionId: job.agent_session_id,
       deliveryThroughSeq: job.delivery_through_seq,
-      status: job.status,
-      failure: job.failure,
-      attemptCount: job.attempt_count
+      status: job.status
     };
   }
 
   // Lifecycle events are a compact fallback when a live job notification was missed.
-  function jobDisplayFromEvent(event: ChannelEvent): JobDisplay | null {
+  function jobActivityFromEvent(event: ChannelEvent): JobActivity | null {
     switch (event.type) {
       case "turn_started":
       case "session_rebuilt":
@@ -185,53 +181,45 @@
           id: event.agent_job_id,
           agentSessionId: event.agent_session_id,
           deliveryThroughSeq: event.delivery_through_seq,
-          status: "running",
-          failure: null,
-          attemptCount: null
+          status: "running"
         };
       case "turn_finished":
         return {
           id: event.agent_job_id,
           agentSessionId: event.agent_session_id,
           deliveryThroughSeq: event.delivery_through_seq,
-          status: "completed",
-          failure: null,
-          attemptCount: null
+          status: "completed"
         };
       case "turn_failed":
         return {
           id: event.agent_job_id,
           agentSessionId: event.agent_session_id,
           deliveryThroughSeq: event.delivery_through_seq,
-          status: "failed",
-          failure: event.failure,
-          attemptCount: null
+          status: "failed"
         };
       case "turn_interrupted":
         return {
           id: event.agent_job_id,
           agentSessionId: event.agent_session_id,
           deliveryThroughSeq: event.delivery_through_seq,
-          status: "interrupted",
-          failure: { code: "interrupted", message: "The turn was interrupted." },
-          attemptCount: null
+          status: "interrupted"
         };
       default:
         return null;
     }
   }
 
-  function jobsFromTranscript(events: ChannelEvent[]): Record<string, JobDisplay> {
-    const jobs: Record<string, JobDisplay> = {};
+  function jobActivitiesFromTranscript(events: ChannelEvent[]): Record<string, JobActivity> {
+    const jobs: Record<string, JobActivity> = {};
     for (const event of events) {
-      const job = jobDisplayFromEvent(event);
+      const job = jobActivityFromEvent(event);
       if (job) jobs[job.id] = job;
     }
     return jobs;
   }
 
   function reconcileKnownJobs(events: ChannelEvent[], currentSessions: Record<string, AgentSession>) {
-    const canonicalJobs = jobsFromTranscript(events);
+    const canonicalJobs = jobActivitiesFromTranscript(events);
     // Keep transient queued/running notifications only while the session is
     // active and no durable lifecycle entry supersedes them. A full transcript
     // read is canonical, so a missed terminal event cannot leave a cached job
@@ -247,25 +235,6 @@
       })
     );
     knownJobs = { ...retainedJobs, ...canonicalJobs };
-  }
-
-  function canRetryJob(job: JobDisplay): boolean {
-    const session = sessions[job.agentSessionId];
-    return codexAvailable
-      && session?.status === "failed"
-      && (job.status === "failed" || job.status === "interrupted")
-      && !retryingJobIds.includes(job.id);
-  }
-
-  function clearAgentOutputForSession(sessionId: string) {
-    if (sessionId in agentOutput) {
-      const { [sessionId]: _discarded, ...remainingOutput } = agentOutput;
-      agentOutput = remainingOutput;
-    }
-    if (sessionId in pendingAgentOutputClearGenerations) {
-      const { [sessionId]: _discarded, ...remainingClearGenerations } = pendingAgentOutputClearGenerations;
-      pendingAgentOutputClearGenerations = remainingClearGenerations;
-    }
   }
 
   function clearAllAgentOutput() {
@@ -421,8 +390,6 @@
     sessions = {};
     clearAllAgentOutput();
     knownJobs = {};
-    retryErrors = {};
-    retryingJobIds = [];
     inviteError = null;
     showInviteAgentDialog = false;
     inviteDialogChannelId = null;
@@ -516,8 +483,6 @@
     sessions = {};
     clearAllAgentOutput();
     knownJobs = {};
-    retryErrors = {};
-    retryingJobIds = [];
     inviteError = null;
     hasLoadedChannelDetails = false;
     olderTranscriptCursor = null;
@@ -812,7 +777,7 @@
 
       knownJobs = {
         ...knownJobs,
-        ...Object.fromEntries(response.jobs.map((job) => [job.id, jobDisplayFromJob(job)]))
+        ...Object.fromEntries(response.jobs.map((job) => [job.id, jobActivityFromJob(job)]))
       };
       await loadActiveChannel(requestChannelId);
       if (selectedChannelId !== requestChannelId) return false;
@@ -827,24 +792,6 @@
       return false;
     } finally {
       postingChannelIds = postingChannelIds.filter((channelId) => channelId !== requestChannelId);
-    }
-  }
-
-  async function retryAgentJob(job: JobDisplay) {
-    if (!canRetryJob(job)) return;
-
-    retryingJobIds = [...retryingJobIds, job.id];
-    retryErrors = Object.fromEntries(Object.entries(retryErrors).filter(([jobId]) => jobId !== job.id));
-    try {
-      const response = await tauriClient.retryAgentJob({ job_id: job.id });
-      knownJobs = { ...knownJobs, [response.job.id]: jobDisplayFromJob(response.job) };
-      sessions = { ...sessions, [response.session.id]: response.session };
-      clearAgentOutputForSession(response.session.id);
-      if (selectedChannelId === response.session.channel_id) await loadActiveChannel(response.session.channel_id);
-    } catch (error) {
-      retryErrors = { ...retryErrors, [job.id]: toSafeAppError(error) };
-    } finally {
-      retryingJobIds = retryingJobIds.filter((jobId) => jobId !== job.id);
     }
   }
 
@@ -1007,12 +954,12 @@
       // notification was missed. Remember its terminal state so an older
       // queued update cannot keep the activity indicator alive after the
       // canonical reconciliation completes.
-      const lifecycleJob = jobDisplayFromEvent(event.payload.event);
+      const lifecycleJob = jobActivityFromEvent(event.payload.event);
       if (lifecycleJob) knownJobs = { ...knownJobs, [lifecycleJob.id]: lifecycleJob };
       const completedSessionId = terminalSessionId(event.payload.event);
       if (completedSessionId) clearAgentOutputAfterReconciliation(completedSessionId);
     } else if (event.name === "agent-job-updated") {
-      const job = jobDisplayFromJob(event.payload.job);
+      const job = jobActivityFromJob(event.payload.job);
       knownJobs = { ...knownJobs, [job.id]: job };
       if (job.status === "completed" || job.status === "failed" || job.status === "interrupted") {
         clearAgentOutputAfterReconciliation(job.agentSessionId);
@@ -1158,16 +1105,11 @@
   {/if}
 
   {#if showMembers && selectedChannel}
-    <!-- Optional channel-member and recent-job side panel. -->
+    <!-- Optional channel-member side panel. -->
     <MembersPanel
       {activeMembers}
       {sessions}
-      {visibleJobs}
-      {retryErrors}
-      {retryingJobIds}
-      {codexAvailable}
       onClose={() => showMembers = false}
-      onRetryJob={(job) => void retryAgentJob(job)}
     />
   {/if}
 </main>

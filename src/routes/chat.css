@@ -221,15 +221,12 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .composer-format-toolbar button:focus-visible { outline: 2px solid #1264a3; outline-offset: 1px; }
 .format-bold, .format-italic, .format-underline, .format-strikethrough { font-family: "Slack-Lato", Lato, "Helvetica Neue", Arial, sans-serif; font-size: 20px; line-height: 1; }
 .format-bold { font-weight: 900; }.format-italic { font-family: Georgia, serif; font-style: italic; }.format-underline { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }.format-strikethrough { text-decoration: line-through; text-decoration-thickness: 1.5px; }
-.composer-input-layer { position: relative; height: 55px; overflow: hidden; }
-.composer-text-layer { position: absolute; z-index: 0; inset: 0; overflow: hidden; padding: 9px 15px 7px; color: #1d1c1d; font-family: "Slack-Lato", Lato, "Helvetica Neue", Arial, sans-serif; font-size: 15px; line-height: 22px; overflow-wrap: break-word; pointer-events: none; white-space: pre-wrap; }
+.composer-input-layer { position: relative; height: 55px; }
 .mention-token { border-radius: 3px; color: #1264a3; background: #d3e6f6; }
-.composer-input { position: relative; z-index: 1; display: block; width: 100%; height: 55px; resize: none; border: 0; outline: none; padding: 9px 15px 7px; color: #1d1c1d; background: #fff; font-family: "Slack-Lato", Lato, "Helvetica Neue", Arial, sans-serif; font-size: 15px; line-height: 22px; }
-.composer-input.mention-overlay { color: transparent; caret-color: #1d1c1d; background: transparent; }
-.composer-input.mention-overlay::selection { color: transparent; background: rgba(124, 159, 203, .32); }
-.composer-input:disabled { cursor: not-allowed; color: #96919a; background: #f8f7f9; }
-.composer-input::placeholder { color: #616061; opacity: 1; }
-.composer:focus-within .composer-input::placeholder { color: #868686; }
+.composer-input { display: block; width: 100%; height: 55px; overflow-y: auto; border: 0; outline: none; padding: 9px 15px 7px; color: #1d1c1d; background: #fff; font-family: "Slack-Lato", Lato, "Helvetica Neue", Arial, sans-serif; font-size: 15px; line-height: 22px; overflow-wrap: break-word; white-space: pre-wrap; }
+.composer-input:empty::before { content: attr(data-placeholder); color: #616061; pointer-events: none; }
+.composer:focus-within .composer-input:empty::before { color: #868686; }
+.composer-input[contenteditable="false"] { cursor: not-allowed; color: #96919a; background: #f8f7f9; }
 .composer-toolbar { display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 4px 12px 5px 14px; }
 .composer-left-tools, .composer-right-tools { display: flex; align-items: center; gap: 6px; }
 .composer-left-tools > span { display: flex; align-items: center; }
@@ -260,15 +257,6 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .members-panel header { display: flex; align-items: center; justify-content: space-between; margin: 0 5px 22px; }.members-panel h2 { margin: 0; font-size: 15px; letter-spacing: -.01em; }.members-panel header button { width: 23px; height: 23px; color: #79757e; background: transparent; font-size: 23px; font-weight: 300; line-height: 20px; }.members-panel header button:hover { color: #292630; }
 .member-search { display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 9px; border: 1px solid #dedbe2; border-radius: 6px; color: #94909a; }.member-search svg { width: 15px; height: 15px; }.member-search input { width: 100%; border: 0; outline: 0; color: #49454f; font-size: 12px; }.member-search input::placeholder { color: #a29ea6; }
 .members-label { margin: 25px 5px 10px; color: #98949d; font-size: 10px; font-weight: 750; letter-spacing: .04em; }.people-list { display: grid; gap: 3px; }.person { display: flex; align-items: center; width: 100%; min-height: 44px; padding: 5px; border-radius: 6px; background: transparent; text-align: left; }.person:hover { background: #f7f5f8; }.person-avatar { width: 31px; height: 31px; margin-right: 9px; font-size: 11px; }.person-copy { display: grid; gap: 2px; }.person-copy strong { color: #3a3740; font-size: 12px; font-weight: 700; }.person-copy small { color: #98949d; font-size: 10px; }.person .presence { border-color: #fff; }.person:hover .presence { border-color: #f7f5f8; }
-.job-list { display: grid; gap: 6px; }
-.job-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; border-radius: 6px; padding: 7px; background: #faf9fb; }
-.job-row > div { display: grid; gap: 2px; min-width: 0; }
-.job-row strong { color: #49414f; font-size: 11px; }
-.job-row small { color: #8a8490; font-size: 10px; line-height: 1.35; }
-.job-row .job-failure { color: #9c4a4f; }
-.retry-job { flex: none; border-radius: 4px; padding: 4px 6px; color: #633f77; background: #eee3f3; font-size: 10px; font-weight: 700; }
-.retry-job:hover { background: #e2d1ea; }
-.retrying-job { color: #77717d; font-size: 10px; }
 
 /* Responsive layout for all chat regions. */
 @media (max-width: 1000px) { .app-shell, .app-shell.members-open { grid-template-columns: 225px minmax(0, 1fr); }.sidebar-resize-handle { display: none; }.members-panel { position: absolute; z-index: 4; right: 0; top: 0; width: 268px; box-shadow: -8px 0 28px rgba(33,20,42,.12); }.messages-area { padding-right: 34px; padding-left: 34px; }.day-divider { margin-right: -34px; margin-left: -34px; } }

@@ -84,7 +84,7 @@ describe("the workspace route", () => {
     expect(screen.getByTestId("welcome-screen")).toBeTruthy();
     expect(screen.queryByTestId("chat-child-stub")).toBeNull();
     expect(screen.queryByTestId("transcript-events")).toBeNull();
-    expect(screen.queryByTestId("job-statuses")).toBeNull();
+    expect(screen.queryByTestId("working-agent-sessions")).toBeNull();
   });
 
   it("keeps the welcome screen selected after returning Home and refreshing", async () => {
@@ -243,7 +243,7 @@ describe("the workspace route", () => {
       name: "agent-job-updated",
       payload: { channel_id: channel.channel.id, job: queuedJob }
     });
-    await waitFor(() => expect(screen.getByTestId("job-statuses").textContent).toContain("job-1:queued"));
+    await waitFor(() => expect(screen.getByTestId("working-agent-sessions").textContent).toContain(session.id));
 
     onFrontendEvent?.({
       name: "agent-output",
@@ -254,7 +254,7 @@ describe("the workspace route", () => {
     // A no-reply or cap-suppressed completion emits only this durable terminal
     // boundary: it must replace the queued state without inventing a message.
     onFrontendEvent?.({ name: "channel-event-created", payload: { event: turnFinished } });
-    await waitFor(() => expect(screen.getByTestId("job-statuses").textContent).toContain("job-1:completed"));
+    await waitFor(() => expect(screen.getByTestId("working-agent-sessions").textContent).toBe(""));
     expect(screen.getByTestId("agent-output").textContent).toBe(agentMessage.text);
 
     await waitFor(() => expect(clientMocks.listChannelEvents).toHaveBeenCalledTimes(2));
@@ -266,7 +266,7 @@ describe("the workspace route", () => {
     await waitFor(() => {
       expect(screen.getByTestId("transcript-events").textContent).toBe(`${userMessage.id},${turnFinished.id}`);
       expect(screen.getByTestId("agent-output").textContent).toBe("");
-      expect(screen.getByTestId("job-statuses").textContent).toContain("job-1:completed");
+      expect(screen.getByTestId("working-agent-sessions").textContent).toBe("");
     });
   });
 
@@ -297,7 +297,7 @@ describe("the workspace route", () => {
       name: "agent-job-updated",
       payload: { channel_id: channel.channel.id, job: queuedJob }
     });
-    await waitFor(() => expect(screen.getByTestId("job-statuses").textContent).toContain("job-1:queued"));
+    await waitFor(() => expect(screen.getByTestId("working-agent-sessions").textContent).toContain(session.id));
 
     // The terminal notification is deliberately absent. The next canonical
     // transcript read must still replace the cached queued lifecycle state.
@@ -308,7 +308,7 @@ describe("the workspace route", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId("job-statuses").textContent).toContain("job-1:completed");
+      expect(screen.getByTestId("working-agent-sessions").textContent).toBe("");
     });
   });
 

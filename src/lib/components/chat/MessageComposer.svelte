@@ -4,8 +4,7 @@
   import type { ChannelMemberSummary } from "$lib/tauri-client";
   import { colorFor, initials } from "./chat-ui";
   import {
-    isTextFormatActive,
-    toggleTextFormat,
+    markerFor,
     type TextFormat
   } from "./message-formatting";
 
@@ -19,11 +18,6 @@
     start: number;
     end: number;
     agentUserId: string;
-  };
-
-  type DraftSegment = {
-    text: string;
-    isMention: boolean;
   };
 
   type Props = {
@@ -49,11 +43,12 @@
   // Draft and keyboard-navigation state belong here because they are purely
   // local UI concerns. The route receives only a submitted, resolved request.
   let draft = $state("");
+  let editorText = $state("");
   let draftCursor = $state(0);
   let draftSelectionEnd = $state(0);
+  let selectionRevision = $state(0);
   let mentionSelectionIndex = $state(0);
-  let composerTextarea = $state<HTMLTextAreaElement | undefined>(undefined);
-  let composerScrollTop = $state(0);
+  let composerEditor = $state<HTMLDivElement | undefined>(undefined);
   let showEmojiPicker = $state(false);
   let showFormattingToolbar = $state(true);
 
@@ -63,7 +58,7 @@
   let resolvedAddresses = $state<ResolvedAddress[]>([]);
 
   let canSend = $derived(canDispatch && (!isDirectMessage || Boolean(directMessageAgentUserId)));
-  let activeMention = $derived(isDirectMessage ? null : findMentionTrigger(draft, draftCursor, resolvedAddresses));
+  let activeMention = $derived(isDirectMessage ? null : findMentionTrigger(editorText, draftCursor, resolvedAddresses));
   let mentionSuggestions = $derived(
     activeMention
       ? activeMembers
@@ -72,9 +67,6 @@
         .slice(0, 6)
       : []
   );
-  let highlightedDraftSegments = $derived(draftSegments(draft, isDirectMessage ? [] : resolvedAddresses));
-  let hasResolvedAddresses = $derived(!isDirectMessage && resolvedAddresses.length > 0);
-
   function isMentionBoundary(character: string): boolean {
     return !character || !/[\p{L}\p{N}_]/u.test(character);
   }
@@ -101,43 +93,29 @@
     return { start: mentionStart, end: cursor, query };
   }
 
-  function draftSegments(text: string, addresses: ResolvedAddress[]): DraftSegment[] {
-    if (addresses.length === 0) return [{ text, isMention: false }];
-
-    const segments: DraftSegment[] = [];
-    let previousEnd = 0;
-    for (const address of addresses) {
-      if (address.start > previousEnd) segments.push({ text: text.slice(previousEnd, address.start), isMention: false });
-      segments.push({ text: text.slice(address.start, address.end), isMention: true });
-      previousEnd = address.end;
-    }
-    if (previousEnd < text.length) segments.push({ text: text.slice(previousEnd), isMention: false });
-    return segments;
-  }
-
   function sortAddresses(addresses: ResolvedAddress[]): ResolvedAddress[] {
     return [...addresses].sort((left, right) => left.start - right.start || left.end - right.end);
   }
 
-  function adjustedAddressesForDraft(nextDraft: string): ResolvedAddress[] {
+  function adjustedAddressesForText(nextText: string): ResolvedAddress[] {
     // Transform known address ranges through one text edit. Any edit that
     // touches a selected token invalidates it instead of guessing an ID from
     // the resulting display-name text.
     let sharedPrefixLength = 0;
     while (
-      sharedPrefixLength < draft.length
-      && sharedPrefixLength < nextDraft.length
-      && draft[sharedPrefixLength] === nextDraft[sharedPrefixLength]
+      sharedPrefixLength < editorText.length
+      && sharedPrefixLength < nextText.length
+      && editorText[sharedPrefixLength] === nextText[sharedPrefixLength]
     ) {
       sharedPrefixLength += 1;
     }
 
-    let previousSuffixStart = draft.length;
-    let nextSuffixStart = nextDraft.length;
+    let previousSuffixStart = editorText.length;
+    let nextSuffixStart = nextText.length;
     while (
       previousSuffixStart > sharedPrefixLength
       && nextSuffixStart > sharedPrefixLength
-      && draft[previousSuffixStart - 1] === nextDraft[nextSuffixStart - 1]
+      && editorText[previousSuffixStart - 1] === nextText[nextSuffixStart - 1]
     ) {
       previousSuffixStart -= 1;
       nextSuffixStart -= 1;
@@ -153,75 +131,255 @@
     });
   }
 
-  function handleDraftInput(textarea: HTMLTextAreaElement) {
-    const nextDraft = textarea.value;
-    resolvedAddresses = adjustedAddressesForDraft(nextDraft);
-    draft = nextDraft;
-    updateDraftCursor(textarea);
-  }
-
   function addressedAgentUserIdsForMessage(): string[] {
     // Preserve selected-address order and omit duplicates. Manually typed
     // lookalikes remain text-only, including ambiguous display names.
     return [...new Set(sortAddresses(resolvedAddresses).map(({ agentUserId }) => agentUserId))];
   }
 
-  function updateDraftCursor(textarea: HTMLTextAreaElement) {
-    draftCursor = textarea.selectionStart;
-    draftSelectionEnd = textarea.selectionEnd;
+  function updateEditorSelection() {
+    const selection = document.getSelection();
+    if (!composerEditor || !selection?.rangeCount || !composerEditor.contains(selection.anchorNode)) return;
+
+    const range = selection.getRangeAt(0);
+    const { start, end } = editorOffsetsForRange(range);
+    draftCursor = start;
+    draftSelectionEnd = end;
     mentionSelectionIndex = 0;
+    selectionRevision += 1;
   }
 
-  function updateComposerScroll(textarea: HTMLTextAreaElement) {
-    composerScrollTop = textarea.scrollTop;
+  function editorOffsetsForRange(range: Range): { start: number; end: number } {
+    if (!composerEditor) return { start: 0, end: 0 };
+    const startRange = document.createRange();
+    startRange.selectNodeContents(composerEditor);
+    startRange.setEnd(range.startContainer, range.startOffset);
+    const endRange = document.createRange();
+    endRange.selectNodeContents(composerEditor);
+    endRange.setEnd(range.endContainer, range.endOffset);
+    return {
+      start: editorTextForNode(startRange.cloneContents()).length,
+      end: editorTextForNode(endRange.cloneContents()).length
+    };
   }
 
-  async function restoreDraftSelection(selectionStart: number, selectionEnd = selectionStart) {
+  function editorTextForNode(node: Node): string {
+    if (node.nodeType === Node.TEXT_NODE) return (node.textContent ?? "").replaceAll("\u200B", "");
+    if (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return "";
+    if (node.nodeType === Node.ELEMENT_NODE && (node as Element).tagName === "BR") return "\n";
+
+    let text = "";
+    for (const child of node.childNodes) {
+      const childText = editorTextForNode(child);
+      const isBlock = child.nodeType === Node.ELEMENT_NODE
+        && /^(DIV|P|LI)$/.test((child as Element).tagName);
+      if (isBlock && text && !text.endsWith("\n")) text += "\n";
+      text += childText;
+    }
+    return text;
+  }
+
+  function serializedEditorNode(node: Node): string {
+    if (node.nodeType === Node.TEXT_NODE) return (node.textContent ?? "").replaceAll("\u200B", "");
+    if (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return "";
+    if (node.nodeType === Node.ELEMENT_NODE && (node as Element).tagName === "BR") return "\n";
+
+    let text = "";
+    for (const child of node.childNodes) {
+      const childText = serializedEditorNode(child);
+      const isBlock = child.nodeType === Node.ELEMENT_NODE
+        && /^(DIV|P|LI)$/.test((child as Element).tagName);
+      if (isBlock && text && !text.endsWith("\n")) text += "\n";
+      text += childText;
+    }
+
+    if (node.nodeType !== Node.ELEMENT_NODE) return text;
+    const tagName = (node as Element).tagName;
+    const format = tagName === "B" || tagName === "STRONG"
+      ? "bold"
+      : tagName === "I" || tagName === "EM"
+        ? "italic"
+        : tagName === "U"
+          ? "underline"
+          : tagName === "S" || tagName === "STRIKE" || tagName === "DEL"
+            ? "strikethrough"
+            : null;
+    return format ? `${markerFor(format)}${text}${markerFor(format)}` : text;
+  }
+
+  function pointForTextOffset(offset: number): { node: Node; offset: number } {
+    if (!composerEditor) throw new Error("The message editor is not mounted.");
+    const walker = document.createTreeWalker(composerEditor, NodeFilter.SHOW_TEXT);
+    let remaining = offset;
+    let current = walker.nextNode();
+    while (current) {
+      const rawText = current.textContent ?? "";
+      const text = rawText.replaceAll("\u200B", "");
+      if (remaining <= text.length) {
+        let visibleOffset = 0;
+        for (let index = 0; index < rawText.length; index += 1) {
+          if (visibleOffset === remaining) return { node: current, offset: index };
+          if (rawText[index] !== "\u200B") visibleOffset += 1;
+        }
+        return { node: current, offset: rawText.length };
+      }
+      remaining -= text.length;
+      current = walker.nextNode();
+    }
+    return { node: composerEditor, offset: composerEditor.childNodes.length };
+  }
+
+  function setEditorSelection(selectionStart: number, selectionEnd = selectionStart) {
+    if (!composerEditor) return;
+    const range = document.createRange();
+    const start = pointForTextOffset(selectionStart);
+    const end = pointForTextOffset(selectionEnd);
+    range.setStart(start.node, start.offset);
+    range.setEnd(end.node, end.offset);
+    const selection = document.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+  }
+
+  async function restoreEditorSelection(selectionStart: number, selectionEnd = selectionStart) {
     draftCursor = selectionStart;
     draftSelectionEnd = selectionEnd;
     await tick();
-    composerTextarea?.focus();
-    composerTextarea?.setSelectionRange(selectionStart, selectionEnd);
-    if (composerTextarea) updateComposerScroll(composerTextarea);
+    composerEditor?.focus();
+    setEditorSelection(selectionStart, selectionEnd);
+  }
+
+  function selectedEditorRange(): Range | null {
+    const selection = document.getSelection();
+    if (!composerEditor || !selection?.rangeCount || !composerEditor.contains(selection.anchorNode)) return null;
+    return selection.getRangeAt(0);
+  }
+
+  function replaceEditorRange(start: number, end: number, node: Node): void {
+    if (!composerEditor) return;
+    const range = document.createRange();
+    const rangeStart = pointForTextOffset(start);
+    const rangeEnd = pointForTextOffset(end);
+    range.setStart(rangeStart.node, rangeStart.offset);
+    range.setEnd(rangeEnd.node, rangeEnd.offset);
+    range.deleteContents();
+    range.insertNode(node);
+  }
+
+  function syncEditorState() {
+    if (!composerEditor) return;
+    const nextText = editorTextForNode(composerEditor);
+    resolvedAddresses = adjustedAddressesForText(nextText);
+    editorText = nextText;
+    draft = serializedEditorNode(composerEditor);
+    clearInvalidMentionTokens();
+    updateEditorSelection();
+  }
+
+  function clearInvalidMentionTokens() {
+    if (!composerEditor) return;
+    for (const token of composerEditor.querySelectorAll<HTMLElement>("[data-agent-user-id]")) {
+      const range = document.createRange();
+      range.selectNodeContents(composerEditor);
+      range.setEndBefore(token);
+      const start = editorTextForNode(range.cloneContents()).length;
+      const end = start + editorTextForNode(token).length;
+      const isResolved = resolvedAddresses.some((address) => address.agentUserId === token.dataset.agentUserId
+        && address.start === start && address.end === end);
+      if (!isResolved) {
+        token.classList.remove("mention-token");
+        delete token.dataset.agentUserId;
+      }
+    }
   }
 
   async function insertDraftText(text: string) {
     if (!canSend) return;
 
-    const selectionStart = composerTextarea?.selectionStart ?? draftCursor;
-    const selectionEnd = composerTextarea?.selectionEnd ?? draftSelectionEnd;
+    const selectionStart = draftCursor;
+    const selectionEnd = draftSelectionEnd;
     const nextCursor = selectionStart + text.length;
-    const nextDraft = `${draft.slice(0, selectionStart)}${text}${draft.slice(selectionEnd)}`;
-    resolvedAddresses = adjustedAddressesForDraft(nextDraft);
-    draft = nextDraft;
-    draftCursor = nextCursor;
+    const nextText = `${editorText.slice(0, selectionStart)}${text}${editorText.slice(selectionEnd)}`;
+    replaceEditorRange(selectionStart, selectionEnd, document.createTextNode(text));
+    resolvedAddresses = adjustedAddressesForText(nextText);
+    editorText = nextText;
+    draft = composerEditor ? serializedEditorNode(composerEditor) : text;
     mentionSelectionIndex = 0;
 
     // Keep toolbar actions in the editor so a mention or emoji flows naturally
     // into the surrounding draft instead of stealing the user's typing focus.
-    await restoreDraftSelection(nextCursor);
+    await restoreEditorSelection(nextCursor);
   }
 
   async function applyTextFormat(format: TextFormat) {
     if (!canSend) return;
 
-    const selectionStart = composerTextarea?.selectionStart ?? draftCursor;
-    const selectionEnd = composerTextarea?.selectionEnd ?? draftSelectionEnd;
-    const formattedDraft = toggleTextFormat(draft, selectionStart, selectionEnd, format);
-    resolvedAddresses = adjustedAddressesForDraft(formattedDraft.text);
-    draft = formattedDraft.text;
-    draftCursor = formattedDraft.selectionEnd;
+    const range = selectedEditorRange();
+    if (!range) return;
+    const { start, end } = editorOffsetsForRange(range);
+    if (start !== end) {
+      // Formatting a resolved address removes its dispatch authority. Its text
+      // remains visible, but the user must explicitly select it again.
+      resolvedAddresses = resolvedAddresses.filter((address) => address.end <= start || address.start >= end);
+    }
+    const command = format === "bold"
+      ? "bold"
+      : format === "italic"
+        ? "italic"
+        : format === "underline"
+          ? "underline"
+          : "strikeThrough";
+    const appliedNatively = typeof document.execCommand === "function"
+      && document.execCommand(command, false);
+
+    if (!appliedNatively) {
+      const element = document.createElement(format === "bold" ? "strong" : format === "italic" ? "em" : format === "underline" ? "u" : "s");
+      if (range.collapsed) {
+        // A zero-width placeholder retains the active style until the next
+        // keystroke without becoming part of the serialized message.
+        const placeholder = document.createTextNode("\u200B");
+        element.append(placeholder);
+        range.insertNode(element);
+        const selection = document.getSelection();
+        const caret = document.createRange();
+        caret.setStart(placeholder, 1);
+        caret.collapse(true);
+        selection?.removeAllRanges();
+        selection?.addRange(caret);
+      } else {
+        element.append(range.extractContents());
+        range.insertNode(element);
+        const selection = document.getSelection();
+        const selected = document.createRange();
+        selected.selectNodeContents(element);
+        selection?.removeAllRanges();
+        selection?.addRange(selected);
+      }
+    }
+
+    syncEditorState();
     mentionSelectionIndex = 0;
-    await restoreDraftSelection(formattedDraft.selectionStart, formattedDraft.selectionEnd);
   }
 
   function isFormatActive(format: TextFormat): boolean {
-    return isTextFormatActive(
-      draft,
-      draftCursor,
-      draftSelectionEnd,
-      format
-    );
+    // Browser selection is not reactive by itself; this revision changes on
+    // keyboard and pointer selection updates so toolbar state follows it.
+    selectionRevision;
+    const range = selectedEditorRange();
+    if (!range) return false;
+    const tagNames = format === "bold"
+      ? ["B", "STRONG"]
+      : format === "italic"
+        ? ["I", "EM"]
+        : format === "underline"
+          ? ["U"]
+          : ["S", "STRIKE", "DEL"];
+    let node: Node | null = range.startContainer;
+    while (node && node !== composerEditor) {
+      if (node.nodeType === Node.ELEMENT_NODE && tagNames.includes((node as Element).tagName)) return true;
+      node = node.parentNode;
+    }
+    return false;
   }
 
   async function startMention() {
@@ -239,20 +397,30 @@
     if (!mention) return;
 
     const mentionText = `@${displayNameForMention(member)}`;
-    const suffix = draft.slice(mention.end);
+    const suffix = editorText.slice(mention.end);
     const separator = suffix.startsWith(" ") || suffix.startsWith("\n") ? "" : " ";
     const nextCursor = mention.start + mentionText.length + separator.length;
-    const nextDraft = `${draft.slice(0, mention.start)}${mentionText}${separator}${suffix}`;
+    const nextText = `${editorText.slice(0, mention.start)}${mentionText}${separator}${suffix}`;
+    const mentionNode = document.createElement("span");
+    mentionNode.className = "mention-token";
+    mentionNode.dataset.agentUserId = member.agent_user.id;
+    mentionNode.textContent = mentionText;
+    const replacement = document.createDocumentFragment();
+    replacement.append(mentionNode, document.createTextNode(separator));
+    replaceEditorRange(mention.start, mention.end, replacement);
     resolvedAddresses = sortAddresses([
-      ...adjustedAddressesForDraft(nextDraft),
+      ...adjustedAddressesForText(nextText),
       { start: mention.start, end: mention.start + mentionText.length, agentUserId: member.agent_user.id }
     ]);
-    draft = nextDraft;
-    draftCursor = nextCursor;
+    editorText = nextText;
+    draft = composerEditor ? serializedEditorNode(composerEditor) : nextText;
     mentionSelectionIndex = 0;
 
-    // The textarea must render the new draft before selection can be restored.
-    await restoreDraftSelection(nextCursor);
+    await restoreEditorSelection(nextCursor);
+  }
+
+  function handleEditorInput() {
+    syncEditorState();
   }
 
   async function sendMessage() {
@@ -260,7 +428,7 @@
     // submission (or a draft that now belongs to a different selected channel).
     const submittedDraft = draft;
     const text = submittedDraft.trim();
-    if (!text || !canSend) return;
+    if (!editorText.trim() || !text || !canSend) return;
 
     const addressedAgentUserIds = isDirectMessage && directMessageAgentUserId
       ? [directMessageAgentUserId]
@@ -268,12 +436,15 @@
     const shouldClearDraft = await onSend(text, addressedAgentUserIds);
     if (shouldClearDraft && draft === submittedDraft) {
       draft = "";
+      editorText = "";
       draftCursor = 0;
       draftSelectionEnd = 0;
-      composerScrollTop = 0;
       resolvedAddresses = [];
       await tick();
-      composerTextarea?.scrollTo({ top: 0 });
+      if (composerEditor) {
+        composerEditor.replaceChildren();
+        composerEditor.scrollTo({ top: 0 });
+      }
     }
   }
 
@@ -341,32 +512,28 @@
         </div>
       {/if}
       <div class="composer-input-layer">
-        {#if hasResolvedAddresses}
-          <!-- The textarea remains the accessible editor; this layer only paints resolved tokens. -->
-          <div class="composer-text-layer" aria-hidden="true" style:transform={`translateY(-${composerScrollTop}px)`}>
-            {#each highlightedDraftSegments as segment, index (`${index}-${segment.text}`)}
-              <span class:mention-token={segment.isMention}>{segment.text}</span>
-            {/each}
-          </div>
-        {/if}
-        <textarea
-          bind:this={composerTextarea}
-          value={draft}
+        <!-- A native contenteditable surface gives the draft real semantic text
+          styles while serialization keeps the persisted message text-only. -->
+        <div
+          bind:this={composerEditor}
           class="composer-input"
-          class:mention-overlay={hasResolvedAddresses}
+          contenteditable={canSend}
+          role="textbox"
+          aria-multiline="true"
+          aria-disabled={!canSend}
+          tabindex={canSend ? 0 : -1}
           onkeydown={handleKeydown}
-          oninput={(event) => handleDraftInput(event.currentTarget)}
-          onselect={(event) => updateDraftCursor(event.currentTarget)}
-          onscroll={(event) => updateComposerScroll(event.currentTarget)}
+          oninput={handleEditorInput}
+          onkeyup={updateEditorSelection}
+          onmouseup={updateEditorSelection}
           onfocus={() => showEmojiPicker = false}
-          disabled={!canSend}
-          placeholder={codexAvailable
+          data-placeholder={codexAvailable
             ? isDirectMessage
               ? `Message ${activeChannelName}`
               : `Message #${activeChannelName} · use @ to mention an agent`
             : "Codex is unavailable — history remains readable"}
           aria-label={`Message ${isDirectMessage ? "directly to " : ""}${activeChannelName}`}
-        ></textarea>
+        ></div>
       </div>
       <div class="composer-toolbar">
         <div class="composer-left-tools">
@@ -402,7 +569,7 @@
           {/if}
         </div>
         <div class="composer-right-tools">
-          <button class="send-button" class:ready={draft.trim().length > 0 && canSend} onclick={() => void sendMessage()} disabled={!canSend || draft.trim().length === 0} aria-label="Send message" title="Send message">
+          <button class="send-button" class:ready={editorText.trim().length > 0 && canSend} onclick={() => void sendMessage()} disabled={!canSend || editorText.trim().length === 0} aria-label="Send message" title="Send message">
             <SendHorizontal aria-hidden="true" />
           </button>
         </div>

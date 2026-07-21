@@ -1,11 +1,9 @@
-import type { AgentJobStatus, SanitizedFailure } from "$lib/tauri-client";
+import type { AgentJobStatus } from "$lib/tauri-client";
 
-// UI-friendly projection shared by transcript lifecycle fallbacks and live jobs.
-export type JobDisplay = {
+// Minimal job projection used to derive transient transcript activity state.
+export type JobActivity = {
   id: string;
   agentSessionId: string;
   deliveryThroughSeq: number;
   status: AgentJobStatus;
-  failure: SanitizedFailure | null;
-  attemptCount: number | null;
 };
