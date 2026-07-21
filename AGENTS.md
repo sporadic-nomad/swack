@@ -156,6 +156,44 @@ cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 cargo check --manifest-path src-tauri/Cargo.toml
 ```
 
+### Controllable desktop launches
+
+For an agent-controlled desktop test, demo, or recording, launch only a
+freshly built bundle from this checkout's `main` commit. macOS can register
+multiple apps named "Swack" (including old debug and release bundles), so an
+unqualified app-name or bundle-identifier lookup can open a stale artifact.
+
+Before a controlled launch:
+
+1. Confirm that this worktree is on `main` and that every bundle input is
+   unmodified from `HEAD` (at minimum `src/`, `static/`, `src-tauri/`,
+   `package.json`, `package-lock.json`, `svelte.config.js`, and
+   `vite.config.ts`). Documentation-only changes such as this launch guide do
+   not affect the bundle. If an app input is modified, stop and ask the user
+   instead of switching or discarding work automatically.
+2. Make a clean bundle rebuild:
+
+   ```sh
+   cargo clean --manifest-path src-tauri/Cargo.toml
+   npm run tauri build
+   ```
+
+3. Control the app at this exact, absolute bundle path:
+
+   ```text
+   /Users/stefanleoniec/projects/swack/src-tauri/target/release/bundle/macos/Swack.app
+   ```
+
+   With Computer Use, pass that full path as the `app` value. Never use
+   `"Swack"` or `com.swack.desktop` to find or launch a controlled test app.
+   Do not use `npm run tauri dev` for this workflow: it is suitable for local
+   development but does not give Computer Use an unambiguous app bundle.
+
+The release bundle uses the normal durable application data directory. Its
+existing conversations are expected state, not evidence that the UI bundle is
+stale. Never clear that data while preparing a demo unless the user explicitly
+asks for a reset.
+
 The Tauri development frontend uses port `1420`. The current project has no
 dedicated automated test suite; use `npm run check` and the relevant Rust
 checks for every change, and manually verify UI behavior in the desktop app.
