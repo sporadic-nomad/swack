@@ -123,7 +123,10 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
    Give them explicit viewport positioning: relative positioning can leave a
    top-layer dialog at its former document position in desktop webviews. */
 .invite-agent-dialog, .create-agent-dialog, .edit-agent-instructions-dialog, .create-channel-dialog, .delete-agent-dialog, .delete-channel-dialog { position: fixed; inset: 50% auto auto 50%; width: min(480px, calc(100vw - 40px)); max-height: calc(100dvh - 48px); margin: 0; overflow: auto; border: 1px solid #e4dce8; border-radius: 10px; outline: none; padding: 20px; transform: translate(-50%, -50%); color: #24232b; background: #fcfbfd; box-shadow: 0 18px 60px rgba(31, 18, 41, .26); }
-.edit-agent-instructions-dialog { display: flex; min-height: 340px; flex-direction: column; }
+/* Only opt into flex layout once the native dialog is open. Applying
+   `display: flex` unconditionally would override the browser's closed-dialog
+   `display: none` rule and expose this route-owned dialog at launch. */
+.edit-agent-instructions-dialog[open] { display: flex; min-height: 340px; flex-direction: column; }
 .invite-agent-dialog::backdrop, .create-agent-dialog::backdrop, .edit-agent-instructions-dialog::backdrop, .create-channel-dialog::backdrop, .delete-agent-dialog::backdrop, .delete-channel-dialog::backdrop { background: rgba(34, 21, 43, .48); }
 .delete-confirmation-backdrop { position: fixed; z-index: 20; inset: 0; background: rgba(34, 21, 43, .48); }
 .create-agent-form, .edit-agent-instructions-form, .create-channel-form { position: relative; }
