@@ -1893,9 +1893,13 @@ mod tests {
     }
 
     #[test]
-    fn session_bootstrap_is_emitted_once_and_precedes_all_quoted_delivery_data() {
+    fn session_bootstrap_is_emitted_once_for_new_and_rebuilt_sessions() {
         let new_session = session(None);
         let resumed_session = session(Some("0197e716-6578-74a0-b1d1-17f5f961ed3a"));
+        // Recovery clears only the provider-owned ID. It must therefore take
+        // the same bootstrap path as a genuinely new provider session.
+        let mut rebuilt_session = resumed_session.clone();
+        rebuilt_session.provider_session_id = None;
         let mut turn = turn(
             new_session.id,
             "/workspace/project",
@@ -1928,6 +1932,17 @@ mod tests {
             .expect("a rebuilt session retains current quoted activity");
         assert!(bootstrap < persona && persona < historical && historical < current);
         assert!(fresh_prompt.contains(NO_REPLY_MARKER));
+        assert_eq!(
+            fresh_prompt.matches("<swack-fixed-instructions>").count(),
+            1,
+            "a fresh provider prompt contains its fixed authority layer exactly once"
+        );
+
+        let rebuilt_prompt = render_turn_prompt(&rebuilt_session, &turn);
+        assert_eq!(
+            rebuilt_prompt, fresh_prompt,
+            "a cleared saved-session ID rebuilds the same fixed provider context"
+        );
 
         let resumed_prompt = render_turn_prompt(&resumed_session, &turn);
         assert!(resumed_prompt.contains("historical channel activity"));
