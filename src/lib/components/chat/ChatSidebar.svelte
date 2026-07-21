@@ -1,6 +1,6 @@
 <script lang="ts">
   import type {
-    AgentUser,
+    AgentUserSummary,
     ChannelSummary,
     DeleteConfirmationDiagnosticStage,
     DirectMessageSummary
@@ -10,7 +10,7 @@
   type Props = {
     channels: ChannelSummary[];
     directMessages: DirectMessageSummary[];
-    agentUsers: AgentUser[];
+    agentUsers: AgentUserSummary[];
     selectedChannelId: string | null;
     isLoadingWorkspace: boolean;
     codexAvailable: boolean;

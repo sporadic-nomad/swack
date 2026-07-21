@@ -93,6 +93,7 @@ function props(overrides = {}) {
     activeChannelName: "general",
     isDirectMessage: false,
     activeMembers: [],
+    historicalAgentUsers: [],
     transcript: [messageEvent],
     visibleAgentOutput: [],
     workingAgentSessionIds: [],
@@ -140,9 +141,41 @@ describe("ChannelTranscript", () => {
 
     await rerender(props({
       transcript: [{ ...unaddressedLookalike, addressed_agent_user_ids: [agentMember.agent_user.id] }],
-      activeMembers: [agentMember]
+      activeMembers: [agentMember],
+      historicalAgentUsers: [agentMember.agent_user]
     }));
 
+    expect(document.querySelector(".message .mention-token")?.textContent).toBe("@Atlas");
+  });
+
+  it("retains a deactivated agent's historical label and resolved mention highlighting", () => {
+    const historicalAgentMessage: MessageChannelEvent = {
+      ...messageEvent,
+      id: "event-former-agent",
+      seq: 2,
+      author_type: "agent_user",
+      author_agent_user_id: agentMember.agent_user.id,
+      text: "I reviewed the design.",
+      addressed_agent_user_ids: []
+    };
+    const addressedHistoricalMessage: MessageChannelEvent = {
+      ...messageEvent,
+      id: "event-addressed-former-agent",
+      seq: 3,
+      text: "@Atlas, please preserve the transcript label.",
+      addressed_agent_user_ids: [agentMember.agent_user.id]
+    };
+
+    render(ChannelTranscript, {
+      props: props({
+        transcript: [historicalAgentMessage, addressedHistoricalMessage],
+        activeMembers: [],
+        historicalAgentUsers: [agentMember.agent_user]
+      })
+    });
+
+    expect(screen.getByText("I reviewed the design.")).toBeTruthy();
+    expect(screen.getByText("Atlas")).toBeTruthy();
     expect(document.querySelector(".message .mention-token")?.textContent).toBe("@Atlas");
   });
 

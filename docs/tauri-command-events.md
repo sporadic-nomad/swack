@@ -54,11 +54,11 @@ The agent-user command surface has three operations:
   Unsupported or malformed models return the existing safe `validation` error
   and do not write a row. The short `role_summary` is the public
   coordination-oriented value included in channel participant summaries;
-  detailed `instructions` are omitted from those summaries and reserved for
-  that agent's provider-session setup.
+  detailed `instructions` are omitted from every frontend-facing create or
+  list response and reserved for that agent's provider-session setup.
 - `list_agent_users` accepts an empty request and returns persisted agent users
-  in creation-time order with UUID tie-breaking. It remains available while
-  Codex is unavailable because it is read-only.
+  as public summaries in creation-time order with UUID tie-breaking. It remains
+  available while Codex is unavailable because it is read-only.
 - `delete_agent_user` accepts an agent-user ID and deactivates that profile
   when it has no queued, starting, or running work. The immutable row and
   history remain, while `member_left` records and any resulting recipient
@@ -181,10 +181,14 @@ so the UI can render private conversations without duplicating their backing
 channels in workspace navigation.
 
 `list_channel_events` accepts a channel ID and a keyset page request. It
-returns canonical persisted events plus invited-member summaries containing the
-trusted agent identity and session summary needed to render author information.
-It never returns transient `agent-output` deltas or reconstructs identities
-from event payloads. The page's `cursor` is an event sequence, not an offset:
+returns canonical persisted events, active invited-member summaries containing
+the trusted agent identity and session summary needed for controls, and a
+separate public historical-agent directory. The historical directory retains
+the immutable display name and role for deactivated agents so saved authors and
+resolved `@` mentions remain readable without treating those agents as active
+participants. Neither directory exposes persona instructions. The command
+never returns transient `agent-output` deltas or reconstructs identities from
+event payloads. The page's `cursor` is an event sequence, not an offset:
 
 - The default `before` direction returns newest-first events strictly before a
   supplied cursor; with no cursor it starts at the latest event.

@@ -1,11 +1,11 @@
 <script lang="ts">
-  import type { AgentUser, AppError, ChannelSummary } from "$lib/tauri-client";
+  import type { AgentUserSummary, AppError, ChannelSummary } from "$lib/tauri-client";
 
   type Props = {
     open: boolean;
     codexAvailable: boolean;
     channel: ChannelSummary | null;
-    availableInvitees: AgentUser[];
+    availableInvitees: AgentUserSummary[];
     inviteError: AppError | null;
     isInvitingAgent: boolean;
     onClose: () => void;

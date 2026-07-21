@@ -107,7 +107,12 @@ impl<'a> AgentUserService<'a> {
 
         repositories::insert_agent_user(self.pool, &agent_user).await?;
 
-        Ok(CreateAgentUserResponse { agent_user })
+        // The create command shares the same public boundary as listing. Keep
+        // persona instructions in the persisted private record and return only
+        // a safe summary to the desktop UI.
+        Ok(CreateAgentUserResponse {
+            agent_user: (&agent_user).into(),
+        })
     }
 
     /// Lists all immutable agent users without requiring Codex availability.
@@ -564,16 +569,19 @@ mod tests {
             .await
             .expect("a supported profile should be created")
             .agent_user;
+        let valid_private_profile = repositories::get_agent_user(&pool, valid_profile.id)
+            .await
+            .expect("the private profile should remain available to backend workflows");
 
         for model in SUPPORTED_AGENT_USER_MODELS {
-            let mut supported_profile = valid_profile.clone();
+            let mut supported_profile = valid_private_profile.clone();
             supported_profile.model = model.to_owned();
             validate_durable_agent_user(&supported_profile)
                 .expect("durable profiles must accept every supported model value");
         }
 
         for model in ["gpt-5-codex", "gpt-5.6-terra-preview", "custom-model"] {
-            let mut unsupported_profile = valid_profile.clone();
+            let mut unsupported_profile = valid_private_profile.clone();
             unsupported_profile.model = model.to_owned();
             assert_eq!(
                 validate_durable_agent_user(&unsupported_profile)
@@ -601,6 +609,19 @@ mod tests {
             .agent_user;
         assert_eq!(created.model, "gpt-5.6-terra");
         assert_eq!(created.role_summary, "Security-focused reviewer");
+        let public_response =
+            serde_json::to_value(&created).expect("the create response summary should serialize");
+        assert!(
+            public_response.get("instructions").is_none(),
+            "private instructions must not cross the create-command boundary"
+        );
+        assert_eq!(
+            repositories::get_agent_user(&pool, created.id)
+                .await
+                .expect("backend workflows should retain private instructions")
+                .instructions,
+            "Review the requested changes."
+        );
         assert_eq!(
             service
                 .list_agent_users(ListAgentUsersRequest {})
@@ -879,8 +900,18 @@ mod tests {
         assert_eq!(first.provider, Provider::Codex);
         assert_eq!(first.display_name, "Review  agent");
         assert_eq!(first.model, "gpt-5.6-terra");
+        assert!(
+            serde_json::to_value(&first)
+                .expect("public response summary should serialize")
+                .get("instructions")
+                .is_none(),
+            "the frontend-facing create response must omit persona instructions"
+        );
         assert_eq!(
-            first.instructions,
+            repositories::get_agent_user(&pool, first.id)
+                .await
+                .expect("backend workflows should retain the private profile")
+                .instructions,
             "Review the first change.\n\nKeep interior formatting."
         );
         assert_ne!(first.id, second.id, "the service assigns a fresh UUID");
@@ -902,13 +933,24 @@ mod tests {
             .expect("list order should remain deterministic")
             .agent_users;
 
-        let mut expected = vec![first, second];
-        expected.sort_by(|left, right| {
+        let mut private_profiles = vec![
+            repositories::get_agent_user(&reopened_pool, first.id)
+                .await
+                .expect("first private profile should remain readable"),
+            repositories::get_agent_user(&reopened_pool, second.id)
+                .await
+                .expect("second private profile should remain readable"),
+        ];
+        private_profiles.sort_by(|left, right| {
             left.created_at
                 .as_datetime()
                 .cmp(right.created_at.as_datetime())
                 .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
         });
+        let expected = private_profiles
+            .iter()
+            .map(crate::domain::AgentUserSummary::from)
+            .collect::<Vec<_>>();
 
         assert_eq!(first_list, expected);
         assert_eq!(second_list, first_list);

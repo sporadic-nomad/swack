@@ -53,9 +53,7 @@ const createdAgent = {
   display_name: "Terra",
   provider: "codex" as const,
   model: "gpt-5.6-terra",
-  role_summary: "General agent",
-  instructions: "Implement carefully.",
-  created_at: "2026-07-20T00:00:00Z"
+  role_summary: "General agent"
 };
 
 describe("the workspace route", () => {
@@ -245,9 +243,7 @@ const agent = {
   display_name: "Atlas",
   provider: "codex" as const,
   model: "gpt-5.6-terra",
-  role_summary: "General agent",
-  instructions: "Help carefully.",
-  created_at: "2026-07-20T00:00:00Z"
+  role_summary: "General agent"
 };
 
 const session = {

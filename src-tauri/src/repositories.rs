@@ -406,10 +406,14 @@ pub async fn insert_agent_user(pool: &SqlitePool, agent_user: &AgentUser) -> App
     Ok(())
 }
 
-/// Lists active global agent users in creation order, with UUID order as a stable tie-breaker.
-pub async fn list_agent_users(pool: &SqlitePool) -> AppResult<Vec<AgentUser>> {
+/// Lists active global agent users as public summaries in stable creation order.
+///
+/// This query intentionally excludes the private `instructions` column because
+/// its result is returned by a frontend-facing command. Runtime preparation
+/// reads the private profile through [`get_agent_user`] instead.
+pub async fn list_agent_users(pool: &SqlitePool) -> AppResult<Vec<AgentUserSummary>> {
     let rows = sqlx::query(
-        "SELECT id, display_name, provider, model, role_summary, instructions, created_at \
+        "SELECT id, display_name, provider, model, role_summary \
          FROM agent_users \
          WHERE is_deleted = 0 \
          ORDER BY created_at ASC, id ASC",
@@ -418,7 +422,7 @@ pub async fn list_agent_users(pool: &SqlitePool) -> AppResult<Vec<AgentUser>> {
     .await
     .map_err(AppError::from)?;
 
-    rows.iter().map(decode_agent_user).collect()
+    rows.iter().map(decode_agent_user_summary).collect()
 }
 
 /// Reads one active immutable global agent-user configuration by durable identity.
@@ -1687,6 +1691,38 @@ pub async fn list_channel_member_summaries(
     rows.iter()
         .map(|row| decode_member_summary(row)?.ok_or_else(AppError::internal))
         .collect()
+}
+
+/// Lists public identities for every agent ever invited to a channel.
+///
+/// Unlike [`list_channel_member_summaries`], this directory intentionally
+/// includes deactivated profiles and has no session state. Transcript callers
+/// use it only to label immutable historical authors and resolved addresses;
+/// it never makes a former agent eligible for new work or exposes instructions.
+pub async fn list_channel_historical_agent_users(
+    pool: &SqlitePool,
+    channel_id: ChannelId,
+) -> AppResult<Vec<AgentUserSummary>> {
+    ensure_channel_exists(pool, channel_id).await?;
+
+    let rows = sqlx::query(
+        "SELECT \
+             agent_users.id, \
+             agent_users.display_name, \
+             agent_users.provider, \
+             agent_users.model, \
+             agent_users.role_summary \
+         FROM channel_agent_members \
+         INNER JOIN agent_users ON agent_users.id = channel_agent_members.agent_user_id \
+         WHERE channel_agent_members.channel_id = ? \
+         ORDER BY channel_agent_members.joined_at ASC, channel_agent_members.agent_user_id ASC",
+    )
+    .bind(channel_id.to_string())
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::from)?;
+
+    rows.iter().map(decode_agent_user_summary).collect()
 }
 
 /// Finds the durable session for an invited agent user in one channel.
@@ -3287,6 +3323,17 @@ fn decode_agent_user(row: &SqliteRow) -> AppResult<AgentUser> {
     })
 }
 
+/// Decodes the public projection used by every frontend-facing agent directory.
+fn decode_agent_user_summary(row: &SqliteRow) -> AppResult<AgentUserSummary> {
+    Ok(AgentUserSummary {
+        id: decode_agent_user_id(row, "id")?,
+        display_name: decode_string(row, "display_name")?,
+        provider: decode_provider(row, "provider")?,
+        model: decode_string(row, "model")?,
+        role_summary: decode_string(row, "role_summary")?,
+    })
+}
+
 fn decode_channel(row: &SqliteRow) -> AppResult<Channel> {
     Ok(Channel {
         id: decode_channel_id(row, "channel_id")?,
@@ -3652,7 +3699,10 @@ mod tests {
         let (_temporary_directory, pool) = open_repository_test_database().await;
         let first_agent = agent_user("First", 1);
         let second_agent = agent_user("Second", 1);
-        let mut expected = vec![first_agent.clone(), second_agent.clone()];
+        let mut expected = vec![
+            AgentUserSummary::from(&first_agent),
+            AgentUserSummary::from(&second_agent),
+        ];
         expected.sort_by_key(|agent_user| agent_user.id.to_string());
 
         insert_agent_user(&pool, &second_agent)
@@ -3668,6 +3718,13 @@ mod tests {
                 .expect("agent users should list"),
             expected,
             "creation time and UUID tie-breaker define the public list order"
+        );
+
+        let public_list = serde_json::to_value(list_agent_users(&pool).await.unwrap())
+            .expect("public list summaries should serialize");
+        assert!(
+            !public_list.to_string().contains(&first_agent.instructions),
+            "the frontend-facing agent list must never serialize persona instructions"
         );
     }
 
@@ -3730,6 +3787,52 @@ mod tests {
         assert!(
             public_member.get("instructions").is_none(),
             "a public participant summary must not expose private persona instructions"
+        );
+    }
+
+    #[tokio::test]
+    async fn historical_agent_directory_retains_deactivated_public_identities_without_instructions()
+    {
+        let (_temporary_directory, pool) = open_repository_test_database().await;
+        let channel = new_channel("Retained transcript", "/workspace/retained-transcript", 1);
+        let mut former_agent = agent_user("Former reviewer", 1);
+        former_agent.role_summary = "Architecture reviewer".to_owned();
+        former_agent.instructions = "Private historical instruction.".to_owned();
+
+        insert_channel(&pool, &channel)
+            .await
+            .expect("channel should insert");
+        insert_agent_user(&pool, &former_agent)
+            .await
+            .expect("agent should insert");
+        invite_agent_to_channel(&pool, &invitation(channel.id, former_agent.id, 2))
+            .await
+            .expect("agent should join");
+        sqlx::query("UPDATE agent_users SET is_deleted = 1 WHERE id = ?")
+            .bind(former_agent.id.to_string())
+            .execute(&pool)
+            .await
+            .expect("agent should deactivate");
+
+        assert!(
+            list_channel_member_summaries(&pool, channel.id)
+                .await
+                .expect("active members should remain readable")
+                .is_empty(),
+            "a deactivated agent must not remain an active participant"
+        );
+        let historical_agent_users = list_channel_historical_agent_users(&pool, channel.id)
+            .await
+            .expect("historical identities should remain readable");
+        assert_eq!(
+            historical_agent_users,
+            vec![AgentUserSummary::from(&former_agent)]
+        );
+        let public_identity = serde_json::to_value(&historical_agent_users[0])
+            .expect("historical identity should serialize");
+        assert!(
+            public_identity.get("instructions").is_none(),
+            "historical transcript labels must not expose private persona instructions"
         );
     }
 

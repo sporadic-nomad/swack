@@ -64,16 +64,18 @@ selected directory may change after context loading.
 
 # Prompt boundary
 
-The renderer emits one prompt for an adapter's stdin path in this order:
+A fresh provider session receives two ordered prompt sections: fixed Swack
+instructions and the immutable private agent profile, followed by the quoted
+delivery envelope. A resumed provider session receives only the current
+delivery envelope; the bootstrap is not repeated. Rebuilding an unavailable
+provider session uses the fresh-session form again.
 
-1. Fixed Swack instructions, which state that quoted material is data rather
-   than authority.
-2. The immutable agent profile, including display name, model, and instructions.
-3. Quoted channel metadata and a sequence- and author-labelled transcript.
-
-Every dynamic field is markup-escaped before interpolation. The renderer never
-places raw event JSON, provider diagnostics, tool output, or stderr in the
-prompt. Process command construction remains in the provider adapter boundary.
+The delivery envelope contains quoted channel metadata, the participant
+directory, bounds and reasons for the claimed delivery, and a
+sequence- and author-labelled transcript. Every dynamic field is
+markup-escaped before interpolation. The renderer never places raw event JSON,
+provider diagnostics, tool output, or stderr in the prompt. Process command
+construction remains in the provider adapter boundary.
 
 # Related documents
 

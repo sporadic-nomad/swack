@@ -31,16 +31,7 @@ export type AppError = {
   message: string;
 };
 
-export type AgentUser = {
-  id: Uuid;
-  display_name: string;
-  provider: Provider;
-  model: string;
-  role_summary: string;
-  instructions: string;
-  created_at: Timestamp;
-};
-
+/** Public agent identity safe to render in the desktop UI. */
 export type AgentUserSummary = {
   id: Uuid;
   display_name: string;
@@ -226,9 +217,9 @@ export type CreateAgentUserRequest = {
   role_summary: string;
   instructions: string;
 };
-export type CreateAgentUserResponse = { agent_user: AgentUser };
+export type CreateAgentUserResponse = { agent_user: AgentUserSummary };
 export type ListAgentUsersRequest = Record<string, never>;
-export type ListAgentUsersResponse = { agent_users: AgentUser[] };
+export type ListAgentUsersResponse = { agent_users: AgentUserSummary[] };
 export type DeleteAgentUserRequest = { agent_user_id: Uuid };
 export type DeleteAgentUserResponse = { agent_user_id: Uuid };
 export type CreateChannelRequest = { name: string; working_directory?: string | null };
@@ -242,7 +233,11 @@ export type ListChannelsResponse = { channels: ChannelSummary[]; direct_messages
 export type InviteAgentToChannelRequest = { channel_id: Uuid; agent_user_id: Uuid };
 export type InviteAgentToChannelResponse = { member: ChannelMember; session: AgentSession };
 export type ListChannelEventsRequest = { channel_id: Uuid; page: EventPageRequest };
-export type ListChannelEventsResponse = { page: ChannelEventPage; members: ChannelMemberSummary[] };
+export type ListChannelEventsResponse = {
+  page: ChannelEventPage;
+  members: ChannelMemberSummary[];
+  historical_agent_users: AgentUserSummary[];
+};
 export type PostChannelMessageRequest = { channel_id: Uuid; text: string; addressed_agent_user_ids: Uuid[] };
 export type PostChannelMessageResponse = { event: ChannelEvent; jobs: AgentJob[] };
 export type GetAgentSessionRequest = { channel_id: Uuid; agent_user_id: Uuid };
@@ -313,15 +308,35 @@ const safeAppErrorMessages: Record<AppErrorCode, readonly string[]> = {
     "The request contains invalid data.",
     "The agent user display name is invalid.",
     "The agent user model is invalid.",
+    "The agent user role summary is invalid.",
     "The agent user instructions are invalid.",
     "The channel name is invalid.",
     "The working directory is invalid.",
-    "A direct message must target its agent.",
+    "A direct message must address its agent.",
     "The message text is invalid.",
-    "Too many agent targets were requested.",
-    "Agent targets must be unique.",
+    "Too many addressed agents were requested.",
+    "Addressed agents must be unique.",
+    "Agent addresses must be unique.",
     "The event page size is invalid.",
-    "The event sequence cursor is invalid."
+    "The event sequence cursor is invalid.",
+    "The timestamp is outside the supported persistence range.",
+    "The delivery reasons are invalid.",
+    "The failure payload is invalid.",
+    "The event sequence is invalid.",
+    "Only local-user messages can address agents.",
+    "The event author is invalid for its payload.",
+    "The compact tool event is invalid.",
+    "The session cursors are invalid.",
+    "The delivery range is invalid.",
+    "The prepared delivery is invalid.",
+    "The message range is invalid.",
+    "The activity range is invalid.",
+    "The delivery sequence is invalid.",
+    "The pending agent context exceeded safety limits.",
+    "The provider session ID is invalid.",
+    "The delivery activity is invalid.",
+    "The delivery cursor is invalid.",
+    "The sequence is invalid."
   ],
   not_found: ["The requested resource was not found."],
   conflict: [

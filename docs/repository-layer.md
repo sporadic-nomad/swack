@@ -13,34 +13,40 @@ future focused repository submodule). Commands, services, runtime workers, and
 the Codex adapter compose typed repository calls instead of issuing their own
 database queries.
 
-# Initial repository contract
+# Repository contract
 
-The repository can insert and list immutable global agent users, create and
-list channels with complete invited-agent summaries, and invite an existing
-agent user to an existing channel. Public participant summaries include the
-agent's immutable display name, provider, model, and coordination role summary,
-but never private provider-session instructions. It also atomically creates or
-reopens one private channel-backed direct message per agent. Channel,
+The repository can insert private immutable global agent profiles and list only
+their public summaries, create and list channels with complete invited-agent
+summaries, and invite an existing agent user to an existing channel. Public
+summaries include the agent's immutable display name, provider, model, and
+coordination role summary, but never private provider-session instructions.
+The private profile lookup is reserved for runtime/provider context assembly.
+It also atomically creates or reopens one private channel-backed direct message
+per agent. Channel,
 direct-message, and member lists use stable creation or invitation time order
 with UUID tie-breakers.
 
-An invitation is one transaction: it verifies the agent user and channel,
-inserts the immutable membership, and creates the matching idle agent session
-with a delivery cursor of zero. It has no runtime or Codex-process side effect.
-If session creation fails, the membership is rolled back. Duplicate invitations
-return the stable conflict application error.
+An invitation through the channel service is one immediate transaction: it
+verifies the active agent user and workspace channel, inserts the immutable
+membership and matching session, appends `member_joined`, advances the
+participant-directory version, and creates the joining agent's bootstrap job
+plus roster-refresh deliveries for the already active recipients. If any part
+fails, the membership is rolled back. Duplicate invitations return the stable
+conflict application error. The repository only writes SQLite; the service
+publishes the committed records and wakes recipients after the commit.
 
 A direct-message transaction serializes by agent user with `BEGIN IMMEDIATE`.
 It returns an existing mapping unchanged or creates a channel named from the
-immutable agent display name, its sole membership and idle session, and the
-mapping together. Normal channel listing excludes mapped direct-message
-channels, while the direct-message query returns the same trusted member and
-session summary. The two navigation collections are read from one SQLite
-snapshot, so a concurrent direct-message creation cannot duplicate its backing
-channel in the response. A mapped channel rejects further invitations.
+immutable agent display name, its sole membership and session, the mapping,
+the `member_joined` activity, and the joining session's bootstrap delivery
+together. Normal channel listing excludes mapped direct-message channels,
+while the direct-message query returns the same trusted member and session
+summary. The two navigation collections are read from one SQLite snapshot, so
+a concurrent direct-message creation cannot duplicate its backing channel in
+the response. A mapped channel rejects further invitations.
 
 Channel insertion takes a `CanonicalWorkingDirectory` value rather than a raw
-frontend request string. The future channel service owns filesystem existence,
+frontend request string. `ChannelService` owns filesystem existence,
 directory, and canonicalization checks before it constructs that repository
 input.
 
@@ -65,10 +71,13 @@ bytes before JSON crosses into Rust. Lifecycle and tool events cannot become
 Codex context.
 
 Channel transcript reads first validate the channel, so a valid channel with no
-events is distinguishable from an unknown channel. They also load the invited
-member summaries for that channel in stable invitation order, providing the UI
-with trusted agent identities and session summaries instead of relying on
-event payloads to reconstruct authors.
+events is distinguishable from an unknown channel. They also load the active
+invited-member summaries for that channel in stable invitation order, providing
+the UI with trusted agent identities and session summaries instead of relying
+on event payloads to reconstruct authors. A separate public historical-agent
+directory includes deactivated memberships so saved author labels and resolved
+mentions remain stable without returning those agents as active members or
+exposing their private instructions.
 
 The repository exposes stable FIFO reads for a session's queued jobs, session
 lookup by its invited `(channel, agent user)` pair or durable session ID, job
@@ -81,9 +90,17 @@ and never dispatches them.
 
 Explicit retry also uses an immediate transaction. Only a `failed` or
 `interrupted` job can become `queued`; the same durable row retains its
-`created_at` FIFO key and trigger sequence, increments its attempt count, and
-clears failure/start/finish fields. Its session is returned to `queued` in the
-same commit. All other job states return the stable conflict error.
+`created_at` FIFO key and delivery high-water, increments its attempt count,
+and clears failure/start/finish fields. Its session is returned to `queued` in
+the same commit. All other job states return the stable conflict error.
+
+The schema permits at most one queued job per session. Consequently, if new
+activity created a queued follow-up while the older job was running and that
+older job later fails, retrying the older row currently returns the stable
+conflict instead of restoring it ahead of the follow-up. The queued follow-up
+remains durable but retry-only because the session is failed. This is the
+current queue-model limitation recorded by T36; resolving it needs an explicit
+model change rather than a repository workaround.
 
 Posting a local-user message starts a SQLite immediate write transaction before
 it validates the channel and every explicit target agent against

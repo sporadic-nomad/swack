@@ -9,7 +9,7 @@
     utf8ByteLength,
     type AgentSession,
     type AgentJob,
-    type AgentUser,
+    type AgentUserSummary,
     type ChannelEvent,
     type ChannelMemberSummary,
     type ChannelSummary,
@@ -43,14 +43,17 @@
   const minimumSidebarWidth = 200;
   const maximumSidebarWidth = 480;
 
-  // Canonical data returned by Tauri commands. `transcriptMembers` and
-  // `sessions` are valid only after the selected channel has loaded.
+  // Canonical data returned by Tauri commands. `transcriptMembers`,
+  // `historicalAgentUsers`, and `sessions` are valid only after the selected
+  // channel has loaded. Historical identities retain former authors' public
+  // labels without making them active participants.
   let channels = $state<ChannelSummary[]>([]);
   let directMessages = $state<DirectMessageSummary[]>([]);
-  let agentUsers = $state<AgentUser[]>([]);
+  let agentUsers = $state<AgentUserSummary[]>([]);
   let selectedChannelId = $state<string | null>(null);
   let transcript = $state<ChannelEvent[]>([]);
   let transcriptMembers = $state<ChannelMemberSummary[]>([]);
+  let historicalAgentUsers = $state<AgentUserSummary[]>([]);
   let sessions = $state<Record<string, AgentSession>>({});
   let agentOutput = $state<Record<string, string>>({});
   // A terminal event can arrive before the canonical transcript request it
@@ -338,6 +341,11 @@
         ? mergeTranscriptEvents(transcript, response.page.events)
         : mergeTranscriptEvents([], response.page.events);
       transcriptMembers = response.members;
+      // The backend directory includes deactivated profiles. The active-member
+      // fallback only protects an already-open development WebView during a
+      // code reload; every current backend response supplies the full list.
+      historicalAgentUsers = response.historical_agent_users
+        ?? response.members.map(({ agent_user }) => agent_user);
       sessions = Object.fromEntries(sessionResponses.map(({ session }) => [session.id, session]));
       // Apply the saved message and remove its streaming predecessor in the
       // same Svelte update, rather than briefly leaving a blank transcript.
@@ -377,6 +385,7 @@
     inviteDialogChannelId = null;
     transcript = [];
     transcriptMembers = [];
+    historicalAgentUsers = [];
     sessions = {};
     clearAllAgentOutput();
     knownJobs = {};
@@ -425,6 +434,7 @@
         selectedChannelId = null;
         transcript = [];
         transcriptMembers = [];
+        historicalAgentUsers = [];
         sessions = {};
         clearAllAgentOutput();
         knownJobs = {};
@@ -507,6 +517,7 @@
         selectedChannelId = null;
         transcript = [];
         transcriptMembers = [];
+        historicalAgentUsers = [];
         sessions = {};
         clearAllAgentOutput();
         knownJobs = {};
@@ -615,6 +626,7 @@
         selectedChannelId = null;
         transcript = [];
         transcriptMembers = [];
+        historicalAgentUsers = [];
         sessions = {};
         clearAllAgentOutput();
         knownJobs = {};
@@ -970,6 +982,7 @@
       {activeChannelName}
       {isDirectMessage}
       {activeMembers}
+      {historicalAgentUsers}
       {transcript}
       {visibleAgentOutput}
       {workingAgentSessionIds}

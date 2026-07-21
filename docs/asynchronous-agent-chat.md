@@ -217,6 +217,15 @@ agent profile in this prototype.
 The participant directory lists the local user and every current agent member.
 For each agent, it provides the durable agent-user ID, display name, and public
 role summary. It does not expose another agent's complete persona instructions.
+Frontend agent creation and list responses use the same public summary shape;
+private instructions never cross the desktop command boundary.
+
+Transcript reads additionally return a distinct historical public-identity
+directory for every agent ever invited to that channel. Deactivating an agent
+removes it from the active participant directory and all future delivery work,
+but does not erase its immutable display name or resolved-address label from
+saved messages. This historical directory contains only public identity values,
+never persona instructions or live session controls.
 
 ## Durable write and notification boundaries
 

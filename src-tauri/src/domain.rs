@@ -385,7 +385,7 @@ impl<'de> Deserialize<'de> for SanitizedFailure {
 }
 
 /// A reusable, immutable V1 Codex configuration.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentUser {
     pub id: AgentUserId,
     pub display_name: String,
@@ -398,7 +398,11 @@ pub struct AgentUser {
     pub created_at: Timestamp,
 }
 
-/// The non-sensitive agent data needed to identify a channel member in the UI.
+/// The public, non-sensitive agent data allowed to cross the frontend boundary.
+///
+/// Provider-session persona instructions deliberately do not appear here. They
+/// remain available only through the private [`AgentUser`] repository record
+/// used when Swack prepares a provider turn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentUserSummary {
     pub id: AgentUserId,
@@ -1250,7 +1254,7 @@ pub struct CreateAgentUserRequest {
 /// Response returned after an immutable agent user is stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateAgentUserResponse {
-    pub agent_user: AgentUser,
+    pub agent_user: AgentUserSummary,
 }
 
 /// Typed empty input for listing global agent users.
@@ -1261,7 +1265,7 @@ pub struct ListAgentUsersRequest {}
 /// Response containing globally reusable agent users in service-defined stable order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListAgentUsersResponse {
-    pub agent_users: Vec<AgentUser>,
+    pub agent_users: Vec<AgentUserSummary>,
 }
 
 /// Request to remove one agent configuration from active workspace use.
@@ -1355,11 +1359,18 @@ pub struct ListChannelEventsRequest {
     pub page: EventPageRequest,
 }
 
-/// Response containing one canonical event page and trusted author/member metadata.
+/// Response containing one canonical event page plus active and historical identities.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListChannelEventsResponse {
     pub page: ChannelEventPage,
+    /// Current active participants, including session state for UI controls.
     pub members: Vec<ChannelMemberSummary>,
+    /// Immutable public identities for all agents ever invited to this channel.
+    ///
+    /// This directory is distinct from current participants: it lets a
+    /// transcript retain former authors' labels and resolved-address rendering
+    /// after an agent profile has been deactivated.
+    pub historical_agent_users: Vec<AgentUserSummary>,
 }
 
 /// Request to persist one local-user message and its resolved address metadata.

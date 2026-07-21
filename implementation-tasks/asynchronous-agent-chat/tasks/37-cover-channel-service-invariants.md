@@ -1,6 +1,7 @@
 # T37 — Cover channel-service invariants
 
-**Status:** not started  
+**Status:** complete
+
 **Depends on:** T17–T22
 
 ## Goal
@@ -20,3 +21,9 @@ Prove service transactions apply the delivery model before post-commit work.
 - Service tests assert committed transaction state and collected post-commit
   changes.
 - Direct-message availability and implicit-address behavior remain covered.
+
+## Implementation note
+
+Completed on 2026-07-21. Focused channel-service coverage verifies delivery
+fan-out, addressed metadata, membership activity, and post-commit publication
+boundaries.

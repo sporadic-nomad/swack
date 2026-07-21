@@ -1,6 +1,13 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import type { AppError, ChannelEvent, ChannelMemberSummary, ChannelSummary, CodexAvailability } from "$lib/tauri-client";
+  import type {
+    AgentUserSummary,
+    AppError,
+    ChannelEvent,
+    ChannelMemberSummary,
+    ChannelSummary,
+    CodexAvailability
+  } from "$lib/tauri-client";
   import { colorFor, formatTime, initials } from "./chat-ui";
 
   type Props = {
@@ -11,6 +18,7 @@
     activeChannelName: string;
     isDirectMessage: boolean;
     activeMembers: ChannelMemberSummary[];
+    historicalAgentUsers?: AgentUserSummary[];
     transcript: ChannelEvent[];
     visibleAgentOutput: [string, string][];
     workingAgentSessionIds: string[];
@@ -30,6 +38,7 @@
     activeChannelName,
     isDirectMessage,
     activeMembers,
+    historicalAgentUsers = [],
     transcript,
     visibleAgentOutput,
     workingAgentSessionIds,
@@ -53,10 +62,19 @@
     return agentUserId ? activeMembers.find(({ agent_user }) => agent_user.id === agentUserId) : undefined;
   }
 
+  // Active members drive sessions and composer controls. The separate public
+  // historical directory labels immutable events after an agent is deactivated
+  // without restoring it as a live participant.
+  function historicalAgentFor(agentUserId: string | null): AgentUserSummary | undefined {
+    return agentUserId
+      ? historicalAgentUsers.find(({ id }) => id === agentUserId)
+      : undefined;
+  }
+
   function displayAuthor(event: ChannelEvent): string {
     if (event.author_type === "local_user") return "You";
     if (event.author_type === "system") return "Swack";
-    return memberForAgent(event.author_agent_user_id)?.agent_user.display_name ?? "Agent";
+    return historicalAgentFor(event.author_agent_user_id)?.display_name ?? "Agent";
   }
 
   function sessionName(sessionId: string): string {
@@ -73,7 +91,7 @@
       return [{ text: event.type === "message" ? event.text : "", isAddressed: false }];
     }
     const names = event.addressed_agent_user_ids
-      .map((agentUserId) => memberForAgent(agentUserId)?.agent_user.display_name)
+      .map((agentUserId) => historicalAgentFor(agentUserId)?.display_name)
       .filter((name): name is string => Boolean(name))
       .sort((left, right) => right.length - left.length);
     if (names.length === 0) return [{ text: event.text, isAddressed: false }];

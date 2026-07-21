@@ -10,7 +10,7 @@ type DialogProps = {
   createAgentError: { code: "validation"; message: string } | null;
   isCreatingAgent: boolean;
   onClose: () => void;
-  onCreateAgent: (details: { displayName: string; model: string; instructions: string }) => Promise<boolean>;
+  onCreateAgent: (details: { displayName: string; model: string; roleSummary: string; instructions: string }) => Promise<boolean>;
   onClearCreateAgentError: () => void;
 };
 

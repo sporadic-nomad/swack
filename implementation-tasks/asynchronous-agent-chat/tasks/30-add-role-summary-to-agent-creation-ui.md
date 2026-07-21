@@ -1,6 +1,7 @@
 # T30 — Add role summary to agent creation UI
 
-**Status:** not started  
+**Status:** complete
+
 **Depends on:** T08
 
 ## Goal
@@ -20,3 +21,9 @@ Collect a required public role summary when creating an agent.
 - The dialog cannot submit a blank role summary.
 - Successful and failed submissions leave the field in the same predictable
   reset/error state as existing form values.
+
+## Implementation note
+
+Completed on 2026-07-21. The create-agent dialog sends a required,
+160-character public role summary and retains the backend as the authority for
+UTF-8-byte validation.

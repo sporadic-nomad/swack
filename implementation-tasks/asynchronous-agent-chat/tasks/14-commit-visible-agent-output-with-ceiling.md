@@ -1,6 +1,7 @@
 # T14 — Commit visible agent output with ceiling
 
-**Status:** not started  
+**Status:** complete
+
 **Depends on:** T05, T10, T13
 
 ## Goal
@@ -30,3 +31,9 @@ Atomically persist valid agent text and enforce the ten-message ceiling.
   `addressed_agent_user_ids` list, with no address inferred from its visible
   text. Any future agent-supplied addressed IDs are handled only through a
   separately approved typed protocol.
+
+## Implementation note
+
+Completed on 2026-07-21. The terminal output transaction enforces the
+consecutive-agent-message ceiling atomically and writes empty addressed-ID
+metadata for every visible agent response.

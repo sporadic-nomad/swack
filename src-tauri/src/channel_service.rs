@@ -361,8 +361,15 @@ impl<'a> ChannelService<'a> {
                 .await?;
         let members =
             repositories::list_channel_member_summaries(self.pool, request.channel_id).await?;
+        let historical_agent_users =
+            repositories::list_channel_historical_agent_users(self.pool, request.channel_id)
+                .await?;
 
-        Ok(ListChannelEventsResponse { page, members })
+        Ok(ListChannelEventsResponse {
+            page,
+            members,
+            historical_agent_users,
+        })
     }
 
     /// Reads one invited agent's durable session without starting or requiring Codex.

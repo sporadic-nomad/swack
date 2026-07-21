@@ -26,18 +26,14 @@ function renderDialog() {
           display_name: "Luna",
           provider: "codex",
           model: "gpt-5.6-luna",
-          role_summary: "Review specialist",
-          instructions: "Review changes.",
-          created_at: "2026-07-20T00:00:00Z"
+          role_summary: "Review specialist"
         },
         {
           id: "agent-terra",
           display_name: "Terra",
           provider: "codex",
           model: "gpt-5.6-terra",
-          role_summary: "Implementation specialist",
-          instructions: "Implement changes.",
-          created_at: "2026-07-20T00:00:00Z"
+          role_summary: "Implementation specialist"
         }
       ],
       inviteError: null,

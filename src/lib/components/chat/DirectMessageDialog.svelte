@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { AgentUser, AppError } from "$lib/tauri-client";
+  import type { AgentUserSummary, AppError } from "$lib/tauri-client";
 
   type DirectMessageDetails = {
     agentUserId: string;
@@ -8,7 +8,7 @@
 
   type Props = {
     open: boolean;
-    agentUser: AgentUser | null;
+    agentUser: AgentUserSummary | null;
     codexAvailable: boolean;
     error: AppError | null;
     isCreating: boolean;

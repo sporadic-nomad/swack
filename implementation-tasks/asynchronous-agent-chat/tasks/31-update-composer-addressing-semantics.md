@@ -1,6 +1,7 @@
 # T31 — Update composer addressing semantics
 
-**Status:** not started  
+**Status:** complete
+
 **Depends on:** T08
 
 ## Goal
@@ -20,3 +21,9 @@ Make mention UI describe addressing rather than exclusive dispatch.
 - Posting a normal workspace message sends an empty addressed-ID list, not an
   empty delivery-recipient list.
 - The composer never infers IDs from manually typed ambiguous display names.
+
+## Implementation note
+
+Completed on 2026-07-21. The composer records only IDs selected from invited
+agent suggestions as addresses; delivery remains channel-wide and direct
+messages remain implicitly addressed.
