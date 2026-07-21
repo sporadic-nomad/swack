@@ -117,9 +117,9 @@
     const names = sessionIds
       .map((sessionId) => activeMembers.find(({ agent_session_id }) => agent_session_id === sessionId)?.agent_user.display_name)
       .filter((name): name is string => Boolean(name));
-    if (names.length === 1) return `${names[0]} is working`;
-    if (names.length === 2) return `${names[0]} and ${names[1]} are working`;
-    if (names.length > 2) return `${names[0]}, ${names[1]}, and ${names.length - 2} others are working`;
+    if (names.length === 1) return `${names[0]} is thinking`;
+    if (names.length === 2) return `${names[0]} and ${names[1]} are thinking`;
+    if (names.length > 2) return `${names[0]}, ${names[1]}, and ${names.length - 2} others are thinking`;
     return "";
   }
 
@@ -199,7 +199,6 @@
     {#if workingAgentLabel}
       <!-- Job state creates immediate, Slack-like activity feedback before text arrives. -->
       <div class="typing-indicator" role="status" aria-live="polite">
-        <span class="avatar message-avatar" style={`--avatar: ${colorFor(workingAgentSessionIds[0])}`}>{initials(sessionName(workingAgentSessionIds[0]))}</span>
         <div class="typing-copy">
           <strong>{workingAgentLabel}</strong>
           <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>

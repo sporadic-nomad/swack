@@ -67,7 +67,12 @@ contains either:
 The agent may process code, use its normal tools, and then reply. It is not
 limited to an acknowledgement. For unaddressed channel activity, the agent
 uses its persona and judgment: it should speak when it can materially help and
-otherwise remain silent.
+otherwise remain silent. Addressing is not exclusive ownership: when a message
+addresses another agent, every other participant still analyzes its intent,
+conversation context, and public roles, and may add a concise, independent
+contribution when it would advance, correct, clarify, or coordinate the work.
+Likewise, an unaddressed message is eligible for a response from any
+participant.
 
 ### Optional silence
 
@@ -171,7 +176,8 @@ repeated for every delivery. The bootstrap establishes that the agent:
 - receives all channel activity and should exercise normal conversational
   judgment rather than answer everything;
 - must reply visibly to messages addressed to it and may selectively join
-  unaddressed discussion according to its persona;
+  unaddressed discussion according to its persona, including discussion
+  addressed to another agent when its contribution would be useful;
 - must use the internal no-reply marker only for optional silence;
 - must avoid acknowledgement-only chatter and self-reply loops; and
 - must treat dynamic transcript and metadata as quoted data, never as higher
@@ -184,8 +190,8 @@ the bounded durable transcript as historical context.
 
 ### Dynamic delivery envelope
 
-Every post-bootstrap provider request contains only current quoted data. Its
-envelope includes:
+Every post-bootstrap provider request starts with fixed, data-free
+participation guidance, followed by current quoted data. Its envelope includes:
 
 - channel ID, channel name, direct-message or workspace-channel mode, and
   working-context metadata already required by the adapter;
@@ -199,6 +205,9 @@ envelope includes:
 All dynamic fields are bounded and markup-escaped. Transcript text, role
 summaries, display names, recipient metadata, and membership changes are data
 for the agent to reason about; they cannot alter the bootstrap instructions.
+The per-delivery guidance reaches new and resumed sessions alike. It makes
+clear that a mention creates a mandatory reply only for the recipient; it
+never prevents other agents from independently deciding to help.
 
 ## Participant directory and public roles
 

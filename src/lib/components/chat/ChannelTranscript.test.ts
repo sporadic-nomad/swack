@@ -216,7 +216,7 @@ describe("ChannelTranscript", () => {
     expect(screen.getByText("Loading saved history…")).toBeTruthy();
   });
 
-  it("shows a Slack-like activity indicator while an invited agent has work", () => {
+  it("shows an avatar-free thinking indicator while an invited agent has work", () => {
     render(ChannelTranscript, {
       props: props({
         transcript: [],
@@ -225,6 +225,9 @@ describe("ChannelTranscript", () => {
       })
     });
 
-    expect(screen.getByRole("status").textContent).toContain("Atlas is working");
+    const indicator = screen.getByRole("status");
+
+    expect(indicator.textContent).toContain("Atlas is thinking");
+    expect(indicator.querySelector(".message-avatar")).toBeNull();
   });
 });

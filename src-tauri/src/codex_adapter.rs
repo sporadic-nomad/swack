@@ -691,10 +691,11 @@ impl CodingAgentAdapter for CodexAdapter {
 
 /// Renders the sole stdin prompt for one provider invocation.
 ///
-/// A durable provider-session ID means Codex will resume an already bootstrapped
-/// conversation, so it receives only fresh quoted delivery data. Clearing that
-/// ID during recovery deliberately takes the new-session path and establishes
-/// the same fixed bootstrap before any durable history or current activity.
+/// A durable provider-session ID means Codex resumes an already bootstrapped
+/// conversation. Every turn still begins with static participation guidance,
+/// followed by fresh quoted delivery data. Clearing that ID during recovery
+/// deliberately takes the new-session path and establishes the fixed bootstrap
+/// before the same per-delivery guidance and durable activity.
 fn render_turn_prompt(session: &AgentSession, turn: &PreparedDelivery) -> String {
     if session.provider_session_id.is_some() {
         render_delivery_envelope(turn)
@@ -1932,6 +1933,7 @@ mod tests {
             .expect("a rebuilt session retains current quoted activity");
         assert!(bootstrap < persona && persona < historical && historical < current);
         assert!(fresh_prompt.contains(NO_REPLY_MARKER));
+        assert!(fresh_prompt.contains("<swack-delivery-guidance>"));
         assert_eq!(
             fresh_prompt.matches("<swack-fixed-instructions>").count(),
             1,
@@ -1947,6 +1949,8 @@ mod tests {
         let resumed_prompt = render_turn_prompt(&resumed_session, &turn);
         assert!(resumed_prompt.contains("historical channel activity"));
         assert!(resumed_prompt.contains("current channel activity"));
+        assert!(resumed_prompt.contains("<swack-delivery-guidance>"));
+        assert!(resumed_prompt.contains("other agents ineligible to contribute"));
         assert!(!resumed_prompt.contains("<swack-fixed-instructions>"));
         assert!(!resumed_prompt.contains("Review the change carefully."));
         assert!(!resumed_prompt.contains(NO_REPLY_MARKER));

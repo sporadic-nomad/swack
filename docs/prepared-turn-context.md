@@ -1,9 +1,9 @@
 ---
 type: Decision
 title: Prepared delivery context and prompt boundaries
-description: Each agent delivery loads bounded historical and current activity as quoted data beneath fixed Swack and profile instructions.
+description: Each agent delivery loads bounded historical and current activity beneath fixed Swack, profile, and per-delivery participation instructions.
 tags: [backend, agents, context, prompt-safety]
-timestamp: 2026-07-19T00:00:00Z
+timestamp: 2026-07-21T00:00:00Z
 ---
 
 # Decision
@@ -68,10 +68,14 @@ selected directory may change after context loading.
 
 # Prompt boundary
 
-A fresh provider session receives two ordered prompt sections: fixed Swack
-instructions and the immutable private agent profile, followed by the quoted
-delivery envelope. A resumed provider session receives only the current
-delivery envelope; the bootstrap is not repeated. Rebuilding an unavailable
+A fresh provider session receives fixed Swack instructions and the immutable
+private agent profile. Every provider request, including a resumed session,
+then receives fixed per-delivery participation guidance followed by the quoted
+delivery envelope. The repeated guidance directs each agent to analyze every
+new update and explains that an address makes a response mandatory only for
+its recipient; it does not make other agents ineligible to contribute. This
+allows a participation-policy refinement to reach active resumed sessions
+without repeating private profile instructions. Rebuilding an unavailable
 provider session uses the fresh-session form again.
 
 The delivery envelope contains quoted channel metadata, the participant

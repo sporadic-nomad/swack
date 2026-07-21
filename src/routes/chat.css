@@ -182,8 +182,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .system-message .message-content p { color: #77737f; font-size: 12px; font-style: italic; }
 .transient-output { opacity: .82; }
 .transient-output .message-meta time { color: #7b6391; }
-.typing-indicator { display: flex; align-items: center; gap: 11px; min-height: 36px; }
-.typing-indicator .message-avatar { opacity: .78; }
+.typing-indicator { display: flex; align-items: center; min-height: 36px; }
 .typing-copy { display: flex; align-items: center; gap: 8px; color: #746f7b; font-size: 12px; }
 .typing-copy strong { color: #625b68; font-weight: 650; }
 .typing-dots { display: inline-flex; align-items: center; gap: 3px; height: 12px; }
