@@ -50,9 +50,12 @@ function renderDialog() {
 describe("InviteAgentDialog", () => {
   it("filters available agents by name and invites the selected agent to its channel", async () => {
     const { onInviteAgent } = renderDialog();
+    const nameFilter = screen.getByLabelText("Agent name");
 
     expect(screen.getByRole("heading", { name: "Invite agent to #general" })).toBeTruthy();
-    await fireEvent.input(screen.getByLabelText("Agent name"), { target: { value: "LU" } });
+    expect(nameFilter.getAttribute("aria-describedby")).toBe("channel-invite-name-hint");
+    expect(screen.getByText("Start typing to filter available agents.")).toBeTruthy();
+    await fireEvent.input(nameFilter, { target: { value: "LU" } });
 
     expect(screen.getByRole("button", { name: "Invite Luna" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Invite Terra" })).toBeNull();
