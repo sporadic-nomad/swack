@@ -249,8 +249,8 @@ impl<'a> ChannelService<'a> {
     ///
     /// An omitted directory produces a unique app-owned folder. Every workspace
     /// channel therefore retains a durable working context. Selected initial
-    /// agents receive their memberships, sessions, and joined deliveries in the
-    /// same transaction; provider processes start only after that commit.
+    /// agents receive their memberships and idle sessions in the same
+    /// transaction; the first local-user message starts their delivery work.
     pub async fn create_channel(
         &self,
         app_state: &AppState,
@@ -331,8 +331,9 @@ impl<'a> ChannelService<'a> {
 
     /// Creates or reopens the one private channel that belongs to an agent user.
     ///
-    /// The first creation atomically records its membership, joined delivery,
-    /// and queued bootstrap session; it does not start Codex synchronously.
+    /// The first creation atomically records its membership activity and idle
+    /// session. Its first local-user message queues the bootstrap; it does not
+    /// start Codex synchronously.
     pub async fn create_direct_message(
         &self,
         app_state: &AppState,
@@ -500,11 +501,12 @@ impl<'a> ChannelService<'a> {
         })
     }
 
-    /// Atomically invites an agent user and creates its joined bootstrap delivery.
+    /// Atomically invites an agent user and records its membership activity.
     ///
     /// The repository verifies both durable IDs through foreign keys and turns
     /// an existing invitation into the stable conflict error. This only writes
-    /// SQLite records; it does not start Codex or wake a runtime worker.
+    /// SQLite records. Before the channel's first local-user message it does
+    /// not queue, wake, or start agent work.
     pub async fn invite_agent_to_channel(
         &self,
         app_state: &AppState,
@@ -1242,7 +1244,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn channel_creation_invites_selected_agents_atomically_and_wakes_them_after_commit() {
+    async fn channel_creation_leaves_selected_agents_idle_until_a_local_message() {
         let (temporary_directory, pool) = open_test_database().await;
         let workspace = create_workspace(&temporary_directory, "workspace");
         let first_agent = insert_test_agent_user(&pool).await;
@@ -1268,7 +1270,7 @@ mod tests {
             .expect("channel creation should add its selected agents");
         let channel = creation.channel;
 
-        assert_eq!(creation.initial_jobs.len(), 2);
+        assert!(creation.initial_jobs.is_empty());
         assert_eq!(creation.initial_sessions.len(), 2);
 
         let channel_summary = service
@@ -1303,7 +1305,7 @@ mod tests {
                     .expect("selected agent should receive a session")
                     .session
                     .status,
-                AgentSessionStatus::Queued
+                AgentSessionStatus::Idle
             );
         }
         assert_eq!(
@@ -1315,7 +1317,7 @@ mod tests {
             2,
             "one committed member-joined event is published per selected agent"
         );
-        assert_eq!(worker_notifier.woken_session_ids().len(), 2);
+        assert!(worker_notifier.woken_session_ids().is_empty());
 
         assert_eq!(
             service
@@ -2219,7 +2221,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invitation_validates_unknown_ids_is_atomic_and_queues_join_delivery() {
+    async fn invitation_validates_unknown_ids_and_leaves_a_new_channel_idle() {
         let (temporary_directory, pool) = open_test_database().await;
         let workspace = create_workspace(&temporary_directory, "workspace");
         let service = ChannelService::new(&pool);
@@ -2278,12 +2280,18 @@ mod tests {
         assert_eq!(invited.session.channel_id, channel.id);
         assert_eq!(invited.session.agent_user_id, agent_user.id);
         assert_eq!(invited.session.provider_session_id, None);
-        assert_eq!(invited.session.status, AgentSessionStatus::Queued);
+        assert_eq!(invited.session.status, AgentSessionStatus::Idle);
         assert_eq!(invited.session.last_delivered_message_seq, 0);
         assert_eq!(invited.session.last_processed_activity_seq, 0);
         assert_eq!(invited.session.last_completed_turn_seq, None);
         assert_eq!(invited.session.created_at, invited.member.joined_at);
         assert!(invited.session.updated_at.as_datetime() >= invited.member.joined_at.as_datetime());
+        assert!(
+            repositories::list_queued_agent_jobs(&pool, invited.session.id)
+                .await
+                .expect("idle session jobs should be readable")
+                .is_empty()
+        );
 
         assert_eq!(
             service
@@ -2336,6 +2344,17 @@ mod tests {
             )
             .await
             .expect("existing agent should be invited");
+        let channel_start = setup_service
+            .post_channel_message(
+                &available_app_state(),
+                PostChannelMessageRequest {
+                    channel_id: channel.id,
+                    text: "Start the channel before adding another agent.".to_owned(),
+                    addressed_agent_user_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("first local message should start delivery");
 
         let frontend_events = RecordingFrontendEventEmitter::default();
         let worker_notifier = RecordingWorkerNotifier::default();
@@ -2353,7 +2372,7 @@ mod tests {
                 },
             )
             .await
-            .expect("joining agent should commit with bootstrap work");
+            .expect("joining agent should commit with bootstrap work after the channel starts");
 
         let joined_event = repositories::list_channel_event_page(
             &pool,
@@ -2404,7 +2423,10 @@ mod tests {
             joining_job.delivery_reasons,
             crate::domain::DeliveryReasons::single(crate::domain::DeliveryReason::Joined)
         );
-        assert_eq!(joining_job.bootstrap_history_through_seq, None);
+        assert_eq!(
+            joining_job.bootstrap_history_through_seq,
+            Some(channel_start.event.seq)
+        );
         assert_eq!(
             frontend_events.recorded_events(),
             vec![
@@ -2455,7 +2477,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_message_creation_publishes_its_committed_joined_delivery_once() {
+    async fn direct_message_creation_publishes_idle_membership_without_waking_an_agent() {
         let (temporary_directory, pool) = open_test_database().await;
         let workspace = create_workspace(&temporary_directory, "workspace");
         let agent = insert_named_test_agent_user(&pool, "Direct agent").await;
@@ -2476,7 +2498,7 @@ mod tests {
                 },
             )
             .await
-            .expect("a direct message should commit its bootstrap activity")
+            .expect("a direct message should commit its membership activity")
             .direct_message;
         let channel_id = direct_message.channel.channel.id;
         let session = service
@@ -2503,32 +2525,21 @@ mod tests {
             )
         })
         .expect("direct-message creation should append the agent join activity");
-        let job = repositories::list_queued_agent_jobs(&pool, session.id)
+        assert_eq!(session.status, AgentSessionStatus::Idle);
+        assert!(repositories::list_queued_agent_jobs(&pool, session.id)
             .await
-            .expect("the committed direct-message bootstrap job should be readable")
-            .into_iter()
-            .next()
-            .expect("the direct-message session should receive its joined delivery");
-
-        assert_eq!(job.delivery_through_seq, joined_event.seq);
-        assert_eq!(
-            job.delivery_reasons,
-            crate::domain::DeliveryReasons::single(crate::domain::DeliveryReason::Joined)
-        );
+            .expect("the idle direct-message session should be readable")
+            .is_empty());
         assert_eq!(
             frontend_events.recorded_events(),
-            vec![
-                RecordedFrontendEvent::ChannelEvent(ChannelEventCreatedEvent {
+            vec![RecordedFrontendEvent::ChannelEvent(
+                ChannelEventCreatedEvent {
                     event: joined_event,
-                }),
-                RecordedFrontendEvent::Job(AgentJobUpdatedEvent { channel_id, job }),
-                RecordedFrontendEvent::Session(AgentSessionUpdatedEvent {
-                    session: session.clone(),
-                }),
-            ],
-            "direct-message publication uses only rows that committed with the joined delivery"
+                }
+            ),],
+            "direct-message creation publishes its committed membership event"
         );
-        assert_eq!(worker_notifier.woken_session_ids(), vec![session.id]);
+        assert!(worker_notifier.woken_session_ids().is_empty());
 
         let reopened = service
             .create_direct_message(
@@ -2544,10 +2555,10 @@ mod tests {
         assert_eq!(reopened.channel.channel.id, channel_id);
         assert_eq!(
             frontend_events.recorded_events().len(),
-            3,
-            "reopening an existing direct message must not publish a second joined delivery"
+            1,
+            "reopening an existing direct message must not publish a second membership event"
         );
-        assert_eq!(worker_notifier.woken_session_ids(), vec![session.id]);
+        assert!(worker_notifier.woken_session_ids().is_empty());
     }
 
     #[tokio::test]
@@ -3197,7 +3208,7 @@ mod tests {
         assert_eq!(listed[0].members[0].agent_session_id, invited.session.id);
         assert_eq!(
             listed[0].members[0].session_status,
-            AgentSessionStatus::Queued
+            AgentSessionStatus::Idle
         );
         assert_eq!(
             reopened_service
@@ -3298,6 +3309,14 @@ mod tests {
             .find(|job| job.agent_session_id == second_invitation.session.id)
             .expect("the second session delivery should be returned");
 
+        let first_queued_session =
+            repositories::get_agent_session_by_id(&pool, first_invitation.session.id)
+                .await
+                .expect("first queued session should be readable");
+        let second_queued_session =
+            repositories::get_agent_session_by_id(&pool, second_invitation.session.id)
+                .await
+                .expect("second queued session should be readable");
         let lifecycle_time = Timestamp::now().expect("current timestamp should persist");
         let mut transaction = pool.begin().await.expect("transaction should begin");
         transition_job_for_test(
@@ -3311,7 +3330,7 @@ mod tests {
         .await;
         transition_session_for_test(
             &mut transaction,
-            &first_invitation.session,
+            &first_queued_session,
             AgentSessionStatus::Starting,
             lifecycle_time.clone(),
         )
@@ -3327,7 +3346,7 @@ mod tests {
         .await;
         transition_session_for_test(
             &mut transaction,
-            &second_invitation.session,
+            &second_queued_session,
             AgentSessionStatus::Running,
             lifecycle_time.clone(),
         )
@@ -3393,14 +3412,17 @@ mod tests {
         .await
         .expect("recovery events should be readable")
         .events;
-        let interrupted_job_ids = events
+        let mut interrupted_job_ids = events
             .iter()
             .filter_map(|event| match &event.payload {
                 ChannelEventPayload::TurnInterrupted(payload) => Some(payload.agent_job_id),
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(interrupted_job_ids, vec![first_active.id, second_active.id]);
+        let mut expected_interrupted_job_ids = vec![first_active.id, second_active.id];
+        interrupted_job_ids.sort_by_key(ToString::to_string);
+        expected_interrupted_job_ids.sort_by_key(ToString::to_string);
+        assert_eq!(interrupted_job_ids, expected_interrupted_job_ids);
 
         let frontend_events = RecordingFrontendEventEmitter::default();
         let worker_notifier = RecordingWorkerNotifier::default();
@@ -3940,6 +3962,9 @@ mod tests {
             .into_iter()
             .next()
             .expect("one job should be returned");
+        let queued_session = repositories::get_agent_session_by_id(&pool, invitation.session.id)
+            .await
+            .expect("queued session should be readable");
         let failed_at = Timestamp::now().expect("current timestamp should persist");
         let mut transaction = pool.begin().await.expect("transaction should begin");
         transition_job_for_test(
@@ -3953,7 +3978,7 @@ mod tests {
         .await;
         transition_session_for_test(
             &mut transaction,
-            &invitation.session,
+            &queued_session,
             AgentSessionStatus::Failed,
             failed_at,
         )

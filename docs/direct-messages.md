@@ -40,12 +40,12 @@ boundary. Swack also passes Codex's
 `--skip-git-repo-check` flag for every turn, so this neutral direct-message
 directory and user-selected non-repository contexts can run.
 
-`create_direct_message` is availability-gated, creates the backing channel,
-membership, mapping, `member_joined` activity, and queued joined/bootstrap
-delivery in one transaction, and returns the existing conversation when the
-agent already has one. The service emits committed event, job, and session
-updates and wakes the agent after that commit; it does not start Codex
-synchronously.
+`create_direct_message` is availability-gated and creates the backing channel,
+membership, mapping, `member_joined` activity, and idle session in one
+transaction. It returns the existing conversation when the agent already has
+one. No agent turn is queued or woken until the local user sends the first
+message; that post provides the direct message's required address and starts
+normal delivery.
 
 Every direct-message post must explicitly target the mapped agent user. The
 backend enforces the exact one-ID target list before appending an event, so a
@@ -69,10 +69,10 @@ than an already running process.
 - [Durable frontend channel state](./frontend-durable-channel-state.md) - UI
   selection and forced-target behavior.
 
-## Joined delivery and addressing
+## First message and addressing
 
 Creating a direct message atomically creates its membership, `member_joined`
-event, joined/bootstrap delivery, and queued session. The agent can therefore
-initialize without waiting for an ordinary post. Every local post carries the
-sole agent's durable ID as an address, making a visible reply mandatory while
-still using the same all-participant delivery model as workspace channels.
+event, and idle session. The agent cannot initialize or introduce itself until
+the local user posts. Every local post carries the sole agent's durable ID as
+an address, making the first and every later post required work while still
+using the same all-participant delivery model as workspace channels.

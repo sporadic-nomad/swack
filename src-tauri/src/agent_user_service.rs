@@ -289,9 +289,8 @@ mod tests {
         app_state::AppState,
         channel_service::ChannelService,
         domain::{
-            AgentJobStatus, AgentSession, AgentSessionStatus, AppErrorCode, ChannelEventPayload,
-            CodexAvailability, CreateChannelRequest, CreateDirectMessageRequest,
-            GetAgentSessionRequest, InviteAgentToChannelRequest,
+            AppErrorCode, ChannelEventPayload, CodexAvailability, CreateChannelRequest,
+            CreateDirectMessageRequest, InviteAgentToChannelRequest,
         },
     };
 
@@ -672,7 +671,7 @@ mod tests {
             )
             .await
             .expect("remaining agent should join the workspace channel");
-        let leaving_invitation = channel_service
+        channel_service
             .invite_agent_to_channel(
                 &app_state,
                 InviteAgentToChannelRequest {
@@ -693,20 +692,6 @@ mod tests {
             .await
             .expect("leaving agent direct message should create")
             .direct_message;
-        let direct_session = channel_service
-            .get_agent_session(GetAgentSessionRequest {
-                channel_id: direct_message.channel.channel.id,
-                agent_user_id: leaving_agent.id,
-            })
-            .await
-            .expect("direct-message session should be readable")
-            .session;
-
-        // Complete the target agent's bootstrap deliveries before testing its
-        // departure effects in isolation from those earlier queued turns.
-        complete_queued_delivery_for_test(&pool, &leaving_invitation.session).await;
-        complete_queued_delivery_for_test(&pool, &direct_session).await;
-
         let service = AgentUserService::new(&pool);
         let outcome = service
             .delete_agent_user(DeleteAgentUserRequest {
@@ -748,21 +733,13 @@ mod tests {
             )
         })
         .expect("direct-message deactivation should append member-left activity");
-        let remaining_job =
+        assert!(
             repositories::list_queued_agent_jobs(&pool, remaining_invitation.session.id)
                 .await
-                .expect("remaining agent delivery should be readable")
-                .into_iter()
-                .next()
-                .expect("only the remaining workspace member should receive roster work");
-
-        assert_eq!(
-            remaining_job.delivery_through_seq,
-            workspace_leave_event.seq
+                .expect("remaining agent jobs should be readable")
+                .is_empty(),
+            "a membership departure cannot start an unstarted channel"
         );
-        assert!(remaining_job
-            .delivery_reasons
-            .contains(crate::domain::DeliveryReason::MembershipChanged));
         assert!(
             repositories::list_channel_member_summaries(&pool, channel.id)
                 .await
@@ -790,16 +767,7 @@ mod tests {
             .events
             .iter()
             .any(|event| *event == direct_message_leave_event));
-        assert_eq!(
-            outcome.deactivation.deliveries.len(),
-            1,
-            "only the remaining workspace session has durable delivery work"
-        );
-        assert_eq!(outcome.deactivation.deliveries[0].job, remaining_job);
-        assert_eq!(
-            outcome.deactivation.deliveries[0].session.id,
-            remaining_invitation.session.id
-        );
+        assert!(outcome.deactivation.deliveries.is_empty());
     }
 
     #[tokio::test]
@@ -931,50 +899,5 @@ mod tests {
         AppState::with_availability_for_testing(CodexAvailability::Available {
             version: "codex-cli 1.0.0".to_owned(),
         })
-    }
-
-    async fn complete_queued_delivery_for_test(pool: &SqlitePool, session: &AgentSession) {
-        let job = repositories::list_queued_agent_jobs(pool, session.id)
-            .await
-            .expect("joined delivery should be readable")
-            .into_iter()
-            .next()
-            .expect("joined delivery should be queued");
-        let completed_at = Timestamp::now().expect("completion timestamp should persist");
-        let mut transaction = pool
-            .begin()
-            .await
-            .expect("completion transaction should begin");
-        assert!(repositories::transition_agent_job(
-            &mut transaction,
-            job.id,
-            &repositories::AgentJobTransition {
-                expected_status: AgentJobStatus::Queued,
-                next_status: AgentJobStatus::Completed,
-                attempt_count: job.attempt_count,
-                failure: None,
-                started_at: Some(completed_at.clone()),
-                finished_at: Some(completed_at.clone()),
-            },
-        )
-        .await
-        .expect("joined job should complete"));
-        assert!(repositories::transition_agent_session(
-            &mut transaction,
-            session.id,
-            &repositories::AgentSessionTransition {
-                expected_status: AgentSessionStatus::Queued,
-                next_status: AgentSessionStatus::Idle,
-                provider_session_id: session.provider_session_id.clone(),
-                last_completed_turn_seq: session.last_completed_turn_seq,
-                updated_at: completed_at,
-            },
-        )
-        .await
-        .expect("joined session should become idle"));
-        transaction
-            .commit()
-            .await
-            .expect("joined completion should commit");
     }
 }

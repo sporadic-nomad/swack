@@ -384,7 +384,7 @@
     </section>
 
     <!-- Every agent has at most one durable direct message; selecting an agent
-      reopens it or, when Codex is ready, starts a general conversation immediately. -->
+      reopens it or creates an idle conversation for the user's first message. -->
     <section class="direct-section">
       <div class="section-heading">
         <button

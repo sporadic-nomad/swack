@@ -28,16 +28,19 @@ with UUID tie-breakers.
 
 An invitation through the channel service is one immediate transaction: it
 verifies the active agent user and workspace channel, inserts the immutable
-membership and matching session, appends `member_joined`, advances the
-participant-directory version, and creates the joining agent's bootstrap job
-plus roster-refresh deliveries for the already active recipients. If any part
-fails, the membership is rolled back. Duplicate invitations return the stable
-conflict application error. The repository only writes SQLite; the service
-publishes the committed records and wakes recipients after the commit.
+membership and matching session, appends `member_joined`, and advances the
+participant-directory version. If the channel already has a local-user
+message, it also creates the joining agent's bootstrap job plus roster-refresh
+deliveries for the existing recipients. Otherwise the sessions remain idle
+until the first local-user message. If any part fails, the membership is rolled
+back. Duplicate invitations return the stable conflict application error. The
+repository only writes SQLite; the service publishes committed records and
+wakes recipients only for queued work.
 
 Workspace-channel creation may include a list of active agent-user IDs. It uses
 one immediate transaction to insert the channel and then apply each selected
-invitation with its `member_joined` activity and delivery work.
+invitation with its `member_joined` activity. Because a new channel has no
+local-user message, these sessions remain idle until the user posts.
 If any selected profile is missing or any write fails, the entire transaction
 rolls back, including the new channel. The service removes an app-generated
 working directory after such a failed transaction and publishes all resulting
@@ -48,9 +51,10 @@ rather than intermediate values that a later invitation may have coalesced.
 
 A direct-message transaction serializes by agent user with `BEGIN IMMEDIATE`.
 It returns an existing mapping unchanged or creates a channel named from the
-immutable agent display name, its sole membership and session, the mapping,
-the `member_joined` activity, and the joining session's bootstrap delivery
-together. Normal channel listing excludes mapped direct-message channels,
+immutable agent display name, its sole membership and idle session, the
+mapping, and the `member_joined` activity together. The first local-user post
+starts its normal required delivery. Normal channel listing excludes mapped
+direct-message channels,
 while the direct-message query returns the same trusted member and session
 summary. The two navigation collections are read from one SQLite snapshot, so
 a concurrent direct-message creation cannot duplicate its backing channel in
@@ -169,7 +173,9 @@ provider process without requeuing or incrementing the job.
 ## Asynchronous delivery contract
 
 The repository allocates canonical message and membership sequences and
-coalesces each activity into at most one queued delivery per active session.
+coalesces each activity into at most one queued delivery per active session,
+but only after a channel has a local-user message. This durable gate applies to
+join and leave activity as well as joining-session bootstrap work.
 Each job has a high-water sequence, canonical reason set, optional joined
 history boundary, and durable `eligible_at` deadline. The first activity starts
 a randomized one-to-three-second batch window. Later activity before delivery
@@ -177,5 +183,6 @@ advances that row and unions reasons without extending the deadline; activity
 during a running turn creates one future queued delivery instead.
 
 Invitation, first direct-message creation, and agent deactivation each commit
-their membership event and recipient deliveries in the same transaction. The
-service publishes returned records and wakes recipients only after commit.
+their membership event and any eligible recipient deliveries in the same
+transaction. The service publishes returned records and wakes recipients only
+after commit.

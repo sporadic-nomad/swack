@@ -3,7 +3,7 @@ type: Design
 title: Asynchronous agent chat delivery
 description: Every channel participant receives coalesced chat activity and independently decides whether a useful reply is warranted.
 tags: [backend, agents, chat, delivery, prompting, runtime]
-timestamp: 2026-07-20T00:00:00Z
+timestamp: 2026-07-21T00:00:00Z
 ---
 
 # Design
@@ -30,6 +30,21 @@ sidecars. It must not recursively delete a user-selected working directory or
 an app-created channel working directory.
 
 ## Participation rules
+
+### Conversation start
+
+An agent may not begin a conversation before that channel has a local-user
+message. Creating a channel or direct message, inviting an agent, and later
+membership changes still persist their durable membership events and idle
+sessions, but do not create a delivery or wake a runtime worker in a channel
+with no local-user message. The first local-user post is the durable start
+signal: it snapshots every active agent recipient and delivers that post along
+with any earlier membership activity.
+
+After this boundary, the normal membership rules apply. An agent added to an
+already-started channel receives its joined delivery and bounded prior history;
+existing participants receive the roster update. This preserves useful
+late-join context without allowing autonomous introductions in a new channel.
 
 ### Message delivery
 
@@ -114,9 +129,9 @@ eleventh message.
 Swack does not invoke a provider once per event when several events arrive
 close together. Delivery work is owned per agent session:
 
-1. A committed activity item creates a pending delivery for each snapshot
-   recipient, or advances that session's existing pending delivery high-water
-   sequence.
+1. Once a channel has started with a local-user message, a committed activity
+   item creates a pending delivery for each snapshot recipient, or advances
+   that session's existing pending delivery high-water sequence.
 2. The first pending activity starts a random **one-to-three-second batch
    window**. Each new coalesced activity item before that delivery runs joins
    the batch but does not move its deadline.
@@ -147,14 +162,17 @@ for exactly which canonical messages entered a provider context.
 ## Membership updates and session initialization
 
 Joining and leaving a channel are asynchronous activity items even though
-they are not chat messages. They update the participant directory and enqueue
-coalesced delivery work for the currently active sessions. Agents may choose
-to welcome or coordinate with a new participant, but are not required to do
-so.
+they are not chat messages. They update the participant directory and, after
+the first local-user message, enqueue coalesced delivery work for the currently
+active sessions. Before that boundary, they remain durable transcript activity
+without starting an agent. Agents may choose to welcome or coordinate with a
+new participant, but are not required to do so.
 
-When an agent joins a channel, Swack immediately creates its queued joined
-delivery rather than waiting for a later ordinary message. When the runtime
-claims it after the batch window, its bootstrap context contains:
+When an agent joins a channel that already has a local-user message, Swack
+immediately creates its queued joined delivery. Before the first local-user
+message, the join event and idle session wait for that post instead. When the
+runtime claims an eligible joined delivery after the batch window, its
+bootstrap context contains:
 
 - the one-time Swack chat-system prompt;
 - that agent's private persona instructions;
@@ -315,9 +333,13 @@ Focused coverage includes the following behavior:
 - Rapid messages coalesce into one update during a durable randomized
   one-to-three-second batch window; activity during a running delivery creates
   one later update.
-- A joining agent receives bootstrap instructions, the public roster, and
-  historical context without being forced to answer historical mentions.
-- Join and leave updates refresh the roster for existing agents.
+- A new channel and direct message leave every invited agent idle until the
+  first local-user message; membership activity alone never launches a turn.
+- A joining agent in an already-started channel receives bootstrap
+  instructions, the public roster, and historical context without being
+  forced to answer historical mentions.
+- Join and leave updates refresh the roster for existing agents only after the
+  channel has started.
 - The no-reply marker remains invisible for optional work and is rejected for
   required work.
 - Concurrent agent completions cannot exceed ten consecutive agent messages;

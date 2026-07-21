@@ -2331,6 +2331,7 @@ mod tests {
 
         drop(finish_sender);
         wait_for_job_status(&fixture.pool, job.id, AgentJobStatus::Completed).await;
+        wait_for_recorded_channel_event_count(&emitter, 4).await;
 
         let session = repositories::get_agent_session_by_id(&fixture.pool, fixture.session.id)
             .await
@@ -2536,6 +2537,16 @@ mod tests {
     #[tokio::test]
     async fn membership_only_acceptance_advances_only_the_activity_cursor() {
         let fixture = RuntimeFixture::new().await;
+        let starting_message = fixture.append_local_message("Start this channel.").await;
+        sqlx::query(
+            "UPDATE agent_sessions SET last_delivered_message_seq = ?, last_processed_activity_seq = ? WHERE id = ?",
+        )
+        .bind(i64::try_from(starting_message.seq).unwrap())
+        .bind(i64::try_from(starting_message.seq).unwrap())
+        .bind(fixture.session.id.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
         let joining_session = fixture.create_second_session().await;
         let activity = repositories::append_member_joined_activity(
             &fixture.pool,
@@ -2584,8 +2595,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            accepted.last_delivered_message_seq, 0,
-            "membership activity must not fabricate a message delivery cursor"
+            accepted.last_delivered_message_seq, starting_message.seq,
+            "membership activity must not advance the acknowledged message cursor"
         );
         assert_eq!(
             accepted.last_processed_activity_seq, activity.event.seq,
@@ -4139,6 +4150,19 @@ mod tests {
         })
         .await
         .expect("runtime should persist the expected canonical events");
+    }
+
+    async fn wait_for_recorded_channel_event_count(emitter: &RecordingEmitter, count: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if emitter.channel_events.lock().unwrap().len() >= count {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("runtime should emit the expected post-commit events");
     }
 
     fn reserve_worker_for_test(

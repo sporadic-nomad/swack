@@ -112,9 +112,11 @@ pub struct CreatedAgentInvitation {
 }
 
 /// Durable effects of publishing one member-joined activity after membership
-/// creation. The joining session receives a joined/history delivery; existing
-/// sessions receive a roster-change delivery. Each affected session is
-/// returned with its reconciled durable state for post-commit publication.
+/// creation. Once the channel has a local-user message, the joining session
+/// receives a joined/history delivery and existing sessions receive a
+/// roster-change delivery. Before that first message, the event is recorded
+/// but no agent work is queued. Each affected session is returned with its
+/// reconciled durable state for post-commit publication.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreatedMemberJoinedActivity {
     pub event: ChannelEvent,
@@ -142,7 +144,8 @@ pub struct CreatedJoinedAgentInvitation {
 pub struct CreatedChannelWithJoinedInvitations {
     pub channel: Channel,
     pub invitations: Vec<CreatedJoinedAgentInvitation>,
-    /// Final durable job values after later initial invitations coalesce work.
+    /// Final durable job values after initial membership activity. This is
+    /// empty for a new channel until its first local-user message.
     pub initial_jobs: Vec<AgentJob>,
     /// Final durable session values after all initial invitations complete.
     pub initial_sessions: Vec<AgentSession>,
@@ -169,7 +172,8 @@ pub enum DirectMessageCreation {
     },
 }
 
-/// A direct-message creation result that also carries its joined delivery.
+/// A direct-message creation result that carries membership activity and any
+/// delivery eligible after the local-user conversation-start boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DirectMessageDeliveryCreation {
     Created {
@@ -767,12 +771,14 @@ pub async fn insert_channel(pool: &SqlitePool, new_channel: &NewChannel) -> AppR
     Ok(channel)
 }
 
-/// Creates a workspace channel and all of its selected agents' joined deliveries.
+/// Creates a workspace channel and records its selected agents' membership activity.
 ///
 /// The immediate transaction validates every selected active profile, writes
-/// their memberships and sessions, and adds their member-joined work before the
-/// channel is committed. A missing or duplicate profile rolls back the channel
-/// alongside every prior invitation in this request.
+/// their memberships and sessions, and adds their member-joined activity before
+/// the channel is committed. A new channel has no local-user message, so this
+/// intentionally leaves every agent session idle. A missing or duplicate
+/// profile rolls back the channel alongside every prior invitation in this
+/// request.
 pub async fn create_channel_with_joined_deliveries(
     pool: &SqlitePool,
     new_channel: &NewChannel,
@@ -1407,8 +1413,11 @@ pub async fn invite_agent_to_channel(
     Ok(created)
 }
 
-/// Creates an invitation together with its durable joined delivery in one
+/// Creates an invitation together with its durable membership activity in one
 /// immediate transaction.
+///
+/// The joined delivery is queued only after the channel's first local-user
+/// message. Until then the agent remains idle.
 pub async fn invite_agent_to_channel_with_joined_delivery(
     pool: &SqlitePool,
     invitation: &NewAgentInvitation,
@@ -1559,7 +1568,10 @@ pub async fn create_direct_message(
     })
 }
 
-/// Creates a direct message and its joined delivery as one durable unit.
+/// Creates a direct message and its membership activity as one durable unit.
+///
+/// A newly created direct message has no local-user message, so its agent
+/// session remains idle until the user posts the first message.
 pub async fn create_direct_message_with_joined_delivery(
     pool: &SqlitePool,
     direct_message: &NewDirectMessage,
@@ -1824,6 +1836,12 @@ pub async fn append_activity_and_coalesce_deliveries(
             "The delivery activity is invalid.",
         ));
     }
+    // Membership changes must not bootstrap a conversation on their own. The
+    // local-user message that starts a channel is already appended before this
+    // check, so its normal delivery still reaches every current participant.
+    if !channel_has_local_user_message_in_transaction(transaction, event.channel_id).await? {
+        return Ok(Vec::new());
+    }
     let eligible_at = delivery_batch_deadline(activity_at, event.id)?;
     let recipient_session_ids =
         snapshot_active_recipient_session_ids(transaction, event.channel_id, excluded_session_id)
@@ -1911,7 +1929,27 @@ pub async fn append_activity_and_coalesce_deliveries(
     Ok(deliveries)
 }
 
-/// Publishes membership activity and its bootstrap/roster deliveries.
+/// Returns whether a channel has received the local user's first message.
+///
+/// Local-user events currently have only the visible `message` payload, so the
+/// author boundary is the durable conversation-start signal. Keeping this
+/// check in the repository makes every membership delivery path obey it.
+async fn channel_has_local_user_message_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    channel_id: ChannelId,
+) -> AppResult<bool> {
+    let has_local_user_message: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM channel_events WHERE channel_id = ? AND author_type = 'local_user')",
+    )
+    .bind(channel_id.to_string())
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(AppError::from)?;
+
+    Ok(has_local_user_message != 0)
+}
+
+/// Publishes membership activity and any eligible bootstrap/roster deliveries.
 pub async fn append_member_joined_activity(
     pool: &SqlitePool,
     channel_id: ChannelId,
@@ -1935,8 +1973,8 @@ pub async fn append_member_joined_activity(
     Ok(activity)
 }
 
-/// Appends joined activity and its coalesced deliveries in a caller-owned
-/// membership transaction.
+/// Appends joined activity and, after a local-user start, its coalesced
+/// deliveries in a caller-owned membership transaction.
 async fn append_member_joined_activity_in_transaction(
     transaction: &mut Transaction<'_, Sqlite>,
     channel_id: ChannelId,
@@ -1957,6 +1995,8 @@ async fn append_member_joined_activity_in_transaction(
     // eligible to be delivered as new work.
     let history_through_seq =
         latest_message_sequence_in_transaction(transaction, channel_id).await?;
+    let channel_has_local_user_message =
+        channel_has_local_user_message_in_transaction(transaction, channel_id).await?;
     let event = append_channel_event(
         transaction,
         &NewChannelEvent {
@@ -1988,6 +2028,13 @@ async fn append_member_joined_activity_in_transaction(
         None,
     )
     .await?;
+    if !channel_has_local_user_message {
+        return Ok(CreatedMemberJoinedActivity {
+            event,
+            jobs: Vec::new(),
+            sessions: Vec::new(),
+        });
+    }
     let eligible_at = delivery_batch_deadline(&occurred_at, event.id)?;
     let joining_job = insert_queued_agent_job(
         transaction,

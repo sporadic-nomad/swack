@@ -116,18 +116,20 @@ The V1 channel command surface has exactly these operations:
 - `invite_agent_to_channel` accepts typed channel and agent-user UUIDs. It
   atomically creates the membership and session, a `member_joined` event, the
   joining session's queued bootstrap delivery, and roster-refresh deliveries
-  for active existing members. It rejects unknown IDs and duplicate invitations
-  through stable errors and requires Codex availability before writing. The
-  service emits and wakes only after commit; it does not start Codex in the
-  command handler.
+  for active existing members only when the channel has a local-user message.
+  Otherwise it leaves the new and existing sessions idle until that first post.
+  It rejects unknown IDs and duplicate invitations through stable errors and
+  requires Codex availability before writing. The service emits and wakes only
+  after commit; it does not start Codex in the command handler.
 - `create_direct_message` accepts an agent-user UUID and an optional existing
   absolute working directory. It atomically creates the agent's one private
-  channel, matching membership and session, `member_joined` event, and queued
-  joined/bootstrap delivery, or returns that agent's existing direct message.
-  A missing directory represents a general conversation and uses Swack's
-  neutral app-data directory as the child process working directory. It
-  requires Codex availability before writing; the service wakes its recipient
-  only after commit and does not start Codex in the command handler.
+  channel, matching membership and idle session, and `member_joined` event, or
+  returns that agent's existing direct message. The user must post before its
+  first delivery is queued. A missing directory represents a general
+  conversation and uses Swack's neutral app-data directory as the child process
+  working directory. It requires Codex availability before writing; the service
+  wakes its recipient only after eligible work commits and does not start Codex
+  in the command handler.
 - `set_direct_message_working_directory` accepts a direct-message channel UUID
   and an optional existing absolute working directory. It verifies and stores
   the canonical path (or clears the context for a general conversation) in one

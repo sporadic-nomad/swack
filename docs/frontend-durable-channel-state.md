@@ -159,9 +159,10 @@ options; checkbox selections are submitted as durable agent-user IDs.
 When left blank, Swack creates an app-owned working folder for that channel;
 the UI explicitly calls a selected directory Codex's **working context**, not
 a sandbox or security boundary. The backend creates the channel and every
-selected membership, session, and joined delivery atomically, so a failure
-leaves no partially configured channel. Its typed response contains the final
-post-membership channel timestamp plus canonical initial jobs and sessions.
+selected membership, event, and idle session atomically, so a failure leaves
+no partially configured channel. Its typed response contains the final
+post-membership channel timestamp plus canonical initial jobs and sessions;
+the job list is empty until a local user sends the first message.
 The route treats that response as a handoff snapshot: it selects the new
 channel from the following workspace read and seeds its activity indicator plus
 durable job/session updates received during the creation-to-selection gap. The
@@ -174,17 +175,20 @@ An **Invite agent** control appears in each workspace-channel header (never a
 direct message). It opens a separate availability-gated dialog bound to that
 specific channel. The dialog has an agent-name filter and presents only
 existing, not-yet-invited agents beneath it. Selecting an agent creates its
-membership, joined/bootstrap delivery, and queued session atomically; safe
-backend errors appear beside the agent list. The subsequent runtime wake occurs
-only after that transaction commits. This remains useful for adding further
-participants after creation; the channel-creation form uses the same durable
-membership setup for its initial selected agents.
+membership event and session atomically. In a channel that has not received a
+local-user message, the session remains idle; otherwise it receives the normal
+joined/bootstrap delivery. Safe backend errors appear beside the agent list.
+Any runtime wake occurs only after that transaction commits. This remains useful
+for adding further participants after creation; the channel-creation form uses
+the same durable membership setup for its initial selected agents.
 
 Selecting an agent in the **Direct messages** sidebar either opens its existing
 private conversation or creates and opens a folderless one immediately. It
 never implicitly reuses another conversation's directory. A folderless
-conversation starts Codex in Swack's neutral app-owned general-chat directory
-rather than inheriting the desktop launch directory. The direct-message
+conversation uses Swack's neutral app-owned general-chat directory for its
+first Codex turn rather than inheriting the desktop launch directory. Opening
+the conversation itself leaves the agent idle until the user sends a message.
+The direct-message
 header's accessible folder control opens a native directory picker to select
 or replace that conversation's optional working context. Its callback remains
 bound to the direct-message channel that opened the picker, replaces route
