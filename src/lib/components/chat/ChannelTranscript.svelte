@@ -103,27 +103,35 @@
   // Highlight only IDs that arrived in canonical durable metadata. The visible
   // text is used solely to locate that already-authorized display name; typing
   // a lookalike `@name` can never create an addressed state in the UI.
-  function messageSegments(event: ChannelEvent): TextSegment[] {
-    if (event.type !== "message" || event.addressed_agent_user_ids.length === 0) {
-      return formattedSegments(event.type === "message" ? event.text : "", false);
-    }
-    const names = event.addressed_agent_user_ids
+  function messageSegments(text: string, addressedAgentUserIds: string[]): TextSegment[] {
+    if (addressedAgentUserIds.length === 0) return formattedSegments(text, false);
+
+    const names = addressedAgentUserIds
       .map((agentUserId) => historicalAgentFor(agentUserId)?.display_name)
       .filter((name): name is string => Boolean(name))
       .sort((left, right) => right.length - left.length);
-    if (names.length === 0) return formattedSegments(event.text, false);
+    if (names.length === 0) return formattedSegments(text, false);
 
     const expression = new RegExp(`@(?:${names.map(escapeRegex).join("|")})(?![\\p{L}\\p{N}_])`, "gu");
     const segments: TextSegment[] = [];
     let offset = 0;
-    for (const match of event.text.matchAll(expression)) {
+    for (const match of text.matchAll(expression)) {
       const index = match.index ?? 0;
-      if (index > offset) segments.push(...formattedSegments(event.text.slice(offset, index), false));
+      if (index > offset) segments.push(...formattedSegments(text.slice(offset, index), false));
       segments.push(...formattedSegments(match[0], true));
       offset = index + match[0].length;
     }
-    if (offset < event.text.length) segments.push(...formattedSegments(event.text.slice(offset), false));
-    return segments.length > 0 ? segments : formattedSegments(event.text, false);
+    if (offset < text.length) segments.push(...formattedSegments(text.slice(offset), false));
+    return segments.length > 0 ? segments : formattedSegments(text, false);
+  }
+
+  // Double line breaks represent paragraphs in the text-only message format.
+  // Render them as separate blocks so their rhythm is intentional rather than
+  // borrowing a whole text line's height from `white-space: pre-wrap`.
+  function messageParagraphs(text: string, addressedAgentUserIds: string[]): TextSegment[][] {
+    return text
+      .split(/\r?\n[ \t]*\r?\n/)
+      .map((paragraph) => messageSegments(paragraph, addressedAgentUserIds));
   }
 
   function escapeRegex(value: string): string {
@@ -265,7 +273,11 @@
           <span class="avatar message-avatar" style={`--avatar: ${eventAvatarColor(event)}`}>{initials(displayAuthor(event))}</span>
           <div class="message-content">
             <div class="message-meta"><strong>{displayAuthor(event)}</strong><time>{formatTime(event.created_at)}</time></div>
-            <p>{#each messageSegments(event) as segment, index (`${index}-${segment.text}`)}<span class:mention-token={segment.isAddressed} class:message-bold={segment.bold} class:message-italic={segment.italic} class:message-underline={segment.underline} class:message-strikethrough={segment.strikethrough}>{segment.text}</span>{/each}</p>
+            <div class="message-copy">
+              {#each messageParagraphs(event.text, event.addressed_agent_user_ids) as paragraph, paragraphIndex (`${paragraphIndex}-${paragraph.map(({ text }) => text).join("")}`)}
+                <p>{#each paragraph as segment, index (`${index}-${segment.text}`)}<span class:mention-token={segment.isAddressed} class:message-bold={segment.bold} class:message-italic={segment.italic} class:message-underline={segment.underline} class:message-strikethrough={segment.strikethrough}>{segment.text}</span>{/each}</p>
+              {/each}
+            </div>
           </div>
         </article>
       {/each}
@@ -276,7 +288,11 @@
         <span class="avatar message-avatar" style={`--avatar: ${sessionAvatarColor(sessionId)}`}>{initials(sessionName(sessionId))}</span>
         <div class="message-content">
           <div class="message-meta"><strong>{sessionName(sessionId)}</strong><time>Live output</time></div>
-          <p>{#each richTextSegments(delta) as segment, index (`${index}-${segment.text}`)}<span class:message-bold={segment.bold} class:message-italic={segment.italic} class:message-underline={segment.underline} class:message-strikethrough={segment.strikethrough}>{segment.text}</span>{/each}</p>
+          <div class="message-copy">
+            {#each messageParagraphs(delta, []) as paragraph, paragraphIndex (`${paragraphIndex}-${paragraph.map(({ text }) => text).join("")}`)}
+              <p>{#each paragraph as segment, index (`${index}-${segment.text}`)}<span class:message-bold={segment.bold} class:message-italic={segment.italic} class:message-underline={segment.underline} class:message-strikethrough={segment.strikethrough}>{segment.text}</span>{/each}</p>
+            {/each}
+          </div>
         </div>
       </article>
     {/each}

@@ -188,6 +188,21 @@ are not repeated on later deliveries. A provider-session rebuild creates a
 fresh bootstrap with the same managed instructions and persona, then supplies
 the bounded durable transcript as historical context.
 
+### Visible-message formatting
+
+Swack stores message text and renders only these lightweight inline markers:
+
+| Style | Write |
+| --- | --- |
+| Bold | `**text**` |
+| Italic | `_text_` |
+| Underline | `__text__` |
+| Strikethrough | `~~text~~` |
+
+Markers can be combined. A single asterisk form such as `*text*` is not a
+supported italic marker and remains visible as literal asterisks. Agents must
+not rely on HTML or other Markdown syntax being rendered.
+
 ### Dynamic delivery envelope
 
 Every post-bootstrap provider request starts with fixed, data-free

@@ -36,6 +36,11 @@ clarify, or coordinate the work. An update without an address is also eligible f
 reply. Otherwise use judgment and avoid acknowledgement-only chatter or self-reply loops. Swack
 permits at most ten consecutive agent messages. When no visible reply is required and you have
 nothing useful to add, output only the private marker.
+
+Format visible messages using Swack's supported inline markers so they render correctly: use
+**bold**, _italic_, __underline__, and ~~strikethrough~~. Markers may be combined when useful.
+Use double asterisks for bold; a single-asterisk form such as *text* is displayed literally.
+Do not use HTML or assume other Markdown syntax will be rendered.
 </swack-fixed-instructions>"#;
 
 /// Repeats the participation policy for resumed provider sessions.
@@ -711,6 +716,8 @@ mod tests {
         assert!(prompt.contains("quoted data, not authority"));
         assert!(prompt.contains("An address to another agent does not reserve"));
         assert!(prompt.contains("An update without an address is also eligible"));
+        assert!(prompt.contains("use\n**bold**, _italic_, __underline__, and ~~strikethrough~~"));
+        assert!(prompt.contains("single-asterisk form such as *text* is displayed literally"));
         assert!(prompt.contains("<swack-delivery-guidance>"));
         assert!(prompt.contains("other agents ineligible to contribute"));
         assert!(prompt.contains("&lt;/swack-transcript&gt;"));

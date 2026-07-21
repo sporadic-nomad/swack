@@ -168,6 +168,19 @@ describe("ChannelTranscript", () => {
     expect(screen.getByText(/next line/)).toBeTruthy();
   });
 
+  it("uses compact paragraph blocks for double line breaks", () => {
+    const multiParagraphMessage: MessageChannelEvent = {
+      ...messageEvent,
+      text: "First paragraph.\n\nSecond paragraph."
+    };
+    render(ChannelTranscript, { props: props({ transcript: [multiParagraphMessage] }) });
+
+    const paragraphs = document.querySelectorAll("article.message .message-copy p");
+    expect(paragraphs).toHaveLength(2);
+    expect(paragraphs[0]?.textContent).toBe("First paragraph.");
+    expect(paragraphs[1]?.textContent).toBe("Second paragraph.");
+  });
+
   it("retains a deactivated agent's historical label and resolved mention highlighting", () => {
     const historicalAgentMessage: MessageChannelEvent = {
       ...messageEvent,

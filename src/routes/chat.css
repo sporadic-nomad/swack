@@ -176,7 +176,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .channel-agent-selection { display: grid; gap: 7px; min-width: 0; margin: 4px 0 0; border: 0; padding: 0; }
 .channel-agent-selection:disabled { opacity: .65; }
 .channel-agent-selection legend { margin: 0 0 2px; padding: 0; color: #332f38; font-size: 12px; font-weight: 700; }
-.channel-agent-list { display: grid; gap: 4px; max-height: 190px; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+.channel-agent-list { display: grid; gap: 4px; max-height: 190px; margin: 0; overflow-y: auto; border: 1px solid #e7e1e9; border-radius: 6px; padding: 4px; background: #fff; list-style: none; }
 .channel-agent-option { display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: center; gap: 10px; width: 100%; min-height: 48px; border: 1px solid #e7e1e9; border-radius: 6px; padding: 7px 9px; color: #3e3742; background: #fff; cursor: pointer; }
 .channel-agent-option:hover { border-color: #cdbbd6; background: #faf6fc; }
 .channel-agent-option:has(.channel-agent-checkbox:checked) { border-color: #7e5a8f; background: #f6eff8; }
@@ -204,12 +204,13 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-lineca
 .message-meta { display: flex; align-items: baseline; gap: 7px; margin-bottom: 3px; }
 .message-meta strong { color: #312e39; font-size: 15px; font-weight: 900; }
 .message-meta time { color: #99959f; font-size: 12px; }
-.message-content p { max-width: 710px; margin: 0; color: #4d4953; font-size: 15px; font-weight: 400; line-height: 1.46667; overflow-wrap: anywhere; white-space: pre-wrap; }
+.message-copy { display: grid; gap: 8px; }
+.message-copy p { max-width: 710px; margin: 0; color: #4d4953; font-size: 15px; font-weight: 400; line-height: 1.46667; overflow-wrap: anywhere; white-space: pre-wrap; }
 .message-bold { font-weight: 750; }
 .message-italic { font-style: italic; }
 .message-underline { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
 .message-strikethrough { text-decoration: line-through; text-decoration-thickness: 1.25px; }
-.system-message .message-content p { color: #77737f; font-size: 12px; font-style: italic; }
+.system-message .message-copy p { color: #77737f; font-size: 12px; font-style: italic; }
 .transient-output { opacity: .82; }
 .transient-output .message-meta time { color: #7b6391; }
 .typing-indicator { display: flex; align-items: center; min-height: 36px; }
