@@ -26,6 +26,7 @@ function renderDialog() {
           display_name: "Luna",
           provider: "codex",
           model: "gpt-5.6-luna",
+          role_summary: "Review specialist",
           instructions: "Review changes.",
           created_at: "2026-07-20T00:00:00Z"
         },
@@ -34,6 +35,7 @@ function renderDialog() {
           display_name: "Terra",
           provider: "codex",
           model: "gpt-5.6-terra",
+          role_summary: "Implementation specialist",
           instructions: "Implement changes.",
           created_at: "2026-07-20T00:00:00Z"
         }
@@ -58,6 +60,7 @@ describe("InviteAgentDialog", () => {
 
     expect(screen.getByRole("button", { name: "Invite Luna" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Invite Terra" })).toBeNull();
+    expect(screen.getByText("Review specialist")).toBeTruthy();
 
     await fireEvent.click(screen.getByRole("button", { name: "Invite Luna" }));
     expect(onInviteAgent).toHaveBeenCalledWith("channel-1", "agent-luna");

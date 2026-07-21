@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChannelEvent } from "$lib/tauri-client";
 import ChannelTranscript from "./ChannelTranscript.svelte";
 
+type MessageChannelEvent = Extract<ChannelEvent, { type: "message" }>;
+
 const channel = {
   id: "channel-1",
   name: "general",
@@ -13,7 +15,14 @@ const channel = {
 
 const selectedChannel = { channel, members: [] };
 
-const messageEvent: ChannelEvent = {
+const agentMember = {
+  member: { channel_id: channel.id, agent_user_id: "agent-1", joined_at: "2026-07-20T00:00:00Z" },
+  agent_user: { id: "agent-1", display_name: "Atlas", provider: "codex" as const, model: "gpt-5.6-terra", role_summary: "General agent" },
+  agent_session_id: "session-1",
+  session_status: "idle" as const
+};
+
+const messageEvent: MessageChannelEvent = {
   id: "event-1",
   channel_id: channel.id,
   seq: 1,
@@ -22,7 +31,7 @@ const messageEvent: ChannelEvent = {
   created_at: "2026-07-20T12:00:00Z",
   type: "message",
   text: "Keep this message mounted.",
-  target_agent_user_ids: ["agent-1"]
+  addressed_agent_user_ids: ["agent-1"]
 };
 
 const transcript: ChannelEvent[] = [
@@ -34,29 +43,39 @@ const transcript: ChannelEvent[] = [
     author_type: "system",
     author_agent_user_id: null,
     created_at: "2026-07-20T12:00:01Z",
-    type: "turn_finished",
-    agent_session_id: "session-1",
-    agent_job_id: "job-1",
-    trigger_event_seq: 1
+    type: "member_joined",
+    agent_user_id: "agent-1"
   },
   {
     id: "event-3",
     channel_id: channel.id,
     seq: 3,
-    author_type: "agent_user",
-    author_agent_user_id: "agent-1",
+    author_type: "system",
+    author_agent_user_id: null,
     created_at: "2026-07-20T12:00:02Z",
-    type: "message",
-    text: "Ready to help.",
-    target_agent_user_ids: []
+    type: "turn_finished",
+    agent_session_id: "session-1",
+    agent_job_id: "job-1",
+    delivery_through_seq: 1
   },
   {
     id: "event-4",
     channel_id: channel.id,
     seq: 4,
+    author_type: "agent_user",
+    author_agent_user_id: "agent-1",
+    created_at: "2026-07-20T12:00:03Z",
+    type: "message",
+    text: "Ready to help.",
+    addressed_agent_user_ids: []
+  },
+  {
+    id: "event-5",
+    channel_id: channel.id,
+    seq: 5,
     author_type: "system",
     author_agent_user_id: null,
-    created_at: "2026-07-20T12:00:03Z",
+    created_at: "2026-07-20T12:00:04Z",
     type: "tool_started",
     agent_session_id: "session-1",
     agent_job_id: "job-2",
@@ -94,19 +113,37 @@ describe("ChannelTranscript", () => {
     render(ChannelTranscript, {
       props: props({
         transcript,
-        activeMembers: [{
-          member: { channel_id: channel.id, agent_user_id: "agent-1", joined_at: "2026-07-20T00:00:00Z" },
-          agent_user: { id: "agent-1", display_name: "Atlas", provider: "codex", model: "gpt-5.6-terra" },
-          agent_session_id: "session-1",
-          session_status: "idle"
-        }]
+        activeMembers: [agentMember]
       })
     });
 
     expect(screen.getByText(messageEvent.text)).toBeTruthy();
     expect(screen.getByText("Ready to help.")).toBeTruthy();
+    expect(document.querySelectorAll("article.message")).toHaveLength(2);
     expect(screen.queryByText("Agent turn completed")).toBeNull();
     expect(screen.queryByText("Read file started")).toBeNull();
+  });
+
+  it("uses durable addressed IDs, not visible @text, to highlight an address", async () => {
+    const addressedText = "@Atlas, please review this.";
+    const unaddressedLookalike: MessageChannelEvent = {
+      ...messageEvent,
+      text: addressedText,
+      addressed_agent_user_ids: []
+    };
+    const { rerender } = render(ChannelTranscript, {
+      props: props({ transcript: [unaddressedLookalike], activeMembers: [agentMember] })
+    });
+
+    expect(screen.getByText(addressedText)).toBeTruthy();
+    expect(document.querySelector(".message .mention-token")).toBeNull();
+
+    await rerender(props({
+      transcript: [{ ...unaddressedLookalike, addressed_agent_user_ids: [agentMember.agent_user.id] }],
+      activeMembers: [agentMember]
+    }));
+
+    expect(document.querySelector(".message .mention-token")?.textContent).toBe("@Atlas");
   });
 
   it("keeps saved messages mounted during a reconciliation refresh", async () => {
@@ -150,12 +187,7 @@ describe("ChannelTranscript", () => {
     render(ChannelTranscript, {
       props: props({
         transcript: [],
-        activeMembers: [{
-          member: { channel_id: channel.id, agent_user_id: "agent-1", joined_at: "2026-07-20T00:00:00Z" },
-          agent_user: { id: "agent-1", display_name: "Atlas", provider: "codex", model: "gpt-5.6-terra" },
-          agent_session_id: "session-1",
-          session_status: "running"
-        }],
+        activeMembers: [{ ...agentMember, session_status: "running" }],
         workingAgentSessionIds: ["session-1"]
       })
     });
